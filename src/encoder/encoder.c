@@ -2967,8 +2967,9 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.force_skip = e->hrd_skip;
     /* P-frame lowres ME seed (ref0), for the hex search: the medium tier and
  * any tier run with --me hex. Hex has no wide grid, so without this field it
- * can't follow a fast pan; that holds at any subme. Only for P (the anchor
- * leg is P-vs-anchor). */
+ * can't follow a fast pan; that holds at any subme. At subme <= 8 the P
+ * sub-partition gate also reads this field's costs, whatever the search, so
+ * the subme test stays. Only for P (the anchor leg is P-vs-anchor). */
     /* type FIRST: only the anchor's serial prep may touch e->lr_seed_valid --
  * a v3 driver-side B prep runs concurrent with the API thread's pops,
  * which rewrite it (stash_lr_seed). */
