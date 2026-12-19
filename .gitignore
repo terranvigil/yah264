@@ -63,3 +63,8 @@ site/_build/
 # A run pointed at the tree root would otherwise leave a board's worth of
 # bitstreams and logs in the index.
 /results/
+
+# owner blog drafts, not part of the repo
+/blog.txt
+/blog-charts/
+/blog-chart-*.png
