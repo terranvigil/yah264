@@ -7700,10 +7700,11 @@ void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double am
     int y0 = by     < 0 ? 0 : (by     >= hmb ? hmb - 1 : by);
     int y1 = by + 1 < 0 ? 0 : (by + 1 >= hmb ? hmb - 1 : by + 1);
     double *r0 = grid + (size_t)y0 * wmb, *r1 = grid + (size_t)y1 * wmb;
-    if (w0) r0[x0] += amt * w0 / 1024.0;
-    if (w1) r0[x1] += amt * w1 / 1024.0;
-    if (w2) r1[x0] += amt * w2 / 1024.0;
-    if (w3) r1[x1] += amt * w3 / 1024.0;
+    /* A zero weight adds +-0.0, a no-op: amt is finite and every grid starts at +0.0. */
+    r0[x0] += amt * w0 / 1024.0;
+    r0[x1] += amt * w1 / 1024.0;
+    r1[x0] += amt * w2 / 1024.0;
+    r1[x1] += amt * w3 / 1024.0;
 }
 
 /* Precompute the quarter-pel subpel phase-planes of one lr_w*lr_h reference
