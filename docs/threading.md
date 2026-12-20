@@ -102,9 +102,15 @@ written, so when the two rows run in different groups those cells move
 between caches. On an EPYC 9R14 with 8 cores per L3, 8 threads split over two
 groups used about as much CPU time as 16 threads.
 
-When the process's CPU mask spans two or more L3 domains, the pool binds each
-worker to the CPUs of one domain. Workers go to domains in proportion to each
-domain's share of the mask.
+When the creating thread's CPU mask spans two or more L3 domains, the pool does two
+things:
+
+- It binds each worker to the CPUs of one domain. Workers go to domains in
+  proportion to each domain's share of the mask.
+- It prefers to give a worker a row whose row above ran in the same domain,
+  both when a worker picks its next row and when a new row wakes an idle
+  worker. This is a preference only: no worker sleeps while a row is
+  ready, whatever its domain.
 
 `y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
 keeps only the CPUs in the affinity mask. A container limited to part of a
@@ -113,7 +119,7 @@ sysfs, when a domain holds only one CPU of the mask (binding would pin a
 worker to that CPU), or when the pool is narrower than the mask. The last
 case covers GOP-parallel workers, whose small pools would otherwise all bind
 to the first domains. Output doesn't change, because the domain only decides
-which worker runs a cell.
+which worker runs a row.
 
 ### Frames overlapping inside a GOP
 
@@ -222,6 +228,7 @@ nothing promises it, an optimization that breaks the repeat can still ship.
 | greedy split keeps the g x k total | Wavefront ramp gaps let a sleeping worker free its core. | Trimming the oversubscribed total down to N read 0.89x on an 8-GOP clip |
 | per-frame input retirement | Fewer page faults. | Holds 17 frames against 300 for whole-GOP retirement, on 300 frames at 18 threads. About 3% faster |
 | seek reader for files | The store is bounded by construction. The in-order reader let a starving worker drag it far ahead. | 0.6 GiB of store on a ten-minute title against 6.6 GiB for the in-order reader |
+| workers bound to their L3 domain, rows kept in the domain of the row above | Row r reads what row r-1 just wrote. | On the EPYC at 16 threads: 3.4% less wall on pedestrian and 2.7% on riverbed, 3% to 5% less CPU. At 8 threads over two domains: 6.6% and 6.0% less wall. Binding alone was within noise at 16 threads. Machines with one L3 don't change |
 
 ## What didn't work
 
@@ -266,9 +273,10 @@ nothing promises it, an optimization that breaks the repeat can still ship.
 - **Time against local disk.** A source on an external drive makes I/O the
   limit and can turn a thread-count reading upside down.
 - **`Y264_L3_SCHED` and `Y264_L3_FAKE` test the cache-domain scheduling** in
-  dev_knobs builds. `Y264_L3_SCHED` is 0 for off and 1 to bind.
-  `Y264_L3_FAKE=N` splits the mask into N domains, which lets a machine with
-  one L3 run the code.
+  dev_knobs builds. `Y264_L3_SCHED` is 0 for off, 1 to bind only, 2 to
+  steer rows only and 3 for both. `Y264_L3_FAKE=N` splits the mask into N
+  domains, which lets a machine with one L3 run the code. `Y264_NTP_PROF=1`
+  prints how many row claims follow a row from another domain.
 - Daytime speed work is judged by instruction counts and CPU-seconds
   (`scripts/instr-ratio.sh`). `scripts/stress_threads.py` and
   `scripts/tsan_catch.sh` are the hang and race gates.
