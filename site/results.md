@@ -323,7 +323,8 @@ command-line encoders on stdin. The ten-clip board runs both as libraries in one
 ffmpeg process instead.
 
 Both get the same thread count: one for goal 1, and 0 (auto, as each ships) for
-goals 2 and 3. Our auto is the smaller of the online core count and 16.
+goals 2 and 3. Our auto is the smaller of the online core count and 16; on
+Linux an affinity mask or cgroup quota caps it too.
 
 x264's configure always adds `-fno-tree-vectorize`, which denies its C the
 auto-vectorization ours gets. For the pure C rows we build x264 with

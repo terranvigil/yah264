@@ -1238,7 +1238,7 @@ cost on threaded encodes.
 
 | Option | Argument | Default | What it does |
 | --- | --- | --- | --- |
-| `--threads` | N or `auto` | 0 = auto: online cores, at most 16 | Total thread budget, split across GOP workers and in-frame wavefront threads. |
+| `--threads` | N or `auto` | 0 = auto: online cores (on Linux capped by affinity and cgroup quota), at most 16 | Total thread budget, split across GOP workers and in-frame wavefront threads. |
 | `--max-memory` | MiB | half of physical RAM | Memory budget for the threaded encode. When the GOP workers wouldn't fit, fewer run at once, each with a wider wavefront. See [Memory](#memory-the-parallel-path-streams-through-a-bounded-window). |
 | `--sync-lookahead` | frames or `auto` | auto | Input frames buffered so the lookahead runs ahead on its own thread. `0` disables. A negative count is refused. |
 
@@ -1762,7 +1762,7 @@ x264 user expects, and `keyint_min` 0 is auto in both. These still surprise
 people:
 
 - `param.threads` is a budget for one encoder instance. 0 picks the machine's
-  thread count, capped at 16, 1 is serial and N means up to N, so `threads = 8`
+  thread count, capped at 16 and on Linux by affinity and cgroup quota, 1 is serial and N means up to N, so `threads = 8`
   gets a wavefront of 8. `frame_threads` is still the explicit low-level width
   and wins when set, which lets the CLI's GOP workers each take their own
   share.

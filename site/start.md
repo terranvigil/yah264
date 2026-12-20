@@ -127,6 +127,7 @@ documents every flag, its default and how it differs from x264. Beyond the
 
 `--threads` defaults to auto: the smaller of your core count and 16, capped by
 what the picture can absorb. An explicit `--threads N` is clamped the same way.
+On Linux, auto counts only the CPUs your affinity mask and cgroup quota allow.
 The [design page](design.md) explains the conservative 16 and the caps.
 
 The threaded path streams, writing each GOP as it finishes, so clip length

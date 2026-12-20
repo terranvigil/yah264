@@ -84,7 +84,7 @@ The three tiers mean this:
 | knob | default | reader |
 |---|---|---|
 | `Y264_ADME_LOG` | 0 | src/encoder/encoder.c:7181 |
-| `Y264_ASM_OFF` | 0 | src/common/cpu.c:218 |
+| `Y264_ASM_OFF` | 0 | src/common/cpu.c:221 |
 | `Y264_B8_STAT` | 0 | src/encoder/mbcode.c:7476 |
 | `Y264_BLATE_STAT` | ? | src/encoder/encoder.c:6118 |
 | `Y264_BPROF` | 0 | src/encoder/mbcode.c:8329 |
@@ -127,7 +127,7 @@ The three tiers mean this:
 | `Y264_RC_PLAY` | ? | src/encoder/rcreplay.h:157 |
 | `Y264_RC_PLAY_K` | 1.0 | src/encoder/rcreplay.h:177 |
 | `Y264_RC_REC` | ? | src/encoder/rcreplay.h:157 |
-| `Y264_SIMD_FORCE` | unset | src/common/cpu.c:213 |
+| `Y264_SIMD_FORCE` | unset | src/common/cpu.c:216 |
 | `Y264_SKIP_ORACLE` | ? | src/encoder/skiporacle.c:35 |
 | `Y264_SKIP_ORACLE_AT` | pre | src/encoder/skiporacle.c:47 |
 | `Y264_SKIP_ORACLE_SIDE` | ? | src/encoder/skiporacle.c:37 |

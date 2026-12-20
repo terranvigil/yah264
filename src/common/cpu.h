@@ -165,10 +165,18 @@ enum {
     Y264_ASM_SCAN    = 1u << 8,  /* zig-zag scan / RDOQ coefficient marshalling */
     Y264_ASM_ALL     = 0x1ffu,
 };
-/* The machine's thread budget: every online core, resolved once and cached.
+/* The machine's thread budget: every core the process may use, resolved once
+ * and cached, then capped by the calling thread's affinity mask on Linux.
  * Answers "how much machine is there", never "how much can this picture use" --
  * the caller clamps to yah264_frame_thread_cap. */
 int y264_machine_threads(void);
+/* the same before the cache and the affinity cap */
+int y264_machine_threads_uncached(void);
+
+/* CPUs a cgroup quota allows, rounded up; 0 = unlimited or unparsable.
+ * v2 takes cpu.max, v1 takes cpu.cfs_quota_us and cpu.cfs_period_us. */
+int y264_cgroup2_cpus(const char *cpu_max);
+int y264_cgroup1_cpus(const char *cfs_quota, const char *cfs_period);
 
 extern uint32_t y264_asm_off_;
 

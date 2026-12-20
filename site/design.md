@@ -45,7 +45,8 @@ encoder reconstructed.
 Every core can make an encoder slower. A picture absorbs only so much
 concurrency before coordination costs more than it buys: a 352 by 288 CIF
 frame runs out of independent rows quickly, a 1080p frame much later. Auto
-takes the smaller of the core count and 16, then the picture caps it:
+takes the smaller of the core count and 16 (on Linux, only the CPUs the
+affinity mask and cgroup quota allow count), then the picture caps it:
 
 | picture | thread cap |
 |---|--:|

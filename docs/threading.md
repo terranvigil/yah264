@@ -20,14 +20,18 @@ resolved width is
 
 ```
 min(request or auto, yah264_frame_thread_cap(width, height))
-auto = min(online cores, 16)
+auto = min(online cores, affinity mask, cgroup CPU quota, 16)
 ```
 
 `y264_machine_threads()` in `src/common/cpu.c` counts the cores. On Apple
 Silicon it sums every level in `hw.nperflevels` without assuming which is the
-performance tier. Elsewhere it uses `sysconf(_SC_NPROCESSORS_ONLN)`. The
-ceiling of 16 applies to auto only. An explicit request passes through,
-although the picture cap still clamps it.
+performance tier. Elsewhere it uses `sysconf(_SC_NPROCESSORS_ONLN)`. On
+Linux the count is capped by the affinity mask and the cgroup CPU quota
+(v1 or v2, the smallest limit up the hierarchy, rounded up), so auto under
+`taskset` or in a container can resolve to fewer threads, and its output
+then differs from an unlimited run. The ceiling of 16 applies to auto only.
+An explicit request passes through, although the picture cap still clamps
+it.
 
 `yah264_frame_thread_cap` depends on the picture alone. For R macroblock rows
 and C columns, with k frames overlapping `lag` rows apart:

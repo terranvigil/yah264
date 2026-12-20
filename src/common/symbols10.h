@@ -170,6 +170,8 @@
 #define y264_cavlc_run_before           y264_cavlc_run_before_10
 #define y264_cavlc_total_zeros          y264_cavlc_total_zeros_10
 #define y264_cavlc_warm                 y264_cavlc_warm_10
+#define y264_cgroup1_cpus               y264_cgroup1_cpus_10
+#define y264_cgroup2_cpus               y264_cgroup2_cpus_10
 #define y264_chroma422_dc               y264_chroma422_dc_10
 #define y264_chroma_dc420_rt            y264_chroma_dc420_rt_10
 #define y264_chroma_qp                  y264_chroma_qp_10
@@ -330,6 +332,7 @@
 #define y264_lr_hp_row_neon             y264_lr_hp_row_neon_10
 #define y264_lr_hp_row_sse4             y264_lr_hp_row_sse4_10
 #define y264_machine_threads            y264_machine_threads_10
+#define y264_machine_threads_uncached   y264_machine_threads_uncached_10
 #define y264_mb_dauto_stride            y264_mb_dauto_stride_10
 #define y264_mb_qp                      y264_mb_qp_10
 #define y264_mb_qpd_cabac               y264_mb_qpd_cabac_10

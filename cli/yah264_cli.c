@@ -1496,7 +1496,8 @@ static void usage(const char *argv0)
  * 4095 bytes ISO C99 guarantees a compiler will take. */
     fprintf(stderr,
         "  --threads N        total thread budget, split between GOP workers and\n"
-        "                     row wavefronts (0/auto = min(cores, 16)).\n"
+        "                     row wavefronts (0/auto = min(cores, 16); on Linux\n"
+        "                     the affinity mask and cgroup quota cap the cores).\n"
         "                     The threaded path streams the input. From a file each\n"
         "                     GOP in flight holds 16 frames of read-ahead; from a\n"
         "                     pipe the window is (--threads + 1) x --keyint frames\n"
