@@ -36,7 +36,7 @@ OURS = [
     ('mb-tree', r'(mbtree|^mbt_)'),
     ('deblock', r'deblock'),
     ('entropy emit (pass 2)', r'^(emit_|y264_frame_emit|y264_cabac_encode|cabac_write|write_|y264_cavlc)'),
-    ('hpel + ref store + borders', r'(hpel|dpb_store|extend|pad_input|copy_planes|border)'),
+    ('hpel + ref store + borders', r'(hpel|dpb_store|extend|pad_input|pad_band|pad_rows|copy_planes|border)'),
     ('motion search', r'^(y264_me_|probe_|me_search|subpel|qpel|eval_inter_part)'),
     ('macroblock analysis (RD, transform)', r'^(analyze_|frame_analyze|y264_frame_analyze|mb_|encode_|rdoq|trellis|est_)'),
     ('pool/staircase plumbing', r'^(ntp_|stair_|run_row|wf_|pool_)'),
