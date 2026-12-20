@@ -7624,7 +7624,8 @@ static void mbtree_psw_k(yah264_encoder_t *e, long key, pixel *const *pl,
  * anchor through its lowres MV field. The walk stops at the next IDR (nothing
  * beyond it depends on the current GOP), which is also why the window can span
  * GOPs without breaking per-GOP thread determinism. */
-static void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double amt);
+static inline __attribute__((always_inline))
+void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double amt);
 
 static void la_chain_prop(yah264_encoder_t *e, double *prop)
 {
@@ -7685,7 +7686,8 @@ static void la_chain_prop(yah264_encoder_t *e, double *prop)
 
 /* Quarter-pel splat (8-lowres-px MB cell = 32 quarter-units,
  * the x>>5 / x&31 bilinear of mbtree_propagate_list). tx32/ty32 = mx*32 + mv_qpel. */
-static void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double amt)
+static inline __attribute__((always_inline))
+void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double amt)
 {
     int bx = tx32 >> 5, by = ty32 >> 5;
     int dx = tx32 - bx * 32, dy = ty32 - by * 32;
