@@ -59,7 +59,7 @@ under a frame pipeline, as the [threading](threading.md) page explains.
 | ARM with the dot-product extension: Apple M1 and later, Graviton2 and later | NEON + dot product | 3 extra | shipped, measured |
 | x86-64, anything since 2008 | SSE4.2 | 58 | shipped, checked, not timed |
 | x86-64 with AVX2, most chips from the last decade | AVX2 | 58 | shipped, checked, timed on a cloud machine |
-| x86-64 with AVX-512 | AVX-512 | 18, pixel comparison only | shipped, on by default where the chip has it; timed on AMD and Intel |
+| x86-64 with AVX-512 | AVX-512 | 7, pixel comparison only | shipped, on by default where the chip has it; timed on AMD and Intel |
 
 The [results](results.md) page's parity tables come from the ARM tier on the
 Mac, with separate cloud readings for arm64 and x86-64. The three dot-product

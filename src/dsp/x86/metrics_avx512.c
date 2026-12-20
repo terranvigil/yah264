@@ -9,13 +9,12 @@
  *
  * WHAT THE WIDER REGISTER BUYS, AND WHAT IT DOES NOT.
  *
- * A zmm holds four 16-byte rows, so a 16-wide SAD takes one PSADBW per four
- * rows where AVX2 took two, and a batch of four candidates folds its four
- * accumulators into one register before the horizontal sum. The loads do not
- * shrink: each row is its own address, so a four-row register costs four
- * loads at any width. That is why the single 8x8 SATD stays on AVX2: its
- * folded 256-bit form is already one pass, and a 512-bit one would gather
- * eight 8-byte rows for the same arithmetic.
+ * A zmm holds four 16-byte rows, but the loads do not shrink: each row is its
+ * own address, so a four-row register costs four loads at any width. That is
+ * why the single 8x8 SATD stays on AVX2: its folded 256-bit form is already
+ * one pass, and a 512-bit one would gather eight 8-byte rows for the same
+ * arithmetic. SAD stays on AVX2 too: packing four rows per PSADBW lost to the
+ * two-row AVX2 form in whole encodes (docs/simd.md).
  *
  * AVX-512 HAS NO HORIZONTAL ADD, so the SATD here is a different sequence and
  * not the AVX2 one widened. Two identities replace the hadd pairs:
@@ -55,118 +54,12 @@ static inline __m512i z_rows4(const uint8_t *p0, const uint8_t *p1,
     return _mm512_inserti32x4(v, y264_ld128(p3), 3);
 }
 
-static inline __m512i z_rows4x16(const uint8_t *p, int s)
-{
-    return z_rows4(p, p + s, p + 2 * s, p + 3 * s);
-}
-
 /* Two eight-byte rows as one 128-bit lane, low then high. */
 static inline __m128i x_rows2x8(const uint8_t *p, const uint8_t *q)
 {
     return _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(y264_ld64(p)),
                                          (const double *)(const void *)q));
 }
-
-/* Eight rows of eight, two per lane: one register per 8x8 block. */
-static inline __m512i z_rows8x8(const uint8_t *p, int s)
-{
-    __m512i v = _mm512_castsi128_si512(x_rows2x8(p, p + s));
-    v = _mm512_inserti32x4(v, x_rows2x8(p + 2 * s, p + 3 * s), 1);
-    v = _mm512_inserti32x4(v, x_rows2x8(p + 4 * s, p + 5 * s), 2);
-    return _mm512_inserti32x4(v, x_rows2x8(p + 6 * s, p + 7 * s), 3);
-}
-
-/* ---- the SAD reductions --------------------------------------------------
- *
- * PSADBW leaves a partial sum below 2^16 in the low half of every qword. Two
- * accumulators share a register by shifting the second into the high half,
- * two such registers interleave into one, and the per-lane pair add leaves
- * (a0, a1, a2, a3) in every 128-bit lane; the lanes then fold to one xmm of
- * the four scores, in order. */
-static inline __m128i z_sad_fold4(__m512i a0, __m512i a1, __m512i a2, __m512i a3)
-{
-    __m512i x01 = _mm512_or_si512(a0, _mm512_slli_epi64(a1, 32));
-    __m512i x23 = _mm512_or_si512(a2, _mm512_slli_epi64(a3, 32));
-    __m512i y = _mm512_add_epi32(_mm512_unpacklo_epi64(x01, x23),
-                                 _mm512_unpackhi_epi64(x01, x23));
-    __m256i h = _mm256_add_epi32(_mm512_castsi512_si256(y),
-                                 _mm512_extracti64x4_epi64(y, 1));
-    return _mm_add_epi32(_mm256_castsi256_si128(h),
-                         _mm256_extracti128_si256(h, 1));
-}
-
-/* Two accumulators: (a0, a1) in dwords 0 and 1 of the result. */
-static inline __m128i z_sad_fold2(__m512i a0, __m512i a1)
-{
-    __m512i x = _mm512_or_si512(a0, _mm512_slli_epi64(a1, 32));
-    __m256i h = _mm256_add_epi32(_mm512_castsi512_si256(x),
-                                 _mm512_extracti64x4_epi64(x, 1));
-    __m128i v = _mm_add_epi32(_mm256_castsi256_si128(h),
-                              _mm256_extracti128_si256(h, 1));
-    return _mm_add_epi32(v, _mm_unpackhi_epi64(v, v));
-}
-
-/* Exactly three ints: the caller's array has no fourth slot. */
-static inline void st_scores3(int scores[3], __m128i v)
-{
-    _mm_storel_epi64((__m128i *)(void *)scores, v);
-    scores[2] = _mm_extract_epi32(v, 2);
-}
-
-/* ---- SAD, four, three and two candidates ---------------------------------
- *
- * Sixteen-wide: four rows per register, h / 4 passes. Eight-wide: a whole
- * 8x8 per register, h / 8 passes. One pass of source loads serves every
- * candidate, as in the AVX2 twins. */
-#define Y264_SADMULTI_AVX512(w, h, step, ROWS)                                     \
-void y264_sad_quad_##w##x##h##_avx512(const pixel *src, int ss, const pixel *r0, \
-                                    const pixel *r1, const pixel *r2,          \
-                                    const pixel *r3, int rs, int scores[4])    \
-{                                                                              \
-    __m512i a0 = _mm512_setzero_si512(), a1 = a0, a2 = a0, a3 = a0;            \
-    for (int y = 0; y < (h); y += (step)) {                                    \
-        __m512i s = ROWS(src + y * ss, ss);                                    \
-        a0 = _mm512_add_epi64(a0, _mm512_sad_epu8(s, ROWS(r0 + y * rs, rs)));  \
-        a1 = _mm512_add_epi64(a1, _mm512_sad_epu8(s, ROWS(r1 + y * rs, rs)));  \
-        a2 = _mm512_add_epi64(a2, _mm512_sad_epu8(s, ROWS(r2 + y * rs, rs)));  \
-        a3 = _mm512_add_epi64(a3, _mm512_sad_epu8(s, ROWS(r3 + y * rs, rs)));  \
-    }                                                                          \
-    _mm_storeu_si128((__m128i *)(void *)scores, z_sad_fold4(a0, a1, a2, a3));  \
-}                                                                              \
-void y264_sad_trio_##w##x##h##_avx512(const pixel *src, int ss, const pixel *r0, \
-                                    const pixel *r1, const pixel *r2, int rs,  \
-                                    int scores[3])                             \
-{                                                                              \
-    __m512i a0 = _mm512_setzero_si512(), a1 = a0, a2 = a0;                     \
-    for (int y = 0; y < (h); y += (step)) {                                    \
-        __m512i s = ROWS(src + y * ss, ss);                                    \
-        a0 = _mm512_add_epi64(a0, _mm512_sad_epu8(s, ROWS(r0 + y * rs, rs)));  \
-        a1 = _mm512_add_epi64(a1, _mm512_sad_epu8(s, ROWS(r1 + y * rs, rs)));  \
-        a2 = _mm512_add_epi64(a2, _mm512_sad_epu8(s, ROWS(r2 + y * rs, rs)));  \
-    }                                                                          \
-    st_scores3(scores, z_sad_fold4(a0, a1, a2, _mm512_setzero_si512()));       \
-}
-#define Y264_SADMULTI2_AVX512(w, h, step, ROWS)                                    \
-void y264_sad_pair_##w##x##h##_avx512(const pixel *src, int ss, const pixel *r0, \
-                                    const pixel *r1, int rs, int scores[2])    \
-{                                                                              \
-    __m512i a0 = _mm512_setzero_si512(), a1 = a0;                              \
-    for (int y = 0; y < (h); y += (step)) {                                    \
-        __m512i s = ROWS(src + y * ss, ss);                                    \
-        a0 = _mm512_add_epi64(a0, _mm512_sad_epu8(s, ROWS(r0 + y * rs, rs)));  \
-        a1 = _mm512_add_epi64(a1, _mm512_sad_epu8(s, ROWS(r1 + y * rs, rs)));  \
-    }                                                                          \
-    _mm_storel_epi64((__m128i *)(void *)scores, z_sad_fold2(a0, a1));          \
-}
-Y264_SADMULTI_AVX512(16, 16, 4, z_rows4x16)
-Y264_SADMULTI_AVX512(16, 8, 4, z_rows4x16)
-Y264_SADMULTI_AVX512(8, 16, 8, z_rows8x8)
-Y264_SADMULTI_AVX512(8, 8, 8, z_rows8x8)
-/* No 8x8 pair: one register per candidate leaves nothing for the fold to
- * share, and it counts the same as the AVX2 twin. */
-Y264_SADMULTI2_AVX512(16, 16, 4, z_rows4x16)
-Y264_SADMULTI2_AVX512(16, 8, 4, z_rows4x16)
-Y264_SADMULTI2_AVX512(8, 16, 8, z_rows8x8)
 
 /* ---- the SATD core -------------------------------------------------------- */
 

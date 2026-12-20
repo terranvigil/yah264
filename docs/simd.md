@@ -53,13 +53,12 @@ The partial tiers have these kernels:
 | SA8D | 16x16 | 16x16 |
 | texture/AC | 16x16 | 16x16 |
 | SATD x4 | 8x8 | 8x8 |
-| batched SAD, three or four candidates | | 16x16, 16x8, 8x16, 8x8 |
-| batched SAD, two candidates | | 16x16, 16x8, 8x16 |
 | forward quant | yes | |
 
 Because AVX-512 has no horizontal add, its Hadamard's last stage uses
-`|x+y| + |x-y| = 2·max(|x|, |y|)`. The single 8x8 SATD, the 8x8 SAD pair and
-motion compensation stay on AVX2. The AVX-512 MC file
+`|x+y| + |x-y| = 2·max(|x|, |y|)`. The single 8x8 SATD, every SAD and motion
+compensation stay on AVX2. A four-row AVX-512 SAD made whole encodes slower
+than the AVX2 SAD on both AMD and Intel. The AVX-512 MC file
 (`src/dsp/x86/interp_avx512.c`) stays empty until an MC kernel beats AVX2 on
 both AMD and Intel.
 
@@ -267,7 +266,7 @@ manual.
 |---|---|
 | Intrinsics, no assembly | Reviewable as C. One source compiles for SSE4.2 and AVX2 with different flags. Hand assembly may still win on a few kernels once timings point at them. |
 | SSE4.2 as the x86 floor, AVX2 as the main tier | AVX2 pays only where the data is at least 16 lanes wide. Short rows leave half the register idle, so those kernels match SSE4.2. |
-| AVX-512 built by default | On one binary with identical output, it takes 0.966x AVX2's one-thread CPU time on an AMD EPYC 9R14 and 0.964x on an Intel Xeon 8488C. |
+| AVX-512 built by default | On one binary with identical output, it takes 0.966x AVX2's one-thread CPU time on an AMD EPYC 9R14 and 0.964x on an Intel Xeon 8488C, measured while the tier still had its own SAD batches. |
 | AVX-512 limited to pixel metrics | The pixel kernels win on both vendors. MC has no AVX-512 kernel yet. |
 | SVE only at 256 bits or wider | At 128 bits it did no better than NEON. On Graviton3 it takes 0.976x NEON's CPU time on one binary. |
 | Unaligned loads everywhere | Frame planes are plain `malloc` with a border offset. Nothing promises alignment. |

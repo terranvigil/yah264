@@ -135,7 +135,7 @@ checkasm tests every kernel against its plain C version and benchmarks it.
 |---|---|---|
 | NEON | ARM. It came first, because Apple silicon is the development machine. | about 4,000 lines in five files |
 | SSE4.2, AVX2 | x86-64, picked at run time | the same kernel families as NEON |
-| AVX-512 | x86-64 chips that have it, included in every x86-64 build | pixel comparisons. They beat AVX2 on both an AMD and an Intel machine. |
+| AVX-512 | x86-64 chips that have it, included in every x86-64 build | pixel comparisons. They beat AVX2 on both an AMD and an Intel machine, measured while the tier still had its own SAD kernels. |
 | SVE | Linux ARM servers with 256-bit SVE, such as AWS Graviton3 | replaces the widest NEON kernels |
 
 The [SIMD notes](https://github.com/terranvigil/yah264/blob/main/docs/simd.md)
