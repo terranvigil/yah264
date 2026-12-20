@@ -427,3 +427,97 @@ int y264_machine_threads(void)
 #endif
     return v;
 }
+
+#if defined(__linux__)
+/* Mark each CPU of a sysfs list ("0-7,16-23") still at -2 as domain `val`. */
+static void mark_cpu_list(const char *s, signed char *dom, int val)
+{
+    while (*s >= '0' && *s <= '9') {
+        char *e;
+        long a = strtol(s, &e, 10), b = a;
+        if (*e == '-')
+            b = strtol(e + 1, &e, 10);
+        for (long c = a; c <= b && c < Y264_L3_MAXCPU; c++)
+            if (dom[c] == -2) dom[c] = (signed char)val;
+        s = (*e == ',') ? e + 1 : e;
+    }
+}
+
+/* the shared_cpu_list of the cache whose level file reads 3, or 0 */
+static int read_l3_list(int cpu, char *buf, int len)
+{
+    for (int i = 0; i < 8; i++) {
+        char path[96], lv[8] = {0};
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/level", cpu, i);
+        FILE *f = fopen(path, "r");
+        if (!f)
+            return 0;
+        int ok = fgets(lv, sizeof lv, f) && atoi(lv) == 3;
+        fclose(f);
+        if (!ok)
+            continue;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpu, i);
+        f = fopen(path, "r");
+        if (!f)
+            return 0;
+        ok = fgets(buf, len, f) != NULL;
+        fclose(f);
+        return ok;
+    }
+    return 0;
+}
+#endif
+
+int y264_l3_domains(signed char dom[Y264_L3_MAXCPU], int nthreads)
+{
+    signed char d[Y264_L3_MAXCPU];
+    int ncpu = 0, ndom = 0;
+    const char *fake = y264_env("Y264_L3_FAKE");
+    int nfake = fake ? atoi(fake) : 0;
+    memset(d, -1, sizeof d);
+    /* -2 = in the mask, domain not yet known */
+#if defined(__linux__)
+    cpu_set_t m;
+    if (sched_getaffinity(0, sizeof m, &m) != 0)
+        return 1;
+    for (int c = 0; c < Y264_L3_MAXCPU && c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, &m)) { d[c] = -2; ncpu++; }
+#else
+    if (nfake < 2)
+        return 1;
+    ncpu = y264_machine_threads();
+    for (int c = 0; c < ncpu && c < Y264_L3_MAXCPU; c++) d[c] = -2;
+#endif
+    if (nthreads < ncpu)
+        return 1;
+    if (nfake >= 2) {
+        if (nfake > ncpu) nfake = ncpu;
+        if (nfake > Y264_L3_MAXDOM) nfake = Y264_L3_MAXDOM;
+        for (int c = 0, k = 0; c < Y264_L3_MAXCPU; c++)
+            if (d[c] == -2) d[c] = (signed char)(k++ * nfake / ncpu);
+        ndom = nfake;
+    }
+#if defined(__linux__)
+    for (int c = 0; c < Y264_L3_MAXCPU && nfake < 2; c++) {
+        char buf[4096];
+        if (d[c] != -2)
+            continue;
+        if (ndom == Y264_L3_MAXDOM || !read_l3_list(c, buf, sizeof buf))
+            return 1;
+        mark_cpu_list(buf, d, ndom);
+        if (d[c] == -2)                 /* a list that leaves out its own CPU */
+            return 1;
+        ndom++;
+    }
+#endif
+    if (ndom < 2)
+        return 1;
+    int cnt[Y264_L3_MAXDOM] = {0};
+    for (int c = 0; c < Y264_L3_MAXCPU; c++)
+        if (d[c] >= 0) cnt[d[c]]++;
+    for (int k = 0; k < ndom; k++)
+        if (cnt[k] < 2)                 /* binding to one CPU would be hard pinning */
+            return 1;
+    memcpy(dom, d, sizeof d);
+    return ndom;
+}

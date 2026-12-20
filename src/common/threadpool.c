@@ -25,6 +25,7 @@
  */
 #include "common/threadpool.h"
 #include "env.h"
+#include "cpu.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -34,6 +35,9 @@
 #include <stdint.h>
 #include <limits.h>
 #include <time.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 /* --- Y264_NTP_PROF=1: per-worker wait accounting (zero cost when off: every
  * instrumented path is behind one `p->prof` int test; when on, the cost is two
@@ -344,6 +348,12 @@ struct ntp_pool {
  * woken sleeper can split its stall into dep-wait + wake round-trip. */
     _Atomic uint64_t wsig[NTP_CV_SLOTS];
     _Atomic int      idlers;                  /* workers registered as idle */
+
+    /* L3 domains (ndom > 1 only with several in the mask, see l3_setup).
+     * Scheduling only: they decide which worker runs a row, never what it reads. */
+    int              ndom, l3_bind;
+    signed char     *wdom;                    /* [nthreads] */
+    signed char      cpu_dom[Y264_L3_MAXCPU];
 
     int              shutdown;
     unsigned         seq_next;                /* job registration counter */
@@ -725,6 +735,15 @@ static void *worker_main(void *arg)
     int idx = (int)(intptr_t)((void **)arg)[1];
     free(arg);
     { char nm[24]; snprintf(nm, sizeof nm, "y264-w%d", idx); y264_thread_name(nm); }
+#if defined(__linux__)
+    if (p->l3_bind) {
+        cpu_set_t m;
+        CPU_ZERO(&m);
+        for (int c = 0; c < Y264_L3_MAXCPU && c < CPU_SETSIZE; c++)
+            if (p->cpu_dom[c] == p->wdom[idx]) CPU_SET(c, &m);
+        pthread_setaffinity_np(pthread_self(), sizeof m, &m);   /* best effort */
+    }
+#endif
     struct ntp_wctx w = {0};
 
     pthread_mutex_lock(&p->mtx);
@@ -1003,6 +1022,37 @@ static void *worker_main(void *arg)
     return NULL;
 }
 
+/* Y264_L3_SCHED: 0 off, 1 bind workers to their L3 domain. Worker i takes
+ * the domain of the i-th CPU of the mask in domain order, scaled to the pool. */
+static void l3_setup(struct ntp_pool *p)
+{
+    static _Atomic int mode = -1;
+    int m = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (m < 0) {
+        const char *e = y264_env("Y264_L3_SCHED");
+        m = e ? atoi(e) & 1 : 1;
+        atomic_store_explicit(&mode, m, memory_order_relaxed);
+    }
+    p->ndom = 1;
+    if (!m || p->nthreads < 2)
+        return;
+    int nd = y264_l3_domains(p->cpu_dom, p->nthreads);
+    if (nd < 2)
+        return;
+    int cnt[Y264_L3_MAXDOM] = {0}, ncpu = 0;
+    for (int c = 0; c < Y264_L3_MAXCPU; c++)
+        if (p->cpu_dom[c] >= 0) { cnt[p->cpu_dom[c]]++; ncpu++; }
+    if (!(p->wdom = malloc((size_t)p->nthreads)))
+        return;
+    for (int i = 0, d = 0, cum = cnt[0]; i < p->nthreads; i++) {
+        while ((long)i * ncpu >= (long)cum * p->nthreads && d < nd - 1)
+            cum += cnt[++d];
+        p->wdom[i] = (signed char)d;
+    }
+    p->ndom = nd;
+    p->l3_bind = m & 1;
+}
+
 ntp_pool_t *ntp_pool_create(int nthreads)
 {
     if (nthreads < 1)
@@ -1028,6 +1078,7 @@ ntp_pool_t *ntp_pool_create(int nthreads)
         free(p->in_stack); free(p);
         return NULL;
     }
+    l3_setup(p);
     pthread_mutex_init(&p->mtx, NULL);
     for (int i = 0; i < nthreads; i++) pthread_cond_init(&p->worker_cv[i], NULL);
     pthread_cond_init(&p->slot_cv, NULL);
@@ -1051,7 +1102,7 @@ ntp_pool_t *ntp_pool_create(int nthreads)
             for (int k = 0; k < NTP_CV_SLOTS; k++) pthread_cond_destroy(&p->prog_cv[k]);
             for (int k = 0; k < NTP_MAX_JOBS; k++) pthread_cond_destroy(&p->job[k].done_cv);
             free(p->threads); free(p->worker_cv); free(p->idle_stack);
-            free(p->in_stack); free(p->wprof); free(p);
+            free(p->in_stack); free(p->wprof); free(p->wdom); free(p);
             return NULL;
         }
     }
@@ -1304,6 +1355,7 @@ void ntp_pool_destroy(ntp_pool_t *p)
     free(p->worker_cv);
     free(p->idle_stack);
     free(p->in_stack);
+    free(p->wdom);
     free(p);
 }
 

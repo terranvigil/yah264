@@ -325,6 +325,7 @@
 #define y264_ip_beg                     y264_ip_beg_10
 #define y264_ip_end                     y264_ip_end_10
 #define y264_ip_scope_end               y264_ip_scope_end_10
+#define y264_l3_domains                 y264_l3_domains_10
 #define y264_level_max_br               y264_level_max_br_10
 #define y264_lr_hp_row                  y264_lr_hp_row_10
 #define y264_lr_hp_row_avx2             y264_lr_hp_row_avx2_10

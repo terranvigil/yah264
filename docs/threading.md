@@ -94,6 +94,27 @@ that could read how far a racing row has got would depend on scheduling. A
 pool exists only above a resolved width of 1, so `--threads 1` is the serial
 path.
 
+### Cache domains
+
+Some x86 chips split their cores into groups that each have their own L3,
+such as the core dies of an EPYC. Row r reads the cells row r-1 has just
+written, so when the two rows run in different groups those cells move
+between caches. On an EPYC 9R14 with 8 cores per L3, 8 threads split over two
+groups used about as much CPU time as 16 threads.
+
+When the process's CPU mask spans two or more L3 domains, the pool binds each
+worker to the CPUs of one domain. Workers go to domains in proportion to each
+domain's share of the mask.
+
+`y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
+keeps only the CPUs in the affinity mask. A container limited to part of a
+domain uses that part. It does nothing with one domain, on systems without
+sysfs, when a domain holds only one CPU of the mask (binding would pin a
+worker to that CPU), or when the pool is narrower than the mask. The last
+case covers GOP-parallel workers, whose small pools would otherwise all bind
+to the first domains. Output doesn't change, because the domain only decides
+which worker runs a cell.
+
 ### Frames overlapping inside a GOP
 
 The reference staircase is always on. It lets a frame start before its
@@ -244,6 +265,10 @@ nothing promises it, an optimization that breaks the repeat can still ship.
   recipe.
 - **Time against local disk.** A source on an external drive makes I/O the
   limit and can turn a thread-count reading upside down.
+- **`Y264_L3_SCHED` and `Y264_L3_FAKE` test the cache-domain scheduling** in
+  dev_knobs builds. `Y264_L3_SCHED` is 0 for off and 1 to bind.
+  `Y264_L3_FAKE=N` splits the mask into N domains, which lets a machine with
+  one L3 run the code.
 - Daytime speed work is judged by instruction counts and CPU-seconds
   (`scripts/instr-ratio.sh`). `scripts/stress_threads.py` and
   `scripts/tsan_catch.sh` are the hang and race gates.

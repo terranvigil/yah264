@@ -10,7 +10,7 @@ The three tiers mean this:
 - instrument: measurement machinery. The [instruments catalog](instruments.md) lists one once it has produced a result.
 - arm: a default-off gate still being priced. A refuted arm is removed. The local refused index records its verdict and the commit that removed it.
 
-## default (64)
+## default (65)
 
 | knob | default | reader |
 |---|---|---|
@@ -51,6 +51,7 @@ The three tiers mean this:
 | `Y264_FAST_PSKIP` | 1 | src/encoder/mbcode.c:5760 |
 | `Y264_FLAT_SKIP_DC` | 1 | src/encoder/mbcode.c:11365 |
 | `Y264_GPQ_CONSUME` | 1 | src/encoder/encoder.c:8647 |
+| `Y264_L3_SCHED` | 1 | src/common/threadpool.c:1096 |
 | `Y264_MBT_BLEG_REUSE` | 1 | src/encoder/encoder.c:8637 |
 | `Y264_MBT_BREF` | 1 | src/encoder/encoder.c:250 |
 | `Y264_MBT_PAIR_SCALE` | 1 | src/encoder/encoder.c:8091 |
@@ -79,7 +80,7 @@ The three tiers mean this:
 | `Y264_WF_CAPK` | -2 | src/encoder/encoder.c:4025 |
 | `Y264_WP_FINE` | 1 | src/encoder/encoder.c:1336 |
 
-## instrument (57)
+## instrument (58)
 
 | knob | default | reader |
 |---|---|---|
@@ -108,6 +109,7 @@ The three tiers mean this:
 | `Y264_GPQ_WARMUP` | 24 | src/encoder/gpu.c:104 |
 | `Y264_GPU_PHASEA` | 0 | src/encoder/gpu.c:44 |
 | `Y264_HEX_ORACLE` | 0 | src/encoder/motion.c:751 |
+| `Y264_L3_FAKE` | 0 | src/common/cpu.c:475 |
 | `Y264_LA_BUF` | ? | src/encoder/encoder.c:924 |
 | `Y264_LA_STAT` | ? | src/encoder/encoder.c:6497 |
 | `Y264_LRSUB_CENSUS` | 0 | src/encoder/encoder.c:7473 |

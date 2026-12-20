@@ -48,13 +48,16 @@ test_control = executable('test_control',
   dependencies : yah264_dep)
 test('control', test_control, timeout : test_timeout_floor)
 
-# these two drive the encoder through Y264_* knobs, which only a dev_knobs
+# these drive the encoder and pool through Y264_* knobs, which only a dev_knobs
 # build reads
 if get_option('dev_knobs')
   test_aqdc = executable('test_aqdc',
     'test_aqdc.c',
     dependencies : yah264_dep)
   test('aqdc', test_aqdc, timeout : test_timeout_floor)
+  # splits only on 4 to 64 CPUs (Linux CI, not the 3-CPU macOS runner)
+  test('threadpool_l3', test_threadpool, env : ['Y264_L3_FAKE=2'],
+       timeout : test_timeout_floor)
 endif
 
 test_deblockqp = executable('test_deblockqp',
