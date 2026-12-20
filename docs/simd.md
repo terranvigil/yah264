@@ -266,7 +266,7 @@ manual.
 |---|---|
 | Intrinsics, no assembly | Reviewable as C. One source compiles for SSE4.2 and AVX2 with different flags. Hand assembly may still win on a few kernels once timings point at them. |
 | SSE4.2 as the x86 floor, AVX2 as the main tier | AVX2 pays only where the data is at least 16 lanes wide. Short rows leave half the register idle, so those kernels match SSE4.2. |
-| AVX-512 built by default | On one binary with identical output, it takes 0.966x AVX2's one-thread CPU time on an AMD EPYC 9R14 and 0.964x on an Intel Xeon 8488C, measured while the tier still had its own SAD batches. |
+| AVX-512 built by default | On one binary with identical output, with the tier capped at run time, it takes 0.966x AVX2's one-thread CPU time on an AMD EPYC 9R14 and 0.964x on an Intel Xeon 8488C, measured while the tier still had its own SAD batches. The 4% to 9% under What didn't work compares a separate build by wall time. |
 | AVX-512 limited to pixel metrics | The pixel kernels win on both vendors. MC has no AVX-512 kernel yet. |
 | SVE only at 256 bits or wider | At 128 bits it did no better than NEON. On Graviton3 it takes 0.976x NEON's CPU time on one binary. |
 | Unaligned loads everywhere | Frame planes are plain `malloc` with a border offset. Nothing promises alignment. |
@@ -283,6 +283,25 @@ ranges span sunflower 1080p and crowd_run 4K.
 | Intel Xeon 8488C | AVX2 | 0.83 to 0.88 | 0.88 to 0.99 |
 | Intel Xeon 8488C | AVX-512 | 0.78 to 0.82 | 0.84 to 0.97 |
 | AWS Graviton3 | SVE | 0.62 to 0.67 | 0.65 to 0.74 |
+
+The AVX-512 rows were measured before the SAD kernels moved to AVX2.
+
+In the parity rows, with SIMD on at one pinned vCPU and the file sizes
+matched, yah264 takes this share of x264's wall time. Each figure is a
+geometric mean over five clips from 1080p to 4K.
+
+| machine | tier | wall time against x264 |
+|---|---|--:|
+| AMD EPYC 9R14 | AVX-512 | 0.74 |
+| Intel Xeon 8488C | AVX-512 | 0.78 |
+| AWS Graviton4 | NEON | 0.63 |
+
+yah264 retires 3% to 11% fewer instructions on x86-64 than on arm64. At one thread
+its time on the x86 machines is 0.92 to 0.98 of Graviton4's. The ratio is worse on x86
+for two reasons. x264 has x86-only assembly for entropy cost, trellis and
+motion search, which run as C in its arm64 build. And Neoverse-V2 runs
+yah264 at 3.1 to 3.2 instructions per cycle, against 2.1 to 2.5 on the two x86
+chips.
 
 ## What didn't work
 
@@ -301,18 +320,18 @@ ranges span sunflower 1080p and crowd_run 4K.
 | AVX-512 pricing of every 8x8 significance and last context in parallel | Exact, but slower than the scalar walk: 207 cycles per block against 193 on Zen 4. A block codes about ten positions. A round of 16-bit permutes costs more than the positions it covers. |
 | The AVX2 scan-order mask in the 8x8 CABAC paths | Slower than the per-row tables there, dispatch included. |
 | BMI2 and LZCNT in the CABAC engine | No change on EPYC 9R14 or Xeon 8488C at one and two threads. |
+| The AVX2 quad-SAD fold | Under 0.5% end to end, and 1% slower on EPYC in the 16x16 kernel benchmark. |
+| AVX2 in place of AVX-512 across the tier | A `-Davx512=false` build took 4% to 9% more wall time at one pinned vCPU on both vendors, on riverbed and pedestrian 1080p, measured while the tier still had its own SAD batches. |
+| Building the C core for x86-64-v2 or v3 | No faster. v3 vectorizes much more of the C and still gains nothing. |
+| gcc LTO or PGO | Under 1%. |
+| clang PGO plus LTO to close the gap with arm64 | 9% to 10% faster on x86 at one thread, but 12% faster on Graviton4, so the ratio gap stays. Parity is judged with the same compiler on both. |
 
 ## Open questions
 
-- x86 threading at high core counts loses in thread coordination, not
-  kernels. At default threads on 32-vCPU machines:
-
-  | machine | wall time against x264 |
-  |---|---|
-  | Intel Xeon, 1080p | 4% behind |
-  | Intel Xeon, 4K | 10% ahead |
-  | AMD EPYC, 1080p | behind, despite fewer instructions retired |
-
+- Can the x86 ratio to x264 reach arm64's? The remaining kernel candidates
+  (CAVLC length, trellis and the 4x4 estimate) are each worth an estimated
+  0.5% to 1%, well short of the gap. The thread-count misses are in the
+  [threading notes](threading.md#cloud-machines).
 - Several AVX2 kernels re-encode the SSE4.2 body and could use the whole
   register on 16-wide blocks.
 - Would an AVX-512 form pay at 10 bits? x264's 10-bit build retires the same

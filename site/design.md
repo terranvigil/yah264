@@ -62,7 +62,7 @@ picture's critical path, the longest chain that must run in order, well before
 it runs out of cores. On chips with two kinds of core, the last workers go to
 the slow ones and lengthen it. The one measurement behind the default is at
 CIF, where 18 threads read 6 to 11% worse than 8. See the [results page](results.md#by-processor)
-for rented 32- and 96-vCPU runs and the [threading page](threading.html) for the
+for rented 32-vCPU runs and the [threading page](threading.html) for the
 model.
 
 ## Rate control

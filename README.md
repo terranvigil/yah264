@@ -44,17 +44,18 @@ NOTE: Most of the work was on arm64, because an Apple M5 is my development machi
 
 On 52 rate ladders over real titles, yah264 uses a median 10% fewer bits than x264 for the same VMAF v1 score. See the [results page](https://terranvigil.github.io/yah264/results.html) for every cell.
 
-On rented cloud machines:
+The table shows how many times faster yah264 is than x264 on three rented 32-vCPU cloud machines. It's a geometric mean over five clips from 1080p to 4K at the same file size. The all-core goals run on 16 vCPUs fixed with `taskset`. The y4m feeder gets the rest.
 
-| machine | measured | yah264 against x264 |
-|---|---|---|
-| AWS Graviton4 (arm64) | goals 1 to 3 | 1.75x, 2.27x and 1.43x faster |
-| AWS Graviton3 (arm64, SVE) | one thread, CPU time | 26% to 35% less |
-| AMD EPYC (x86-64, AVX2) | one thread, CPU time | 4% to 14% less |
-| AMD EPYC (x86-64, AVX-512, on by default where the chip has it) | one thread, CPU time | 7% to 16% less |
-| Intel Xeon (x86-64, AVX2) | one thread, CPU time | 1% to 12% less |
+| goal | AMD EPYC 9R14 (AVX-512) | Intel Xeon 8488C (AVX-512) | AWS Graviton4 (NEON) |
+|---|--:|--:|--:|
+| 3: as shipped, SIMD on 16 vCPUs | 1.29x | 1.26x | 1.57x |
+| 1: plain C on one thread | 1.68x | 1.65x | 1.73x |
+| 2: plain C on 16 vCPUs | 1.77x | 1.68x | 2.03x |
+| as shipped, whole machine, auto threads | 0.81x | 0.88x | 1.04x |
 
-With every core busy on the Intel machine, yah264 takes 4% longer than x264 at 1080p and 10% less at 4K. x86-64 threading is the next fix.
+yah264 also wins at 1, 2, 4 and 8 vCPUs on every machine and every clip. The ratio to x264 is better on Graviton4 for two reasons. x264's x86 build has hand-written assembly for parts that run as C on arm64. And Graviton4 runs yah264 at more instructions per cycle than the x86 chips do. At one thread, yah264 on the x86 machines takes 0.92 to 0.98 of its time on Graviton4.
+
+Two cells still miss. On the EPYC, yah264 at 16 vCPUs takes 4% longer than on Graviton4, because those 16 vCPUs span two L3 caches and the serial mb-tree pass runs slower there. On the whole machine, auto stops at 16 threads while x264 runs up to 48. x264 wins there on both x86 machines and on two of five clips on Graviton4, although yah264 still wins Graviton4 overall. The [threading notes](docs/threading.md) cover the cause and the plan for both.
 
 ## Verify
 
@@ -80,7 +81,7 @@ A full search encodes each shot several ways in parallel, keeps the best and joi
 
 ## Up next
 
-Next is speed on cloud servers. The x86-64 kernels are written, verified and tuned twice. All-core speed is open: we trail x264 on some clips ([SIMD notes](docs/simd.md)). Then come the convex-hull stages in [the plan](docs/plan.md) and [shot-based encoding](docs/shot-based.md).
+Next is the whole-machine thread count on cloud servers and the 16-vCPU EPYC row ([threading notes](docs/threading.md)). Then come the convex-hull stages in [the plan](docs/plan.md) and [shot-based encoding](docs/shot-based.md).
 
 ## Documentation
 

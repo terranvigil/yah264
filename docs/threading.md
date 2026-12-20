@@ -213,6 +213,80 @@ drops the early-termination speed trades in motion search and partition
 choice. A threaded encode usually repeats at a fixed thread count, but since
 nothing promises it, an optimization that breaks the repeat can still ship.
 
+### Thread count and quality
+
+yah264's output depends on `--threads`. At one thread it's the same
+bitstream on the EPYC, the Xeon and Graviton4.
+
+At 1080p, 32 threads had no measurable bit cost against 16 on one-GOP
+clips and cost 0.1% on a two-GOP one. 24 threads cost nothing on riverbed and
+sunflower. At 4K, 32 threads cost 0.7%. x264 loses more at 4K and at 48 threads. The table gives PSNR BD-rate
+against 16 threads, where a positive figure means more bits for the same
+quality.
+
+| clip | yah264, 32 threads | x264, 32 threads | x264, 48 threads |
+|---|--:|--:|--:|
+| riverbed 1080p | +0.00% | +0.01% | +0.01% |
+| pedestrian 1080p | +0.00% | +0.09% | +0.14% |
+| sunflower 1080p | +0.00% | -0.16% | +1.02% |
+| sunflower 1080p, two GOPs | +0.10% | | |
+| Big Buck Bunny 4K | +0.68% | +2.06% | +2.69% |
+
+Above 16 threads, quality drops on the 4K clip: about 0.7% for yah264 at 32 threads
+and 2% to 3% for x264. At 1080p the loss is 0.1% or less for yah264, and up to
+1% for x264 at 48 threads. Past 16 vCPUs, more vCPUs never change yah264's
+output, because auto stops at 16.
+
+### Cloud machines
+
+The parity rows run both encoders on 1, 2, 4, 8 and 16 vCPUs fixed with
+`taskset`, whole cores first, with the y4m feeder on the other vCPUs. A last
+row runs auto threads on the whole 32-vCPU machine. Each figure is yah264's
+wall time over x264's at the same file size, as a geometric mean over five
+clips from 1080p to 4K, so under 1.00 means yah264 finished first.
+
+| vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
+|---|--:|--:|--:|
+| 1 | 0.74 | 0.78 | 0.63 |
+| 2 | 0.76 | 0.81 | 0.64 |
+| 4 | 0.67 | 0.77 | 0.56 |
+| 8 | 0.67 | 0.75 | 0.54 |
+| 16 | 0.78 | 0.79 | 0.64 |
+| whole machine, auto | 1.23 | 1.14 | 0.96 |
+
+yah264 wins every 1 to 16 vCPU row on every machine and every clip. The
+ratio is worse on x86 for the two reasons the [SIMD notes](simd.md) give:
+x264's x86-only assembly, and yah264's higher instructions per cycle on
+Neoverse-V2. yah264's own wall time against Graviton4's
+on the same row:
+
+| vCPUs | EPYC over Graviton4 | Xeon over Graviton4 |
+|---|--:|--:|
+| 1 | 0.92 | 0.98 |
+| 2 | 0.92 | 1.48 |
+| 4 | 0.92 | 1.48 |
+| 8 | 1.00 | 1.44 |
+| 16 | 1.04 | 1.32 |
+
+A Xeon vCPU is one SMT thread, so its 2 to 16 vCPU rows run on half as many
+cores. Per physical core the Xeon takes 0.80 to 0.87 of Graviton4's time,
+from its 2 to 16 vCPU rows against Graviton4's 1 to 8.
+
+Two rows miss:
+
+- **EPYC at 16 vCPUs is 4% slower than Graviton4.** The EPYC has 8 cores per
+  L3, so 16 vCPUs span two domains. A row that reads cells written in the
+  other domain runs at a higher CPI. At 8 vCPUs, on one domain, the EPYC
+  ties Graviton4. The plan is to run mb-tree propagation in parallel, since
+  that pass is serial and slower on the EPYC, and to keep the other
+  cross-domain reads local: reference frames and the helper threads that
+  aren't bound yet.
+- **Auto threads on the whole machine lose to x264 on both x86 machines,**
+  and on two of five clips on Graviton4. Auto
+  stops at 16 threads on a 32-vCPU machine, while x264 runs up to 48. The plan is
+  to raise the ceiling above 16 where it costs no quality, from a 16, 24 and
+  32 thread sweep on all three machines.
+
 ## What we chose and why
 
 | choice | why | measured |
@@ -243,6 +317,11 @@ nothing promises it, an optimization that breaks the repeat can still ship.
 | frame-parallel model with in-flight RC | Rate control that plans against a peer's predicted size depends on thread count by construction. |
 | holding the whole input | 1.56 MB resident per frame of 720p clip. A two-hour 1080p title needed 501 GiB. The input memory limit is never raised. The input is chunked instead. |
 | waiting on a pipe for the GOP count | A serial read of the whole window before any GOP starts. Early dispatch is the default above one thread. One thread still waits. |
+| 128-byte progress counters | No change, which rules out false sharing on the row counters. |
+| malloc tunables against TLB shootdowns | Cut the shootdown interrupts by 66% to 78%. Wall time stayed flat. |
+| thread priorities, or pinning each worker to one CPU | Neither helped on the EPYC. |
+| the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
+| moving the serial driver work onto the pool, to close the x86 ratio gap to x264 | The driver takes the same share on both architectures, so both would gain alike. It stays a speed item for 16 vCPUs and up. |
 
 ## Open questions
 
