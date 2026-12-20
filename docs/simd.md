@@ -298,6 +298,9 @@ ranges span sunflower 1080p and crowd_run 4K.
 | Kernel for the lowres sub-pel planes | Measured null twice. The compiler already vectorizes the C. |
 | Wider SAD x4 and the vertical chroma deblock edge | The data's shape doesn't fill a register, on x86 as on NEON. |
 | Rounding average in the intra 8x8 edge filter on x86 | Wrong result. The filter needs a truncating halving add. |
+| AVX-512 pricing of every 8x8 significance and last context in parallel | Exact, but slower than the scalar walk: 207 cycles per block against 193 on Zen 4. A block codes about ten positions. A round of 16-bit permutes costs more than the positions it covers. |
+| The AVX2 scan-order mask in the 8x8 CABAC paths | Slower than the per-row tables there, dispatch included. |
+| BMI2 and LZCNT in the CABAC engine | No change on EPYC 9R14 or Xeon 8488C at one and two threads. |
 
 ## Open questions
 
