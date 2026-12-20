@@ -63,6 +63,8 @@
 #   YAH264_ARGS extra/replacement yah264 flags (default: --cabac --bframes 2)
 #   X264_ARGS    extra/replacement x264 flags     (default: --bframes 2 --tune psnr:off)
 #   VMAF_FPS     target VMAF sampling rate in fps  (default 0 = score EVERY frame)
+#   PERF_COMP_ENC_CPUS / PERF_COMP_FEED_CPUS  taskset -c lists for both encoders /
+#                the y4m feeder, the feeder in pipe feed only (default: unpinned)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -269,9 +271,10 @@ vbv_buf=$(printf '%s\n' "$YAH264_ARGS" | sed -n 's/.*--vbv-bufsize \([0-9]*\).*/
 cachedir="$root/tests/.perfcache"
 xkey=""
 if [ "${Y264_REFENC_CACHE:-1}" = 1 ] && [ -z "${OUTDIR:-}" ]; then
+    pin="${PERF_COMP_ENC_CPUS:-}/${PERF_COMP_FEED_CPUS:-}"; [ "$pin" = / ] && pin=""
     # rc_mode is in the key because it changes which rate flag x264 is handed;
     # without it a pre-2026-08-11 CRF entry can answer an ABR question.
-    xkey=$(python3 - "$X264" "$(basename "$clip")" "$N" "$crf" "$X264_ARGS" "$THREADS" "${RUNS:-1}" "$subsample" "$rc_mode" "$x_rc" "vmaf_v1:$(basename "$v1model"):$v1rule$v1scaled:$("$VMAF" --version 2>&1)" <<'KEY'
+    xkey=$(python3 - "$X264" "$(basename "$clip")" "$N" "$crf" "$X264_ARGS" "$THREADS" "${RUNS:-1}" "$subsample" "$rc_mode" "$x_rc" "vmaf_v1:$(basename "$v1model"):$v1rule$v1scaled:$("$VMAF" --version 2>&1)" ${pin:+"pin:$pin"} <<'KEY'
 import hashlib, sys
 h = hashlib.md5()
 h.update(open(sys.argv[1], 'rb').read())
@@ -442,19 +445,22 @@ echo ">> mode: ${mode}"
 # +0.18 on samsung, and park_joy crosses 1.00 because of it. Feeding both from
 # the same producer removes it. PERF_COMP_FEED=file restores the old behaviour.
 feed="${PERF_COMP_FEED:-pipe}"
+enc_pin=""; feed_pin=""
+[ -n "${PERF_COMP_ENC_CPUS:-}" ] && enc_pin="taskset -c $PERF_COMP_ENC_CPUS "
+[ -n "${PERF_COMP_FEED_CPUS:-}" ] && feed_pin="taskset -c $PERF_COMP_FEED_CPUS "
 if [ "$feed" = pipe ]; then
-    n_in="--input-y4m -"; x_in="--demuxer y4m -"; pre="cat '$ref' | "
+    n_in="--input-y4m -"; x_in="--demuxer y4m -"; pre="${feed_pin}cat '$ref' | "
 else
     n_in="--input-y4m '$ref'"; x_in="'$ref'"; pre=""
 fi
 if [ "$rc_mode" = 2pass ]; then
-    n_cmd="${pre}${n_env}'$YAH264' $n_in --pass 1 --stats '$wd/n.stats' $YAH264_ARGS --threads $THREADS -o '$wd/p1.264' && \
-           ${pre}${n_env}'$YAH264' $n_in --pass 2 --stats '$wd/n.stats' $YAH264_ARGS --threads $THREADS -o '$wd/next.264'"
-    x_cmd="${pre}'$X264' --pass 1 --stats '$wd/x.stats' $x_asm $X264_ARGS --threads $THREADS -o '$wd/xp1.264' $x_in && \
-           ${pre}'$X264' --pass 2 --stats '$wd/x.stats' $x_asm $X264_ARGS --threads $THREADS -o '$wd/x264.264' $x_in"
+    n_cmd="${pre}${n_env}${enc_pin}'$YAH264' $n_in --pass 1 --stats '$wd/n.stats' $YAH264_ARGS --threads $THREADS -o '$wd/p1.264' && \
+           ${pre}${n_env}${enc_pin}'$YAH264' $n_in --pass 2 --stats '$wd/n.stats' $YAH264_ARGS --threads $THREADS -o '$wd/next.264'"
+    x_cmd="${pre}${enc_pin}'$X264' --pass 1 --stats '$wd/x.stats' $x_asm $X264_ARGS --threads $THREADS -o '$wd/xp1.264' $x_in && \
+           ${pre}${enc_pin}'$X264' --pass 2 --stats '$wd/x.stats' $x_asm $X264_ARGS --threads $THREADS -o '$wd/x264.264' $x_in"
 else
-    n_cmd="${pre}${n_env}'$YAH264' $n_in $n_rc $YAH264_ARGS --threads $THREADS -o '$wd/next.264'"
-    x_cmd="${pre}'$X264' $x_rc $x_asm $X264_ARGS --threads $THREADS -o '$wd/x264.264' $x_in"
+    n_cmd="${pre}${n_env}${enc_pin}'$YAH264' $n_in $n_rc $YAH264_ARGS --threads $THREADS -o '$wd/next.264'"
+    x_cmd="${pre}${enc_pin}'$X264' $x_rc $x_asm $X264_ARGS --threads $THREADS -o '$wd/x264.264' $x_in"
 fi
 
 x_cached=0
@@ -578,8 +584,8 @@ if [ "$rc_mode" = cbr ] || [ "$rc_mode" = cvbr ]; then
     fi
 fi
 
-python3 - "$N" "$n_sec" "$x_sec" "$n_vmaf" "$x_vmaf" "$n_bytes" "$x_bytes" "$fps" "$(basename "$clip")" "$rc_mode" "${rc_target:-0}" "$n_psnr" "${x_psnr:-}" <<'PY'
-import sys
+python3 - "$N" "$n_sec" "$x_sec" "$n_vmaf" "$x_vmaf" "$n_bytes" "$x_bytes" "$fps" "$(basename "$clip")" "$rc_mode" "${rc_target:-0}" "$n_psnr" "${x_psnr:-}" "$wd/next.264" "$([ "$x_cached" = 1 ] || echo "$wd/x264.264")" <<'PY'
+import hashlib, sys
 N=int(sys.argv[1]); ns=float(sys.argv[2]); xs=float(sys.argv[3])
 nv=float(sys.argv[4]); xv=float(sys.argv[5]); nb=int(sys.argv[6]); xb=int(sys.argv[7]); fps=float(sys.argv[8])
 clip=sys.argv[9]; rc_mode=sys.argv[10]; target=float(sys.argv[11])
@@ -615,6 +621,10 @@ print()
 print(f"[{clip}]  speed: x264 is {ns/xs:.2f}x faster   quality: yah264 {nv-xv:+.2f} VMAF-v1   "
       f"size: yah264 {nb/xb*100-100:+.1f}%   psnr-y: yah264 "
       + (f"{dpy:+.2f} dB" if dpy is not None else "n/a dB"))
+# The unrounded walls and the stream md5s, for absolute speed and identity
+md5 = lambda f: hashlib.md5(open(f, "rb").read()).hexdigest() if f else "n/a"
+print(f"[{clip}]  walls: yah264 {ns:.3f} s  x264 {xs:.3f} s   md5: yah264 {md5(sys.argv[14])}  "
+      f"x264 {md5(sys.argv[15])}")
 
 # A VMAF delta only means "better" when the two encodes spent comparable bits.
 # In CRF the two encoders' rate-factor scales are NOT the same scale -- yah264's

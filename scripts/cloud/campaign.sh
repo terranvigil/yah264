@@ -21,6 +21,8 @@
 #   identity.txt               md5 per arm and per tier
 #   avx512-ab.txt              AVX-512 vs AVX2 on ONE binary, with a
 #                              YAH264_NO_ASM=1 control column
+#   rows.txt / rows.tsv        the parity rows (g1, 2/4/8 threads, g2, g3,
+#                              whole box) at a matched size per clip
 #   mhz.log                    /proc/cpuinfo MHz every 30 s, beside every table
 #   campaign-report.txt        the stage table: PASS, SKIP, FAIL, REHEARSED
 # ...then one tarball, pushed to the bucket before the instance is terminated.
@@ -50,6 +52,11 @@
 #   TN                threads for the tN leg (default: the SKU's vCPU count)
 #   SET_SECONDS       seconds of each clip per cell (default 6, 2 rehearsing)
 #   LEGS              space-separated subset of the stage names below
+#   ROWS              rows leg: default "g1 2 4 8 g2 g3 whole"
+#   ROW_ALL           vCPUs of the g2/g3 rows (default min(16, half), whole cores)
+#   ROW_X264_CRF      the x264 CRF that sets each clip's target size (default 23)
+#   ROW_RUNS          timed runs per cell (default 3, 1 rehearsing)
+#   ARMS              yah264 refs to build and interleave (default: the bootstrap build)
 set -uo pipefail
 # perf and awk print and read decimals in the C locale only
 export LC_ALL=C
@@ -146,7 +153,7 @@ fi
 
 ALL_LEGS="identity board-t1-asm board-t1-purec board-tN-asm board-tN-purec
           ffboard bd-at-rate bench-sse4 bench-avx2 bench-avx512 instr-ratio
-          avx512-ab checkasm10 identity10 board10-t1 board10-tN"
+          avx512-ab checkasm10 identity10 board10-t1 board10-tN rows"
 # Normalised to single spaces before matching: ALL_LEGS wraps across lines, so
 # the token at each line end is followed by a newline and the `case` below
 # never matches it. Unfixed this made board-tN-purec and instr-ratio skip as
@@ -825,6 +832,239 @@ PY
 }
 
 # ---------------------------------------------------------------------------
+# rows: the parity tables, yah264 against x264 per clip at each ROWS entry.
+#   g1  pure C, 1 thread      2 4 8  SIMD, N threads      whole  SIMD, default
+#   g2  pure C, all vCPUs     g3     SIMD, all vCPUs             threads, unpinned
+# "all" is ROW_ALL vCPUs (min(16, half the box), whole cores). A pinned row
+# gives both encoders the first cores (SMT siblings together; with an odd
+# count the last sibling stays idle) and the y4m feeder every vCPU of the
+# other cores. Each clip is solved once per arm, on the g3 shape, near the
+# size x264 makes at ROW_X264_CRF (crf-solve.py picks a yah264 rung, then
+# solves x264's CRF onto it); every row reuses that CRF pair and
+# records the size gap it gets. ARMS="<ref> <ref>" builds each
+# yah264 ref and runs every cell once per arm, interleaved, so the arms'
+# spread on an A/A pair is the noise floor.
+
+ROWS="${ROWS:-g1 2 4 8 g2 g3 whole}"
+ARMS="${ARMS:-}"
+ROW_X264_CRF="${ROW_X264_CRF:-23}"
+ROW_RUNS="${ROW_RUNS:-$(c_shape 3 1)}"
+
+cores() {   # one vCPU list per physical core, lowest first
+    local f
+    for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
+        [ -r "$f" ] && cat "$f"
+    done | sort -u | sort -n
+    [ -r /sys/devices/system/cpu/cpu0/topology/thread_siblings_list ] || seq 0 $(( $(c_nproc) - 1 ))
+}
+
+pin_sets() {   # pin_sets <vcpus> -> "<encoder cpus> <feeder cpus>"
+    cores | python3 -c '
+import sys
+n, enc, feed = int(sys.argv[1]), [], []
+for line in sys.stdin:
+    cpus = []
+    for part in line.strip().split(","):
+        a, _, b = part.partition("-")
+        cpus += range(int(a), int(b or a) + 1)
+    if len(enc) < n:
+        enc += cpus[:n - len(enc)]
+    else:
+        feed += cpus
+print(",".join(map(str, enc)), ",".join(map(str, feed)) or "-")' "$1"
+}
+
+SMT_WAYS=$(cores | head -1 | tr ',' '\n' | awk -F- '{ n += ($2 == "" ? 1 : $2 - $1 + 1) } END { print n + 0 }')
+[ "$SMT_WAYS" -ge 1 ] || SMT_WAYS=1
+if [ -z "${ROW_ALL:-}" ]; then
+    ROW_ALL=$(( $(c_nproc) / 2 ))
+    [ "$ROW_ALL" -le 16 ] || ROW_ALL=16
+    ROW_ALL=$(( ROW_ALL / SMT_WAYS * SMT_WAYS ))
+    [ "$ROW_ALL" -ge 1 ] || ROW_ALL=1
+fi
+
+row_spec() {   # row_spec <row> -> "<asm|pure> <vcpus, 0 = unpinned> <threads>"
+    case "$1" in
+        g1) echo "pure 1 1" ;;
+        g2) echo "pure $ROW_ALL $ROW_ALL" ;;
+        g3) echo "asm $ROW_ALL $ROW_ALL" ;;
+        whole) echo "asm 0 auto" ;;
+        ''|*[!0-9]*) return 1 ;;
+        *) echo "asm $1 $1" ;;
+    esac
+}
+
+arm_build() {   # arm_build <ref> -> "<y264> <y264 pure-C>", built from C_SRC's history
+    local sha dir
+    sha=$(git -C "$C_SRC" rev-parse -q --verify "$1^{commit}" 2>/dev/null \
+          || git -C "$C_SRC" rev-parse -q --verify "origin/$1^{commit}" 2>/dev/null) \
+        || { echo "rows: no ref '$1' in $C_SRC" >&2; return 1; }
+    dir="$CLOUD_WORK/arms/${sha:0:12}"   # per commit, so a failed build cannot leave another commit's binary
+    CLOUD_WORK="$dir" YAH264_REPO="$C_SRC" YAH264_COMMIT="$sha" SKIP_APT=1 \
+        STAGES="clone build-y264 build-y264-c bootstrap.ok" \
+        "$C_SELF/bootstrap.sh" > "$C_LOGS/arm-${sha:0:12}.log" 2>&1
+    [ -x "$dir/src/build-rel/cli/y264" ] || { echo "rows: arm '$1' did not build" >&2; return 1; }
+    echo "$dir/src/build-rel/cli/y264 $dir/src/build-c/cli/y264"
+}
+
+st_rows() {
+    command -v taskset >/dev/null 2>&1 || { c_skip "no taskset to pin with"; return; }
+    [ -x "${X264_ASM:-}" ] && [ -x "${X264_C:-}" ] || { c_skip "no x264 arms"; return; }
+    [ -x "${VMAF_BIN:-}" ] && [ -d "${VMAF_MODELS_DIR:-}" ] \
+        || { c_skip "no libvmaf CLI or v1 models (the build-vmaf stage skipped or failed)"; return; }
+    local row
+    for row in $ROWS; do
+        row_spec "$row" >/dev/null || { echo "rows: ROWS names '$row'; known: g1 g2 g3 whole <N>"; return 1; }
+    done
+    # shellcheck source=/dev/null
+    . "$C_SRC/scripts/parity-clips.sh"
+
+    # Before the arm builds: a fresh clone has no corpus, and fetch_corpus.sh
+    # only knows the Xiph clips, so anything still missing stops the leg here.
+    local spec missing=()
+    for spec in $CLIPS; do
+        [ -f "$C_SRC/tests/corpus/${spec%%:*}.y4m" ] || missing+=("${spec%%:*}")
+    done
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo "rows: fetching the corpus for ${missing[*]}"
+        "$C_SRC/scripts/fetch_corpus.sh" --res >> "$C_LOGS/rows-corpus.log" 2>&1 \
+            || echo "rows: fetch_corpus.sh failed; see $C_LOGS/rows-corpus.log"
+        missing=()
+        for spec in $CLIPS; do
+            [ -f "$C_SRC/tests/corpus/${spec%%:*}.y4m" ] || missing+=("${spec%%:*}")
+        done
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo "rows: no tests/corpus/<clip>.y4m for: ${missing[*]}" >&2
+        echo "rows: run  $C_SRC/scripts/fetch_corpus.sh --res  for the Xiph clips, and put" >&2
+        echo "      the others (the 4K and long-form windows) at $C_SRC/tests/corpus/<clip>.y4m" >&2
+        return 1
+    fi
+
+    local names=() ybin=() cbin=() ref b
+    if [ -z "$ARMS" ]; then
+        names=("${Y264_COMMIT:0:9}"); ybin=("$Y264"); cbin=("${Y264_C:-}")
+    else
+        for ref in $ARMS; do
+            b=$(arm_build "$ref") || return 1
+            [[ " ${names[*]} " == *" $ref "* ]] && ref="$ref#${#names[@]}"   # A/A
+            names+=("$ref"); ybin+=("${b% *}"); cbin+=("${b#* }")
+        done
+    fi
+
+    local out="$RES/rows.txt" tsv="$RES/rows.tsv" mode vc thr enc feed
+    {
+        echo "# rows, $SKU $DATE, $CPU_MODEL"
+        echo "# yah264 ${names[*]} vs x264 $X264_COMMIT; ${SET_SECONDS}s per clip, median of $ROW_RUNS"
+        echo "# size matched per clip on g3 near x264 --crf $ROW_X264_CRF (crf-solve.py)"
+        echo "# time = yah264 wall / x264 wall (below 1 = yah264 faster); size = yah264 bytes vs x264"
+        echo "# GEOMEAN rows: time is the geometric mean over clips, dVMAF the median"
+        c_can_time || echo "# REHEARSAL -- $C_NO_TIME_WHY NO NUMBER BELOW IS A SPEED NUMBER."
+        for row in $ROWS; do
+            read -r mode vc thr <<< "$(row_spec "$row")"
+            if [ "$vc" = 0 ]; then
+                echo "# $row: $mode, --threads $thr, unpinned"
+            else
+                read -r enc feed <<< "$(pin_sets "$vc")"
+                echo "# $row: $mode, --threads $thr, encoder cpus $enc, feeder cpus $feed"
+            fi
+        done
+        echo
+    } > "$out"
+    printf 'clip\tarm\trow\tthreads\ttime\tdvmaf\tsize\tdpsnr\ty264_s\tx264_s\ty264_md5\tx264_md5\n' > "$tsv"
+
+    local clip src a solve ycrf=() xcrf=() line yb rc=0
+    local ya xa
+    { read -r ya; read -r xa; } < <("$C_SRC/scripts/perf-comp-set.sh" --crf-args)
+    for spec in $CLIPS; do
+        clip="${spec%%:*}"
+        src="$C_SRC/tests/corpus/$clip.y4m"
+        [ -f "$src" ] || { echo "$clip: no $src" >> "$out"; rc=1; continue; }
+        for a in "${!names[@]}"; do
+            solve=$(YAH264="${ybin[$a]}" X264_ASM="$X264_ASM" VMAF_V1_BIN="$VMAF_BIN" \
+                    VMAF_V1_MODELS="$VMAF_MODELS_DIR" python3 "$C_SRC/scripts/crf-solve.py" \
+                    --clip "$src" --seconds "$SET_SECONDS" --threads "$ROW_ALL" \
+                    --x264-crf "$ROW_X264_CRF" --y264-args "$ya" --x264-args "$xa" \
+                    2>> "$C_LOGS/rows.err")
+            ycrf[a]=$(printf '%s\n' "$solve" | sed -n 's/^y264_crf=//p')
+            xcrf[a]=$(printf '%s\n' "$solve" | sed -n 's/^x264_crf=//p')
+            [ -n "${ycrf[a]}" ] && [ -n "${xcrf[a]}" ] || { echo "$clip ${names[a]}: CRF SOLVE FAILED" >> "$out"; rc=1; continue 2; }
+            echo "# $clip ${names[a]}: yah264 --crf ${ycrf[a]}, x264 --crf ${xcrf[a]}" >> "$out"
+        done
+        for row in $ROWS; do
+            read -r mode vc thr <<< "$(row_spec "$row")"
+            enc=""; feed=""
+            if [ "$vc" != 0 ]; then
+                read -r enc feed <<< "$(pin_sets "$vc")"
+                [ "$feed" != - ] || { echo "$clip $row: SKIP, needs $vc vCPUs plus a whole core for the feeder" >> "$out"; continue; }
+            fi
+            for a in "${!names[@]}"; do
+                yb="${ybin[$a]}"
+                if [ "$mode" = pure ]; then
+                    yb="${cbin[$a]}"
+                    [ -x "$yb" ] || { echo "$clip ${names[a]} $row: SKIP, no -Dsimd=none build" >> "$out"; continue; }
+                fi
+                line=$(env CLIPS="$spec" SET_RC=crf SET_THREADS="$thr" SET_SECONDS="$SET_SECONDS" \
+                    Y264_CRF="${ycrf[a]}" X264_CRF="${xcrf[a]}" RUNS="$ROW_RUNS" Y264_REFENC_CACHE=0 \
+                    PERF_COMP_ENC_CPUS="$enc" PERF_COMP_FEED_CPUS="$feed" \
+                    YAH264="$yb" X264_ASM="$X264_ASM" X264_C="$X264_C" \
+                    VMAF_V1_BIN="$VMAF_BIN" VMAF_V1_MODELS="$VMAF_MODELS_DIR" \
+                    "$C_SRC/scripts/perf-comp-set.sh" "$mode" 2>> "$C_LOGS/rows.err" \
+                    | awk -v c="$clip" '$1 == c { print; exit }')
+                # shellcheck disable=SC2086
+                set -- $line
+                if [ "$#" -lt 5 ]; then
+                    echo "$clip ${names[a]} $row: FAILED" >> "$out"; rc=1; continue
+                fi
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$clip" "${names[a]}" "$row" "$thr" \
+                    "${2%x}" "$3" "${4%\%}" "$5" "${6:-n/a}" "${7:-n/a}" "${8:-n/a}" "${9:-n/a}" >> "$tsv"
+            done
+        done
+    done
+    python3 - "$tsv" "$ROWS" >> "$out" <<'PY' || rc=1
+import csv, statistics as st, sys
+rows = list(csv.DictReader(open(sys.argv[1]), delimiter="\t"))
+order = sys.argv[2].split()
+arms = list(dict.fromkeys(r["arm"] for r in rows))
+w = max([len(a) for a in arms] + [3]) + 2
+def num(r, k):
+    try: return float(r.get(k))
+    except (TypeError, ValueError): return None
+def tm(r):   # perf-comp's time column is rounded to 0.01
+    y, x = num(r, "y264_s"), num(r, "x264_s")
+    return y / x if y and x else float(r["time"])
+print(f"{'clip':<20}{'arm':<{w}}{'row':<7}{'thr':>5}{'time':>8}{'dVMAF':>8}{'size%':>8}{'dPSNR':>8}")
+for r in rows:
+    flag = "  SIZE>2%" if abs(float(r["size"])) > 2 else ""
+    print(f"{r['clip']:<20}{r['arm']:<{w}}{r['row']:<7}{r['threads']:>5}{tm(r):>8.3f}"
+          f"{float(r['dvmaf']):>+8.2f}{float(r['size']):>+8.1f}{r['dpsnr']:>8}{flag}")
+print()
+print(f"{'GEOMEAN':<20}{'arm':<{w}}{'row':<7}{'clips':>5}{'time':>8}{'dVMAF':>8}{'max|size|':>11}")
+for row in order:
+    for a in arms:
+        c = [r for r in rows if r["row"] == row and r["arm"] == a]
+        if c:
+            print(f"{'':<20}{a:<{w}}{row:<7}{len(c):>5}{st.geometric_mean(tm(r) for r in c):>8.3f}"
+                  f"{st.median(float(r['dvmaf']) for r in c):>+8.2f}"
+                  f"{max(abs(float(r['size'])) for r in c):>11.1f}")
+        else:
+            print(f"{'':<20}{a:<{w}}{row:<7}{0:>5}  not measured")
+if len(arms) == 2:
+    print()
+    print(f"control: {arms[1]} yah264 wall / {arms[0]} yah264 wall per clip")
+    for row in order:
+        t = {(r["clip"], r["arm"]): num(r, "y264_s") or tm(r) for r in rows if r["row"] == row}
+        q = [t[c, arms[1]] / t[c, arms[0]] for c, a in t if a == arms[0] and (c, arms[1]) in t]
+        if q:
+            print(f"  {row:<7} median {st.median(q):.3f}  min {min(q):.3f}  max {max(q):.3f}  ({len(q)} clips)")
+sys.exit(0 if rows else 1)
+PY
+    c_can_time || c_rehearsal_note "plumbing only: rows.txt"
+    cat "$out"
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------
 # The push. It happens after every leg, not only at the end, because the thing
 # that loses a session is an instance terminated with the tarball still on its
 # local disk. The budget guard is the other half of the same rule.
@@ -895,6 +1135,7 @@ while :; do
     run identity10     st_identity10      900 || break
     run board10-t1     st_board10_t1     3600 || break
     run board10-tN     st_board10_tN     1200 || break
+    run rows           st_rows           7200 || break
     break
 done
 
