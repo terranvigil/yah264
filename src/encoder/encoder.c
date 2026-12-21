@@ -8563,6 +8563,54 @@ struct mbt_pa_st {
     unsigned char worker_buf;           /* reads the setup worker's scratch */
 };
 
+/* The stored lookahead legs source s prices instead of searching (NULL: searched). */
+static void mbt_pa_blegs(const struct mbt_pa_ctx *c, int s,
+                         const y264_lr_blk **b0, const y264_lr_blk **b1)
+{
+    yah264_encoder_t *e = c->e;
+    *b0 = *b1 = NULL;
+    /* Same settled bound as mbt_pair_seed, and for the same reason. This reader
+ * predates A1 and looked safe because it fails closed on a pair that does
+ * not match -- but "usually decides the same way" is not the same as
+ * ordered, TSan flags the read against lowres_bleg_me's write, and a stored
+ * pair that DOES match the walk's brackets makes it decide differently
+ * depending on when the flag lands. */
+    if (bleg_reuse_on() && c->src[s].laidx >= 0 && !c->src[s].is_anchor &&
+        c->settled[s]) {
+        struct la_entry *ce = &e->la[c->src[s].laidx];
+        if (ce->bleg_have && ce->bleg_poc0 == c->s_pastpoc[s] &&
+            ce->bleg_poc1 == c->s_futpoc[s] && ce->leg[LR_LEG_ANCHOR] &&
+            ce->leg[LR_LEG_NEXT])
+        { *b0 = ce->leg[LR_LEG_ANCHOR]; *b1 = ce->leg[LR_LEG_NEXT]; }
+    }
+    /* An ANCHOR source's Phase A
+ * search is its field against the previous anchor, which lowres_anchor_me
+ * already computed into leg[LR_LEG_ANCHOR] with the previous anchor's POC
+ * in aleg_poc0. Same settled bound and the same three-candidate eval as
+ * the leaf legs; anchors have no future leg. On sunflower_1080p this was
+ * 65 full searches per encode, 118 ms of the 590 ms single-thread Phase A. */
+    if (!*b0 && bleg_reuse_on() && c->src[s].laidx >= 0 &&
+        c->src[s].is_anchor &&
+        c->settled[s]) {
+        struct la_entry *ce = &e->la[c->src[s].laidx];
+        if (ce->aleg_have && ce->aleg_poc0 == c->s_pastpoc[s] && ce->leg[LR_LEG_ANCHOR])
+            *b0 = ce->leg[LR_LEG_ANCHOR];
+    }
+}
+
+/* The anchor planes each source's unreused legs read; GPU-priced legs still
+ * count (NULL: none to build). */
+static void mbt_pa_plane_wants(const struct mbt_pa_ctx *c, int ns,
+                               const pixel **w0, const pixel **w1)
+{
+    for (int s = 0; s < ns; s++) {
+        const y264_lr_blk *b0, *b1;
+        mbt_pa_blegs(c, s, &b0, &b1);
+        w0[s] = b0 ? NULL : c->s_pastlr[s];
+        w1[s] = b1 || c->src[s].is_anchor ? NULL : c->s_futlr[s];
+    }
+}
+
 static int mbt_pa_setup(struct mbt_pa_ctx *c, int tid, int s, struct mbt_pa_st *st, int own)
 {
     IP_SCOPE_B(IP_MBT_PA);
@@ -8620,13 +8668,15 @@ static int mbt_pa_setup(struct mbt_pa_ctx *c, int tid, int s, struct mbt_pa_st *
     /* The shared set if this leg's anchor got one, else build into the
  * worker's own -- identical planes either way (build_lr_subpel is a pure
  * function of the lowres it reads). */
-    if (pastlr && !q0) {
+    const y264_lr_blk *bleg0, *bleg1;
+    mbt_pa_blegs(c, s, &bleg0, &bleg1);
+    if (pastlr && !q0 && !bleg0) {
         int i = c->s_sub0 ? c->s_sub0[s] : -1;
         if (i >= 0)
             subpel0 = e->mbt_sub[i];
         else      { subpel0 = mbt_ws_sub(e, tid, 0); st->worker_buf = 1; if (g_lrs_census > 0) g_lrs_site[1]++; build_lr_subpel(e, subpel0, pastlr, lw, lh); }
     }
-    if (futlr && !q1) {
+    if (futlr && !q1 && !bleg1 && !c->src[s].is_anchor) {
         int i = c->s_sub1 ? c->s_sub1[s] : -1;
         if (i >= 0)
             subpel1 = e->mbt_sub[i];
@@ -8634,34 +8684,6 @@ static int mbt_pa_setup(struct mbt_pa_ctx *c, int tid, int s, struct mbt_pa_st *
     }
 
     if (pa_t0) g_mbt_split.pa_sub_ms += tprof_ms() - pa_tc;
-    const y264_lr_blk *bleg0 = NULL, *bleg1 = NULL;
-    /* Same settled bound as mbt_pair_seed, and for the same reason. This reader
- * predates A1 and looked safe because it fails closed on a pair that does
- * not match -- but "usually decides the same way" is not the same as
- * ordered, TSan flags the read against lowres_bleg_me's write, and a stored
- * pair that DOES match the walk's brackets makes it decide differently
- * depending on when the flag lands. */
-    if (bleg_reuse_on() && c->src[s].laidx >= 0 && !c->src[s].is_anchor &&
-        c->settled[s]) {
-        struct la_entry *ce = &e->la[c->src[s].laidx];
-        if (ce->bleg_have && ce->bleg_poc0 == c->s_pastpoc[s] &&
-            ce->bleg_poc1 == c->s_futpoc[s] && ce->leg[LR_LEG_ANCHOR] &&
-            ce->leg[LR_LEG_NEXT])
-        { bleg0 = ce->leg[LR_LEG_ANCHOR]; bleg1 = ce->leg[LR_LEG_NEXT]; }
-    }
-    /* An ANCHOR source's Phase A
- * search is its field against the previous anchor, which lowres_anchor_me
- * already computed into leg[LR_LEG_ANCHOR] with the previous anchor's POC
- * in aleg_poc0. Same settled bound and the same three-candidate eval as
- * the leaf legs; anchors have no future leg. On sunflower_1080p this was
- * 65 full searches per encode, 118 ms of the 590 ms single-thread Phase A. */
-    if (!bleg0 && bleg_reuse_on() && c->src[s].laidx >= 0 &&
-        c->src[s].is_anchor &&
-        c->settled[s]) {
-        struct la_entry *ce = &e->la[c->src[s].laidx];
-        if (ce->aleg_have && ce->aleg_poc0 == c->s_pastpoc[s] && ce->leg[LR_LEG_ANCHOR])
-            bleg0 = ce->leg[LR_LEG_ANCHOR];
-    }
     /* A1: the pair the walk wants is often NOT the pair the lookahead searched.
  * Since the reference B became a propagation target the walk brackets a leaf
  * between the reference B and an anchor, while the lookahead only ever
@@ -9467,14 +9489,16 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     }
     int sub0[MAXS], sub1[MAXS], subheld = 0;
     if ((subheld = mbt_sub_claim(e))) {
-        { int nb = mbt_sub_plan(e, ns, need, s_pastlr, s_futlr, s_pastpush, s_futpush, sub0, sub1);
-          if (mbt_split_env()) g_mbt_split.sub_built += nb; }
+        const pixel *pw0[MAXS], *pw1[MAXS];
+        mbt_pa_plane_wants(&pac, ns, pw0, pw1);
+        int nb = mbt_sub_plan(e, ns, need, pw0, pw1, s_pastpush, s_futpush, sub0, sub1);
+        if (mbt_split_env()) g_mbt_split.sub_built += nb;
         pac.s_sub0 = sub0; pac.s_sub1 = sub1;
         if (g_lrs_census > 0) {
             g_lrs_plan[0]++;
             for (int s2 = 0; s2 < ns; s2++) if (need[s2]) {
-                if (s_pastlr[s2]) { g_lrs_plan[2]++; if (sub0[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
-                if (s_futlr[s2])  { g_lrs_plan[2]++; if (sub1[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
+                if (pw0[s2]) { g_lrs_plan[2]++; if (sub0[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
+                if (pw1[s2]) { g_lrs_plan[2]++; if (sub1[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
             }
         }
     } else if (g_lrs_census > 0) {
@@ -10351,14 +10375,16 @@ static void mbt_warm_window(yah264_encoder_t *e, int head, int navail,
         int pool_nt = e->pool ? ntp_pool_nthreads(e->pool) : 0;
         int sub0[MAXS], sub1[MAXS], subheld = 0;
         if ((subheld = mbt_sub_claim(e))) {
-            { int nb = mbt_sub_plan(e, ns, need, s_pastlr, s_futlr, s_pastpush, s_futpush, sub0, sub1);
-          if (mbt_split_env()) g_mbt_split.sub_built += nb; }
+            const pixel *pw0[MAXS], *pw1[MAXS];
+            mbt_pa_plane_wants(&pac, ns, pw0, pw1);
+            int nb = mbt_sub_plan(e, ns, need, pw0, pw1, s_pastpush, s_futpush, sub0, sub1);
+            if (mbt_split_env()) g_mbt_split.sub_built += nb;
             pac.s_sub0 = sub0; pac.s_sub1 = sub1;
             if (g_lrs_census > 0) {
                 g_lrs_plan[0]++;
                 for (int s2 = 0; s2 < ns; s2++) if (need[s2]) {
-                    if (s_pastlr[s2]) { g_lrs_plan[2]++; if (sub0[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
-                    if (s_futlr[s2])  { g_lrs_plan[2]++; if (sub1[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
+                    if (pw0[s2]) { g_lrs_plan[2]++; if (sub0[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
+                    if (pw1[s2]) { g_lrs_plan[2]++; if (sub1[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
                 }
             }
         } else if (g_lrs_census > 0) {
