@@ -23,6 +23,7 @@
 # reading the local measurement records, not a reason to consider it closed.
 #
 # Usage: scripts/perf-comp-set.sh [pure|asm]   (default: pure)
+#        scripts/perf-comp-set.sh --crf-args   prints the yah264 and x264 flags, one line each
 # Env: YAH264, X264_C, X264_ASM, VMAF, SET_SECONDS, SET_CRF, CLIPS
 set -uo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,6 +31,9 @@ MODE="${1:-pure}"
 SECONDS_PER="${SET_SECONDS:-6}"
 CRF="${SET_CRF:-30}"
 PRESET="${SET_PRESET:-medium}"
+YARGS="--preset $PRESET --cabac --transform-8x8"; XARGS="--preset $PRESET"
+# the flags both encoders run with, for a caller that solves a CRF first
+if [ "$MODE" = --crf-args ]; then printf '%s\n%s\n' "$YARGS" "$XARGS"; exit 0; fi
 
 # SET_RC picks the rate-control mode. abr is the DEFAULT and every historical
 # number from this script is one, so leave it alone to reproduce a past run.
@@ -72,8 +76,8 @@ if [ "$SET_RC" = crf ]; then
 else
     echo "## ABR, both encoders on each clip's target, preset $PRESET, ${SECONDS_PER}s, threads ${SET_THREADS:-1}"
 fi
-printf '%-22s %10s %10s %8s %9s\n' clip "time" "VMAF" "size" "PSNR-Y"
-printf '%-22s %10s %10s %8s %9s\n' "" "ours/x264" "ours-x264" "vs x264" "ours-x264"
+printf '%-22s %10s %10s %8s %9s  %s\n' clip "time" "VMAF" "size" "PSNR-Y" "walls (s) and md5s"
+printf '%-22s %10s %10s %8s %9s  %s\n' "" "ours/x264" "ours-x264" "vs x264" "ours-x264" "ours x264 ours x264"
 printf '%-22s %10s %10s %8s %9s\n' ---------------------- ---------- ---------- -------- ---------
 xs=""; qs=""; ps=""; n=0; failed=0
 for entry in $CLIPS; do
@@ -81,9 +85,9 @@ for entry in $CLIPS; do
     path="$root/tests/corpus/$clip.y4m"
     [ -f "$path" ] || { printf '%-22s %10s\n' "$clip" "(missing)"; failed=$((failed + 1)); continue; }
     if [ "$SET_RC" = crf ]; then
-        yargs="--preset $PRESET --cabac --transform-8x8"; xargs="--preset $PRESET"
+        yargs="$YARGS"; xargs="$XARGS"
     else
-        yargs="--preset $PRESET --cabac --transform-8x8 --bitrate $br"; xargs="--preset $PRESET --bitrate $br"
+        yargs="$YARGS --bitrate $br"; xargs="$XARGS --bitrate $br"
     fi
     out=$(THREADS="${SET_THREADS:-1}" YAH264="${YAH264:-$root/build/cli/y264}" \
         RC_MODE="$SET_RC" YAH264_ARGS="$yargs" X264_ARGS="$xargs" \
@@ -102,7 +106,8 @@ for entry in $CLIPS; do
     # The psnr-y term is at the END of that line, so the three seds above match
     # exactly what they matched before this column existed.
     p=$(printf '%s\n' "$line" | sed -n 's/.*psnr-y: yah264 \([-+0-9.]*\) dB.*/\1/p')
-    printf '%-22s %10s %10s %8s %9s\n' "$clip" "${x}x" "$q" "$s" "${p:-n/a}"
+    w=$(printf '%s\n' "$out" | sed -n 's/.*walls: yah264 \([0-9.]*\) s  x264 \([0-9.]*\) s   md5: yah264 \([0-9a-f/n]*\)  x264 \([0-9a-f/n]*\).*/\1 \2 \3 \4/p')
+    printf '%-22s %10s %10s %8s %9s  %s\n' "$clip" "${x}x" "$q" "$s" "${p:-n/a}" "${w:-n/a n/a n/a n/a}"
     xs="$xs $x"; qs="$qs $q"; ps="$ps $clip=${p:-n/a}"; n=$((n+1))
 done
 # MEDIAN is the headline, not the mean. A six-clip mean is one outlier's

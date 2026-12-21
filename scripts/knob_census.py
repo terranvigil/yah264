@@ -117,6 +117,8 @@ OVERRIDES = {
     "Y264_MBT_REC": "instrument", "Y264_MBT_PLAY": "instrument",
     # rate-control record/replay (src/encoder/rcreplay.h, scripts/rc_replay.py)
     "Y264_RC_REC": "instrument", "Y264_RC_PLAY": "instrument", "Y264_RC_PLAY_K": "instrument",
+    # splits the CPU mask into fake L3 domains, to test the pool on a one-L3 machine
+    "Y264_L3_FAKE": "instrument",
     # names that match the instrument pattern or the instruments catalog but
     # carry a shipped value: the env is their escape
     "Y264_B_SKIP_EXIT": "default", "Y264_PART_EARLYTERM": "default",

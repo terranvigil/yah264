@@ -67,6 +67,8 @@ static const char *const y264_knob_names[] = {
     "Y264_GPU_PHASEA",
     "Y264_HEX_ORACLE",
     "Y264_HW",
+    "Y264_L3_FAKE",
+    "Y264_L3_SCHED",
     "Y264_LA_BUF",
     "Y264_LA_STAT",
     "Y264_LRSUB_CENSUS",

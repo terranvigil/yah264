@@ -45,7 +45,8 @@ encoder reconstructed.
 Every core can make an encoder slower. A picture absorbs only so much
 concurrency before coordination costs more than it buys: a 352 by 288 CIF
 frame runs out of independent rows quickly, a 1080p frame much later. Auto
-takes the smaller of the core count and 16, then the picture caps it:
+takes the smaller of the core count and 16 (on Linux, only the CPUs the
+affinity mask and cgroup quota allow count), then the picture caps it:
 
 | picture | thread cap |
 |---|--:|
@@ -61,7 +62,7 @@ picture's critical path, the longest chain that must run in order, well before
 it runs out of cores. On chips with two kinds of core, the last workers go to
 the slow ones and lengthen it. The one measurement behind the default is at
 CIF, where 18 threads read 6 to 11% worse than 8. See the [results page](results.md#by-processor)
-for rented 32- and 96-vCPU runs and the [threading page](threading.html) for the
+for rented 32-vCPU runs and the [threading page](threading.html) for the
 model.
 
 ## Rate control
@@ -134,7 +135,7 @@ checkasm tests every kernel against its plain C version and benchmarks it.
 |---|---|---|
 | NEON | ARM. It came first, because Apple silicon is the development machine. | about 4,000 lines in five files |
 | SSE4.2, AVX2 | x86-64, picked at run time | the same kernel families as NEON |
-| AVX-512 | x86-64 chips that have it, included in every x86-64 build | pixel comparisons. They beat AVX2 on both an AMD and an Intel machine. |
+| AVX-512 | x86-64 chips that have it, included in every x86-64 build | pixel comparisons. They beat AVX2 on both an AMD and an Intel machine, measured while the tier still had its own SAD kernels. |
 | SVE | Linux ARM servers with 256-bit SVE, such as AWS Graviton3 | replaces the widest NEON kernels |
 
 The [SIMD notes](https://github.com/terranvigil/yah264/blob/main/docs/simd.md)

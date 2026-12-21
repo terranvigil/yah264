@@ -310,7 +310,9 @@
   own when they hit their cap first.</p>
   <p>On Apple Silicon we get the core count by enumerating
   <code>hw.nperflevels</code> and summing the levels. We don't assume a fixed split
-  of performance and efficiency cores.</p>
+  of performance and efficiency cores. On Linux the count is capped by the
+  affinity mask and the cgroup CPU quota, so a container limited to 2 CPUs
+  gets 2.</p>
 
   <h2 id="server"><span class="secnum">5</span>Filling a bigger machine</h2>
   <p>A 64-core server encoding 1080p uses 16 cores for one encode. The other 48
@@ -335,7 +337,7 @@
 ffmpeg -i in.mp4 -c:v libyah264 -crf 25 -threads 8 out.mp4</code></pre>
   <p>Through the library, <code>param.threads</code> is the budget for one encoder
   instance. Set it to 0 to let the encoder decide, 1 for serial, or N for up to N.
-  <code>yah264_threads_auto()</code> reports what 0 would resolve to. An
+  <code>yah264_threads_auto()</code> reports what 0 would resolve to on the calling thread. An
   application that splits work across instances can size its own budget from the
   same number the library would have used.</p>
   <p><code>--threads 1</code> has a benefit of its own. At one thread the encoder

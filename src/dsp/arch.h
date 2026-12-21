@@ -839,28 +839,9 @@ void y264_deblock_chroma2_h_avx2(pixel *cbq0, pixel *crq0, int cbs, int crs,
 #endif /* Y264_HAVE_AVX2 || Y264_HAVE_AVX2_10 */
 
 #if Y264_HAVE_AVX512
-/* AVX-512 (avx512f + avx512bw + avx512vl) is a gated tier (`-Davx512=true`,
- * off by default) for the pixel metrics and MC only. It carries the shapes
- * where a 512-bit register removes instructions; every other entry stays on
- * its AVX2 twin. Whether it ships in the default build is decided on Intel
- * and AMD timings, not on these declarations. */
-#define Y264_SADMULTI_AVX512_DECL(w, h)                                            \
-void y264_sad_quad_##w##x##h##_avx512(const pixel *, int, const pixel *,         \
-                                    const pixel *, const pixel *,              \
-                                    const pixel *, int, int[4]);               \
-void y264_sad_trio_##w##x##h##_avx512(const pixel *, int, const pixel *,         \
-                                    const pixel *, const pixel *, int, int[3]);
-Y264_SADMULTI_AVX512_DECL(16, 16)
-Y264_SADMULTI_AVX512_DECL(16, 8)
-Y264_SADMULTI_AVX512_DECL(8, 16)
-Y264_SADMULTI_AVX512_DECL(8, 8)
-#undef Y264_SADMULTI_AVX512_DECL
-void y264_sad_pair_16x16_avx512(const pixel *, int, const pixel *, const pixel *,
-                              int, int[2]);
-void y264_sad_pair_16x8_avx512(const pixel *, int, const pixel *, const pixel *,
-                             int, int[2]);
-void y264_sad_pair_8x16_avx512(const pixel *, int, const pixel *, const pixel *,
-                             int, int[2]);
+/* AVX-512 (avx512f + avx512bw + avx512vl), pixel metrics only (`-Davx512=false`
+ * leaves it out). It carries the shapes where a 512-bit register removes
+ * instructions; every other entry stays on its AVX2 twin. */
 int  y264_satd_16x16_avx512(const pixel *, int, const pixel *, int);
 int  y264_satd_16x8_avx512(const pixel *, int, const pixel *, int);
 int  y264_satd_avg_16x16_avx512(const pixel *, int, const pixel *, const pixel *, int);

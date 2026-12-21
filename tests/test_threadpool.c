@@ -9,7 +9,12 @@
  * reads those neighbours produces a thread-count-independent grid, which is the
  * property the byte-identical threaded encode relies on.
  */
+#if defined(__linux__)
+#  include <sched.h>
+#endif
 #include "common/threadpool.h"
+#include "common/cpu.h"
+#include "common/env.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,7 +111,28 @@ int main(void)
     static long ref[NR][NC];
     int fail = run(1, ref);                        /* 1-thread reference */
 
-    int counts[] = { 2, 3, 4, 8, 16 };
+    int counts[] = { 2, 3, 4, 8, 16, 64 };
+    const int most = counts[sizeof counts / sizeof counts[0] - 1];
+
+    /* under Y264_L3_FAKE the split must engage, or the runs below prove nothing */
+    const char *fake = y264_env("Y264_L3_FAKE");
+#if defined(__linux__)
+    cpu_set_t mask;                     /* the split counts the affinity mask, not the quota */
+    int ncpu = sched_getaffinity(0, sizeof mask, &mask) == 0 ? CPU_COUNT(&mask) : 0;
+#else
+    int ncpu = y264_machine_threads();
+#endif
+    if (fake && ncpu >= 2 * atoi(fake) && ncpu <= most) {
+        static signed char dom[Y264_L3_MAXCPU];
+        if (y264_l3_domains(dom, most) != atoi(fake)) {
+            fprintf(stderr, "Y264_L3_FAKE=%s did not split the CPUs\n", fake);
+            fail = 1;
+        }
+    } else if (fake) {
+        printf("note: %d CPUs, outside the %d to %d the split needs; L3 split check skipped\n",
+               ncpu, 2 * atoi(fake), most);
+    }
+
     for (size_t i = 0; i < sizeof counts / sizeof counts[0]; i++) {
         static long cur[NR][NC];
         fail |= run(counts[i], cur);

@@ -1011,10 +1011,10 @@ static size_t cabac_zero_words(const y264_frame_t *f, y264_cabac_t *cb, const ui
 /* Replicate one input plane into an MB-aligned working plane, extending the
  * right and bottom edges into the padding so full macroblocks are always
  * available. The padded region is cropped away by the SPS on decode. */
-static void pad_plane(pixel *dst, int dstride, int dw, int dh,
+static void pad_plane(pixel *dst, int dstride, int dw, int y0, int y1,
                       const pixel *src, int sstride, int sw, int sh)
 {
-    for (int y = 0; y < dh; y++) {
+    for (int y = y0; y < y1; y++) {
         int sy = (y < sh) ? y : sh - 1;
         const pixel *s = src + (size_t)sy * sstride;
         pixel *d = dst + (size_t)y * dstride;
@@ -1028,15 +1028,46 @@ static void pad_plane(pixel *dst, int dstride, int dw, int dh,
     }
 }
 
+/* Pad luma rows [y0, y1) and the chroma rows under them. */
+static void pad_rows(yah264_encoder_t *e, const yah264_picture_t *pic,
+                     pixel *const dst[3], int y0, int y1)
+{
+    pad_plane(dst[0], e->pstride[0], e->padded_w, y0, y1,
+              pic->plane[0], pic->stride[0], e->width, e->height);
+    for (int c = 1; c < 3; c++)
+        pad_plane(dst[c], e->pstride[c], e->padded_w / e->sub_w,
+                  y0 / e->sub_h, y1 / e->sub_h, pic->plane[c], pic->stride[c],
+                  e->width / e->sub_w, e->height / e->sub_h);
+}
+
+struct pad_band_ctx { yah264_encoder_t *e; const yah264_picture_t *pic;
+                      pixel *const *dst; int band; };
+static void pad_band_one(void *ctx, int tid, int k)
+{
+    struct pad_band_ctx *c = ctx;
+    int y0 = k * c->band, y1 = y0 + c->band;
+    (void)tid;
+    if (y1 > c->e->padded_h) y1 = c->e->padded_h;
+    pad_rows(c->e, c->pic, c->dst, y0, y1);
+}
+
 static void pad_input_to(yah264_encoder_t *e, const yah264_picture_t *pic,
                          pixel *const dst[3])
 {
-    pad_plane(dst[0], e->pstride[0], e->padded_w, e->padded_h,
-              pic->plane[0], pic->stride[0], e->width, e->height);
-    pad_plane(dst[1], e->pstride[1], e->padded_w / e->sub_w, e->padded_h / e->sub_h,
-              pic->plane[1], pic->stride[1], e->width / e->sub_w, e->height / e->sub_h);
-    pad_plane(dst[2], e->pstride[2], e->padded_w / e->sub_w, e->padded_h / e->sub_h,
-              pic->plane[2], pic->stride[2], e->width / e->sub_w, e->height / e->sub_h);
+    int nt = e->pool ? ntp_pool_nthreads(e->pool) : 0;
+    if (nt > 1) {
+        /* MB-aligned bands keep the chroma split exact */
+        int band = ((e->padded_h + nt - 1) / nt + 15) & ~15;
+        if (band < 64) band = 64;
+        int nb = (e->padded_h + band - 1) / band;
+        if (nb > 1) {
+            struct pad_band_ctx c = { e, pic, dst, band };
+            ntp_prof_tag("pad_band"); ntp_prio_hint();
+            ntp_parallel_for(e->pool, nb, pad_band_one, &c);
+            return;
+        }
+    }
+    pad_rows(e, pic, dst, 0, e->padded_h);
 }
 
 static void pad_input(yah264_encoder_t *e, const yah264_picture_t *pic)
@@ -7593,7 +7624,8 @@ static void mbtree_psw_k(yah264_encoder_t *e, long key, pixel *const *pl,
  * anchor through its lowres MV field. The walk stops at the next IDR (nothing
  * beyond it depends on the current GOP), which is also why the window can span
  * GOPs without breaking per-GOP thread determinism. */
-static void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double amt);
+static inline __attribute__((always_inline))
+void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double amt);
 
 static void la_chain_prop(yah264_encoder_t *e, double *prop)
 {
@@ -7654,7 +7686,8 @@ static void la_chain_prop(yah264_encoder_t *e, double *prop)
 
 /* Quarter-pel splat (8-lowres-px MB cell = 32 quarter-units,
  * the x>>5 / x&31 bilinear of mbtree_propagate_list). tx32/ty32 = mx*32 + mv_qpel. */
-static void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double amt)
+static inline __attribute__((always_inline))
+void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, double amt)
 {
     int bx = tx32 >> 5, by = ty32 >> 5;
     int dx = tx32 - bx * 32, dy = ty32 - by * 32;
@@ -7667,10 +7700,11 @@ static void splat_prop_qp(double *grid, int wmb, int hmb, int tx32, int ty32, do
     int y0 = by     < 0 ? 0 : (by     >= hmb ? hmb - 1 : by);
     int y1 = by + 1 < 0 ? 0 : (by + 1 >= hmb ? hmb - 1 : by + 1);
     double *r0 = grid + (size_t)y0 * wmb, *r1 = grid + (size_t)y1 * wmb;
-    if (w0) r0[x0] += amt * w0 / 1024.0;
-    if (w1) r0[x1] += amt * w1 / 1024.0;
-    if (w2) r1[x0] += amt * w2 / 1024.0;
-    if (w3) r1[x1] += amt * w3 / 1024.0;
+    /* A zero weight adds +-0.0, a no-op: amt is finite and every grid starts at +0.0. */
+    r0[x0] += amt * w0 / 1024.0;
+    r0[x1] += amt * w1 / 1024.0;
+    r1[x0] += amt * w2 / 1024.0;
+    r1[x1] += amt * w3 / 1024.0;
 }
 
 /* Precompute the quarter-pel subpel phase-planes of one lr_w*lr_h reference

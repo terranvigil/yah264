@@ -74,10 +74,10 @@ into its subsystem doc's "What didn't work" table.
 
 ### Speed on other machines
 
-1. Threading at high core counts on x86-64. At default threads on a 32-vCPU
-   Intel machine we're 4% behind x264 on wall time at 1080p and ahead at 4K
-   (see [threading](threading.md) and [SIMD](simd.md)).
-2. The goal board on AMD x86-64. Spot reclaims stopped its first run.
+1. Auto threads above 16 when yah264 has the whole machine, where x264 still
+   wins on x86-64 and on two of five clips on Graviton4 (see [threading](threading.md)).
+2. The AMD EPYC at 16 vCPUs, which span two L3 caches. yah264 there takes 4%
+   longer than on Graviton4.
 
 ### Rate control ([rate-control.md](rate-control.md))
 

@@ -2188,14 +2188,17 @@ int y264_cabac_residual_8x8_est(y264_cabac_t *c, const dctcoef *lr)
     uint8_t *sig = &c->ctx[SO8], *lst = &c->ctx[LO8];
 
     for (int i = 0; i < last; i++) {
-        int s = (int)((msk >> i) & 1);
+        unsigned s = (unsigned)(msk >> i) & 1;
         uint32_t e = est_tab[sig[SG8[i]]][s];
         sig[SG8[i]] = (uint8_t)e; eb += e >> 8;
-        if (s) {
-            coeffs[nc++] = lr[SCAN8[i]];
-            uint32_t e2 = est_tab[lst[LAST8[i]]][0];
-            lst[LAST8[i]] = (uint8_t)e2; eb += e2 >> 8;
-        }
+        coeffs[nc] = lr[SCAN8[i]]; nc += (int)s;
+    }
+    /* last flags in a second pass: exact, the est sum commutes and the
+     * contexts are disjoint */
+    for (uint64_t m = msk & ~(~0ull << last); m; m &= m - 1) {
+        int i = __builtin_ctzll(m);
+        uint32_t e2 = est_tab[lst[LAST8[i]]][0];
+        lst[LAST8[i]] = (uint8_t)e2; eb += e2 >> 8;
     }
     if (last < 63) {
         uint32_t e = est_tab[sig[SG8[last]]][1];

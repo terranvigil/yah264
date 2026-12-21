@@ -20,14 +20,18 @@ resolved width is
 
 ```
 min(request or auto, yah264_frame_thread_cap(width, height))
-auto = min(online cores, 16)
+auto = min(online cores, affinity mask, cgroup CPU quota, 16)
 ```
 
 `y264_machine_threads()` in `src/common/cpu.c` counts the cores. On Apple
 Silicon it sums every level in `hw.nperflevels` without assuming which is the
-performance tier. Elsewhere it uses `sysconf(_SC_NPROCESSORS_ONLN)`. The
-ceiling of 16 applies to auto only. An explicit request passes through,
-although the picture cap still clamps it.
+performance tier. Elsewhere it uses `sysconf(_SC_NPROCESSORS_ONLN)`. On
+Linux the count is capped by the affinity mask and the cgroup CPU quota
+(v1 or v2, the smallest limit up the hierarchy, rounded up), so auto under
+`taskset` or in a container can resolve to fewer threads, and its output
+then differs from an unlimited run. The ceiling of 16 applies to auto only.
+An explicit request passes through, although the picture cap still clamps
+it.
 
 `yah264_frame_thread_cap` depends on the picture alone. For R macroblock rows
 and C columns, with k frames overlapping `lag` rows apart:
@@ -89,6 +93,33 @@ opaque tasks, never codec state. It has no progress getters, because a task
 that could read how far a racing row has got would depend on scheduling. A
 pool exists only above a resolved width of 1, so `--threads 1` is the serial
 path.
+
+### Cache domains
+
+Some x86 chips split their cores into groups that each have their own L3,
+such as the core dies of an EPYC. Row r reads the cells row r-1 has just
+written, so when the two rows run in different groups those cells move
+between caches. On an EPYC 9R14 with 8 cores per L3, 8 threads split over two
+groups used about as much CPU time as 16 threads.
+
+When the creating thread's CPU mask spans two or more L3 domains, the pool does two
+things:
+
+- It binds each worker to the CPUs of one domain. Workers go to domains in
+  proportion to each domain's share of the mask.
+- It prefers to give a worker a row whose row above ran in the same domain,
+  both when a worker picks its next row and when a new row wakes an idle
+  worker. This is a preference only: no worker sleeps while a row is
+  ready, whatever its domain.
+
+`y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
+keeps only the CPUs in the affinity mask. A container limited to part of a
+domain uses that part. It does nothing with one domain, on systems without
+sysfs, when a domain holds only one CPU of the mask (binding would pin a
+worker to that CPU), or when the pool is narrower than the mask. The last
+case covers GOP-parallel workers, whose small pools would otherwise all bind
+to the first domains. Output doesn't change, because the domain only decides
+which worker runs a row.
 
 ### Frames overlapping inside a GOP
 
@@ -182,6 +213,80 @@ drops the early-termination speed trades in motion search and partition
 choice. A threaded encode usually repeats at a fixed thread count, but since
 nothing promises it, an optimization that breaks the repeat can still ship.
 
+### Thread count and quality
+
+yah264's output depends on `--threads`. At one thread it's the same
+bitstream on the EPYC, the Xeon and Graviton4.
+
+At 1080p, 32 threads had no measurable bit cost against 16 on one-GOP
+clips and cost 0.1% on a two-GOP one. 24 threads cost nothing on riverbed and
+sunflower. At 4K, 32 threads cost 0.7%. x264 loses more at 4K and at 48 threads. The table gives PSNR BD-rate
+against 16 threads, where a positive figure means more bits for the same
+quality.
+
+| clip | yah264, 32 threads | x264, 32 threads | x264, 48 threads |
+|---|--:|--:|--:|
+| riverbed 1080p | +0.00% | +0.01% | +0.01% |
+| pedestrian 1080p | +0.00% | +0.09% | +0.14% |
+| sunflower 1080p | +0.00% | -0.16% | +1.02% |
+| sunflower 1080p, two GOPs | +0.10% | | |
+| Big Buck Bunny 4K | +0.68% | +2.06% | +2.69% |
+
+Above 16 threads, quality drops on the 4K clip: about 0.7% for yah264 at 32 threads
+and 2% to 3% for x264. At 1080p the loss is 0.1% or less for yah264, and up to
+1% for x264 at 48 threads. Past 16 vCPUs, more vCPUs never change yah264's
+output, because auto stops at 16.
+
+### Cloud machines
+
+The parity rows run both encoders on 1, 2, 4, 8 and 16 vCPUs fixed with
+`taskset`, whole cores first, with the y4m feeder on the other vCPUs. A last
+row runs auto threads on the whole 32-vCPU machine. Each figure is yah264's
+wall time over x264's at the same file size, as a geometric mean over five
+clips from 1080p to 4K, so under 1.00 means yah264 finished first.
+
+| vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
+|---|--:|--:|--:|
+| 1 | 0.74 | 0.78 | 0.63 |
+| 2 | 0.76 | 0.81 | 0.64 |
+| 4 | 0.67 | 0.77 | 0.56 |
+| 8 | 0.67 | 0.75 | 0.54 |
+| 16 | 0.78 | 0.79 | 0.64 |
+| whole machine, auto | 1.23 | 1.14 | 0.96 |
+
+yah264 wins every 1 to 16 vCPU row on every machine and every clip. The
+ratio is worse on x86 for the two reasons the [SIMD notes](simd.md) give:
+x264's x86-only assembly, and yah264's higher instructions per cycle on
+Neoverse-V2. yah264's own wall time against Graviton4's
+on the same row:
+
+| vCPUs | EPYC over Graviton4 | Xeon over Graviton4 |
+|---|--:|--:|
+| 1 | 0.92 | 0.98 |
+| 2 | 0.92 | 1.48 |
+| 4 | 0.92 | 1.48 |
+| 8 | 1.00 | 1.44 |
+| 16 | 1.04 | 1.32 |
+
+A Xeon vCPU is one SMT thread, so its 2 to 16 vCPU rows run on half as many
+cores. Per physical core the Xeon takes 0.80 to 0.87 of Graviton4's time,
+from its 2 to 16 vCPU rows against Graviton4's 1 to 8.
+
+Two rows miss:
+
+- **EPYC at 16 vCPUs is 4% slower than Graviton4.** The EPYC has 8 cores per
+  L3, so 16 vCPUs span two domains. A row that reads cells written in the
+  other domain runs at a higher CPI. At 8 vCPUs, on one domain, the EPYC
+  ties Graviton4. The plan is to run mb-tree propagation in parallel, since
+  that pass is serial and slower on the EPYC, and to keep the other
+  cross-domain reads local: reference frames and the helper threads that
+  aren't bound yet.
+- **Auto threads on the whole machine lose to x264 on both x86 machines,**
+  and on two of five clips on Graviton4. Auto
+  stops at 16 threads on a 32-vCPU machine, while x264 runs up to 48. The plan is
+  to raise the ceiling above 16 where it costs no quality, from a 16, 24 and
+  32 thread sweep on all three machines.
+
 ## What we chose and why
 
 | choice | why | measured |
@@ -197,6 +302,7 @@ nothing promises it, an optimization that breaks the repeat can still ship.
 | greedy split keeps the g x k total | Wavefront ramp gaps let a sleeping worker free its core. | Trimming the oversubscribed total down to N read 0.89x on an 8-GOP clip |
 | per-frame input retirement | Fewer page faults. | Holds 17 frames against 300 for whole-GOP retirement, on 300 frames at 18 threads. About 3% faster |
 | seek reader for files | The store is bounded by construction. The in-order reader let a starving worker drag it far ahead. | 0.6 GiB of store on a ten-minute title against 6.6 GiB for the in-order reader |
+| workers bound to their L3 domain, rows kept in the domain of the row above | Row r reads what row r-1 just wrote. | On the EPYC at 16 threads: 3.4% less wall on pedestrian and 2.7% on riverbed, 3% to 5% less CPU. At 8 threads over two domains: 6.6% and 6.0% less wall. Binding alone was within noise at 16 threads. Machines with one L3 don't change |
 
 ## What didn't work
 
@@ -211,6 +317,11 @@ nothing promises it, an optimization that breaks the repeat can still ship.
 | frame-parallel model with in-flight RC | Rate control that plans against a peer's predicted size depends on thread count by construction. |
 | holding the whole input | 1.56 MB resident per frame of 720p clip. A two-hour 1080p title needed 501 GiB. The input memory limit is never raised. The input is chunked instead. |
 | waiting on a pipe for the GOP count | A serial read of the whole window before any GOP starts. Early dispatch is the default above one thread. One thread still waits. |
+| 128-byte progress counters | No change, which rules out false sharing on the row counters. |
+| malloc tunables against TLB shootdowns | Cut the shootdown interrupts by 66% to 78%. Wall time stayed flat. |
+| thread priorities, or pinning each worker to one CPU | Neither helped on the EPYC. |
+| the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
+| moving the serial driver work onto the pool, to close the x86 ratio gap to x264 | The driver takes the same share on both architectures, so both would gain alike. It stays a speed item for 16 vCPUs and up. |
 
 ## Open questions
 
@@ -240,6 +351,11 @@ nothing promises it, an optimization that breaks the repeat can still ship.
   recipe.
 - **Time against local disk.** A source on an external drive makes I/O the
   limit and can turn a thread-count reading upside down.
+- **`Y264_L3_SCHED` and `Y264_L3_FAKE` test the cache-domain scheduling** in
+  dev_knobs builds. `Y264_L3_SCHED` is 0 for off, 1 to bind only, 2 to
+  steer rows only and 3 for both. `Y264_L3_FAKE=N` splits the mask into N
+  domains, which lets a machine with one L3 run the code. `Y264_NTP_PROF=1`
+  prints how many row claims follow a row from another domain.
 - Daytime speed work is judged by instruction counts and CPU-seconds
   (`scripts/instr-ratio.sh`). `scripts/stress_threads.py` and
   `scripts/tsan_catch.sh` are the hang and race gates.

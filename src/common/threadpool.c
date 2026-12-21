@@ -8,7 +8,8 @@
  * (wavefronts or parallel-fors). Each job keeps its own in-job wavefront
  * dependency state (`progress`) plus an optional external per-row claim gate
  * (`row_ready`, e.g. the staircase's published-anchor-rows watermark). An idle
- * worker claims the next READY row from the OLDEST job that has one -- a row
+ * worker claims the next READY row from the OLDEST job that has one, after the
+ * affinity and L3 preferences in pick_fresh -- a row
  * is ready when its external gate is open and the row above has produced its
  * first cells -- so frames drain oldest-first and a gate-blocked frame never
  * holds a worker that another frame could use. A claimed row runs to the end
@@ -25,6 +26,7 @@
  */
 #include "common/threadpool.h"
 #include "env.h"
+#include "cpu.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -34,6 +36,9 @@
 #include <stdint.h>
 #include <limits.h>
 #include <time.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 /* --- Y264_NTP_PROF=1: per-worker wait accounting (zero cost when off: every
  * instrumented path is behind one `p->prof` int test; when on, the cost is two
@@ -132,6 +137,8 @@ struct ntp_wprof {
     long     hcell[NTP_HB];         /* prof >= 2: per-cell duration histogram */
     struct ntp_sitestat site[NSS_NSITE];
     long     lead[8];
+    long     xdom, xrows;           /* claims of rows r > 0 whose row above went to
+                                     * another L3 domain, and of all rows r > 0 */
     char     pad[64];
 };
 
@@ -298,6 +305,7 @@ struct ntp_job {
  * under the pool mutex) -- a row counted twice
  * is a rows_done overcount, which the
  * incarnation traps catch downstream */
+    _Atomic signed char *cdom;  /* L3 domain that claimed each row */
     int    progress_cap;
 };
 
@@ -310,6 +318,7 @@ struct ntp_lane {
 
 /* Worker-local, no locking. */
 struct ntp_wctx {
+    int      dom;               /* L3 domain, -1 without domains */
     unsigned cur_seq;           /* job seq of the last unit run (thread-local
  * state -- ME hpel -- currently installed) */
 };
@@ -344,6 +353,12 @@ struct ntp_pool {
  * woken sleeper can split its stall into dep-wait + wake round-trip. */
     _Atomic uint64_t wsig[NTP_CV_SLOTS];
     _Atomic int      idlers;                  /* workers registered as idle */
+
+    /* L3 domains (ndom > 1 only with several in the mask, see l3_setup).
+     * Scheduling only: they decide which worker runs a row, never what it reads. */
+    int              ndom, l3_bind, l3_steer;
+    signed char     *wdom;                    /* [nthreads] */
+    signed char      cpu_dom[Y264_L3_MAXCPU];
 
     int              shutdown;
     unsigned         seq_next;                /* job registration counter */
@@ -393,6 +408,36 @@ static void wake_one(struct ntp_pool *p)
     p->in_stack[id] = 0;
     if (p->prof) p->wakes_one++;
     pthread_cond_signal(&p->worker_cv[id]);
+}
+
+/* Wake an idle worker of L3 domain d, else any. */
+static void wake_dom(struct ntp_pool *p, int d)
+{
+    if (p->l3_steer && d >= 0)
+        for (int i = p->nidle_stack - 1; i >= 0; i--) {
+            int id = p->idle_stack[i];
+            if (p->wdom[id] != d)
+                continue;
+            p->idle_stack[i] = p->idle_stack[p->nidle_stack - 1];
+            p->idle_stack[p->nidle_stack - 1] = id;
+            break;
+        }
+    wake_one(p);
+}
+
+/* The L3 domain that should claim job j's row r: the one that claimed the
+ * row above, whose freshly written cells row r reads. -1 = any. */
+static inline int row_dom(const struct ntp_pool *p, struct ntp_job *j, int r)
+{
+    if (p->ndom < 2 || j->kind != 0 || r <= 0)
+        return -1;
+    return atomic_load_explicit(&j->cdom[r - 1], memory_order_relaxed);
+}
+
+static inline int dom_ok(const struct ntp_pool *p, struct ntp_job *j, int r, int dom)
+{
+    int d = row_dom(p, j, r);
+    return d < 0 || d == dom;
 }
 
 /* Wake every idle worker (job registration / external kick: several rows may
@@ -525,19 +570,28 @@ static uint64_t empty_acc(const struct ntp_pool *p, uint64_t now)
  * the worker LAST ran wins when it has a ready row (AFFINITY -- keeps a
  * worker's consecutive rows on one frame: warm caches, no per-row
  * init/attach churn; without it a two-frame pool ping-pongs workers between
- * frames on every row), else the OLDEST ready job (drain order). w may be
- * NULL (a peek with no affinity).
+ * frames on every row), else the OLDEST ready job (drain order). With L3
+ * steering, a row of another job whose row above ran in this worker's
+ * domain goes before a cross-domain row of its own job. w may be NULL (a
+ * peek with no affinity).
  * (pool mutex held; does not claim -- doubles as a peek.) */
 static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
 {
-    struct ntp_job *best = NULL, *aff = NULL, *hi = NULL;
+    struct ntp_job *best = NULL, *aff = NULL, *hi = NULL, *near = NULL;
     unsigned aseq = w ? w->cur_seq : 0;         /* seq counter starts at 1 */
+    int steer = w && p->l3_steer, aff_ok = 0;
     for (int i = 0; i < NTP_MAX_JOBS; i++) {
         struct ntp_job *j = &p->job[i];
         if (!job_next_ready(j))
             continue;
-        if (aseq && j->seq == aseq)
+        int d = steer ? row_dom(p, j, atomic_load_explicit(&j->next_row,
+                                                           memory_order_relaxed)) : -1;
+        if (steer && d == w->dom && (!near || j->seq < near->seq))
+            near = j;
+        if (aseq && j->seq == aseq) {
             aff = j;
+            aff_ok = d < 0 || d == w->dom;
+        }
         if (j->prio && (!hi || j->seq < hi->seq))
             hi = j;
         if (!best || j->seq < best->seq)
@@ -551,7 +605,20 @@ static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
  * order). The switch-back cost is one thread_init (~a frame-struct
  * copy), paid once per excursion, microseconds against the milliseconds
  * the blocked submitter recovers. */
-    return hi ? hi : aff ? aff : best;
+    return hi ? hi : (aff && aff_ok) ? aff : near ? near : aff ? aff : best;
+}
+
+/* Record the claiming domain of row r; prof counts the cross-domain claims. */
+static void note_claim_dom(struct ntp_pool *p, struct ntp_job *j, int idx, int r)
+{
+    if (p->ndom < 2)
+        return;
+    atomic_store_explicit(&j->cdom[r], p->wdom[idx], memory_order_relaxed);
+    if (r == 0 || !p->prof)
+        return;
+    p->wprof[idx].xrows++;
+    if (atomic_load_explicit(&j->cdom[r - 1], memory_order_relaxed) != p->wdom[idx])
+        p->wprof[idx].xdom++;
 }
 
 /* Run row r of job j to the end. A stall on the row above spins, then
@@ -685,7 +752,7 @@ satisfied:
         if (atomic_load_explicit(&p->idlers, memory_order_relaxed) > 0 &&
             c + 1 == start_need) {
             pthread_mutex_lock(&p->mtx);
-            wake_one(p);
+            wake_dom(p, p->ndom > 1 ? p->wdom[idx] : -1);
             pthread_mutex_unlock(&p->mtx);
         }
     }
@@ -725,7 +792,17 @@ static void *worker_main(void *arg)
     int idx = (int)(intptr_t)((void **)arg)[1];
     free(arg);
     { char nm[24]; snprintf(nm, sizeof nm, "y264-w%d", idx); y264_thread_name(nm); }
+#if defined(__linux__)
+    if (p->l3_bind) {
+        cpu_set_t m;
+        CPU_ZERO(&m);
+        for (int c = 0; c < Y264_L3_MAXCPU && c < CPU_SETSIZE; c++)
+            if (p->cpu_dom[c] == p->wdom[idx]) CPU_SET(c, &m);
+        pthread_setaffinity_np(pthread_self(), sizeof m, &m);   /* best effort */
+    }
+#endif
     struct ntp_wctx w = {0};
+    w.dom = p->ndom > 1 ? p->wdom[idx] : -1;
 
     pthread_mutex_lock(&p->mtx);
     for (;;) {
@@ -805,13 +882,17 @@ static void *worker_main(void *arg)
                     atomic_load_explicit(&j->progress[r - 1],
                                          memory_order_relaxed))]++;
         }
+        if (j->kind == 0)
+            note_claim_dom(p, j, idx, r);
         /* Cascade: if claimable work remains beyond the unit we just took and
  * another worker is idle, wake one -- keeps the invariant "runnable
  * work + idle worker => a wakeup is in flight" through multi-row
  * events (job registration, a kick opening several rows). */
-        if (atomic_load_explicit(&p->idlers, memory_order_relaxed) > 0 &&
-            pick_fresh(p, NULL)) {
-            wake_one(p);
+        if (atomic_load_explicit(&p->idlers, memory_order_relaxed) > 0) {
+            struct ntp_job *n = pick_fresh(p, NULL);
+            if (n)
+                wake_dom(p, row_dom(p, n, atomic_load_explicit(&n->next_row,
+                                                               memory_order_relaxed)));
         }
         if (p->prof) p->wprof[idx].pick_ns += prof_now() - t_it;
         pthread_mutex_unlock(&p->mtx);
@@ -883,6 +964,7 @@ static void *worker_main(void *arg)
                 if (r2 >= j->nrows) break;
                 if (j->row_ready && !j->row_ready(j->gate_ctx, r2)) break;
                 if (atomic_load_explicit(&j->progress[r2 - 1], memory_order_acquire) < job_start_need(j)) break;
+                if (p->l3_steer && !dom_ok(p, j, r2, w.dom)) break;   /* the picker may find a nearer row */
                 if (!atomic_compare_exchange_strong_explicit(&j->next_row, &r2, r2 + 1,
                                                              memory_order_acq_rel, memory_order_relaxed))
                     break;                            /* lost the claim: locked path */
@@ -894,6 +976,7 @@ static void *worker_main(void *arg)
                 }
                 atomic_fetch_add_explicit(&j->rows_done, 1, memory_order_acq_rel);   /* never the last: r2 is open */
                 if (p->prof) p->wprof[idx].claims++;
+                note_claim_dom(p, j, idx, r2);
                 r = r2;
                 NTP_CHECK(p, j, run_seq, "dispatch-fast", idx, r, 0);
                 run_row(p, j, idx, r);
@@ -1003,6 +1086,39 @@ static void *worker_main(void *arg)
     return NULL;
 }
 
+/* Y264_L3_SCHED: 0 off, 1 bind workers to their L3 domain, 2 steer rows
+ * by domain, 3 both. Worker i takes the domain of the i-th CPU of the
+ * mask in domain order, scaled to the pool. */
+static void l3_setup(struct ntp_pool *p)
+{
+    static _Atomic int mode = -1;
+    int m = atomic_load_explicit(&mode, memory_order_relaxed);
+    if (m < 0) {
+        const char *e = y264_env("Y264_L3_SCHED");
+        m = e ? atoi(e) & 3 : 3;
+        atomic_store_explicit(&mode, m, memory_order_relaxed);
+    }
+    p->ndom = 1;
+    if (!m || p->nthreads < 2)
+        return;
+    int nd = y264_l3_domains(p->cpu_dom, p->nthreads);
+    if (nd < 2)
+        return;
+    int cnt[Y264_L3_MAXDOM] = {0}, ncpu = 0;
+    for (int c = 0; c < Y264_L3_MAXCPU; c++)
+        if (p->cpu_dom[c] >= 0) { cnt[p->cpu_dom[c]]++; ncpu++; }
+    if (!(p->wdom = malloc((size_t)p->nthreads)))
+        return;
+    for (int i = 0, d = 0, cum = cnt[0]; i < p->nthreads; i++) {
+        while ((long)i * ncpu >= (long)cum * p->nthreads && d < nd - 1)
+            cum += cnt[++d];
+        p->wdom[i] = (signed char)d;
+    }
+    p->ndom = nd;
+    p->l3_bind = m & 1;
+    p->l3_steer = (m >> 1) & 1;
+}
+
 ntp_pool_t *ntp_pool_create(int nthreads)
 {
     if (nthreads < 1)
@@ -1028,6 +1144,7 @@ ntp_pool_t *ntp_pool_create(int nthreads)
         free(p->in_stack); free(p);
         return NULL;
     }
+    l3_setup(p);
     pthread_mutex_init(&p->mtx, NULL);
     for (int i = 0; i < nthreads; i++) pthread_cond_init(&p->worker_cv[i], NULL);
     pthread_cond_init(&p->slot_cv, NULL);
@@ -1051,7 +1168,7 @@ ntp_pool_t *ntp_pool_create(int nthreads)
             for (int k = 0; k < NTP_CV_SLOTS; k++) pthread_cond_destroy(&p->prog_cv[k]);
             for (int k = 0; k < NTP_MAX_JOBS; k++) pthread_cond_destroy(&p->job[k].done_cv);
             free(p->threads); free(p->worker_cv); free(p->idle_stack);
-            free(p->in_stack); free(p->wprof); free(p);
+            free(p->in_stack); free(p->wprof); free(p->wdom); free(p);
             return NULL;
         }
     }
@@ -1151,6 +1268,13 @@ static void ntp_prof_dump(struct ntp_pool *p, uint64_t t_end)
             tot.idle_ns[k] += w->idle_ns[k];
             tot.idle_cnt[k] += w->idle_cnt[k];
         }
+    }
+    if (p->ndom > 1) {
+        long x = 0, n = 0;
+        for (int i = 0; i < p->nthreads; i++) { x += p->wprof[i].xdom; n += p->wprof[i].xrows; }
+        fprintf(stderr, "  L3 domains %d (bind %d, steer %d): %ld of %ld row claims "
+                "follow a row claimed in another domain\n", p->ndom, p->l3_bind,
+                p->l3_steer, x, n);
     }
     double cap = life * p->nthreads;
     fprintf(stderr, "  SUM %9.1f %9.1f(%7ld) %8.1f %9.1f(%6ld) %9.1f(%6ld) %9.1f(%6ld) "
@@ -1296,6 +1420,7 @@ void ntp_pool_destroy(ntp_pool_t *p)
         pthread_cond_destroy(&p->job[i].done_cv);
         free(p->job[i].progress);
         free(p->job[i].counted);
+        free(p->job[i].cdom);
     }
     for (int k = 0; k < NTP_LANES; k++)
         for (int i = 0; i < 8; i++)
@@ -1304,6 +1429,7 @@ void ntp_pool_destroy(ntp_pool_t *p)
     free(p->worker_cv);
     free(p->idle_stack);
     free(p->in_stack);
+    free(p->wdom);
     free(p);
 }
 
@@ -1388,9 +1514,11 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
         if (nrows > j->progress_cap) {
             _Atomic int *np = realloc(j->progress, (size_t)nrows * sizeof *np);
             _Atomic uint8_t *ct = realloc(j->counted, (size_t)nrows);
+            _Atomic signed char *cd = realloc(j->cdom, (size_t)nrows);
             if (np) j->progress = np;
             if (ct) j->counted = ct;
-            if (!np || !ct) { /* leave old buffers; caller must retry serial */
+            if (cd) j->cdom = cd;
+            if (!np || !ct || !cd) { /* leave old buffers; caller must retry serial */
                 pthread_mutex_unlock(&p->mtx);
                 return NULL;
             }
@@ -1399,6 +1527,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
         for (int r = 0; r < nrows; r++) {
             atomic_store_explicit(&j->progress[r], 0, memory_order_relaxed);
             j->counted[r] = 0;
+            j->cdom[r] = -1;
         }
     }
     __atomic_store_n(&j->prio, ntp_tls_prio, __ATOMIC_RELAXED);   /* E3 peeks unlocked */

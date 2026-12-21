@@ -82,6 +82,7 @@ C_FFB="$CLOUD_WORK/ffbuild"
 C_SDE="$CLOUD_WORK/sde"
 C_B8="$C_SRC/build-rel"
 C_B10="$C_SRC/build-rel10"
+C_BC="$C_SRC/build-c"
 C_OK="$CLOUD_WORK/bootstrap.ok"
 C_MANIFEST="$C_ASSETS/SHA256SUMS"
 
@@ -283,6 +284,14 @@ st_build_y264() {
       [ -f "$C_B8/build.ninja" ] || meson setup "$C_B8" -Ddev_knobs=true "${opts[@]}" || exit 1
       ninja -C "$C_B8" -j"$JOBS" ) || return 1
     echo "cpu (the binary's own CPUID): $(c_y264_cpu_name "$C_B8/tools/checkasm/checkasm")"
+    return 0
+}
+
+# the pure-C arm: no SIMD tier compiled in
+st_build_y264_c() {
+    ( cd "$C_SRC" || exit 1
+      [ -f "$C_BC/build.ninja" ] || meson setup "$C_BC" --buildtype=release -Dsimd=none || exit 1
+      ninja -C "$C_BC" -j"$JOBS" cli/y264 ) || return 1
     return 0
 }
 
@@ -564,6 +573,7 @@ st_ok() {
     okv Y264_COMMIT "$(git -C "$C_SRC" rev-parse HEAD 2>/dev/null)"
     okv Y264_BUILD8 "$C_B8"
     okv Y264_BUILD10 "$C_B10"
+    okv Y264_C "$( [ -x "$C_BC/cli/y264" ] && echo "$C_BC/cli/y264" )"
     okv X264_DIR "$C_X264"
     okv X264_ASM "$C_X264/x264-asm"
     okv X264_C "$C_X264/x264-noasm-autovec"
@@ -594,7 +604,7 @@ st_ok() {
 # to redo it would cost another hour of the session. A stage left out says so
 # in the table, exactly like one that skipped itself.
 
-ALL_STAGES="deps clone assets corpus sde-unpack build-y264 build-y264-10
+ALL_STAGES="deps clone assets corpus sde-unpack build-y264 build-y264-c build-y264-10
             build-x264 build-x264-10 build-vmaf build-ffmpeg oracles make-test
             conformance
             checkasm-all sde-spr sde-gnr bootstrap.ok"
@@ -633,6 +643,7 @@ if [ "$fatal" = 0 ]; then
     run build-y264    st_build_y264     600 || fatal=1
 fi
 if [ "$fatal" = 0 ]; then
+    run build-y264-c  st_build_y264_c   300
     run build-y264-10 st_build_y264_10  600
     run build-x264    st_build_x264     900
     run build-x264-10 st_build_x264_10  900

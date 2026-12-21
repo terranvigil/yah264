@@ -40,10 +40,11 @@ option('simd', type : 'combo',
 
 # AVX-512 is on by default since it was measured on both vendors: on an AMD EPYC
 # 9R14 and an Intel Xeon 8488C it took 3 to 4% less CPU than AVX2 on the same
-# binary, at one thread and at full threads, with identical output. The kernels
+# binary, at one thread and at full threads, with identical output, while the tier
+# still had its own SAD batches. The kernels
 # run only on CPUs that report AVX-512; -Davx512=false leaves them out.
 option('avx512', type : 'boolean', value : true,
-  description : 'Compile the AVX-512 tier (x86-64, pixel metrics and MC only).')
+  description : 'Compile the AVX-512 tier (x86-64, pixel metrics only).')
 
 # The aarch64 SVE tier (docs/simd.md). 'auto' builds it
 # on aarch64 Linux whenever the compiler has the SVE ACLE, and never on darwin:

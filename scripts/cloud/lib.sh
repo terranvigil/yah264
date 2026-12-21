@@ -196,11 +196,16 @@ c_budget_ok() {   # c_budget_ok <estimated-seconds>
 #
 # Detection, in order of how much it is trusted:
 #   - /run/rosetta or a rosetta binfmt entry: Docker Desktop's Rosetta.
-#   - a qemu-x86_64 binfmt entry.
-#   - /proc/cpuinfo with no "model name", or one naming Apple or QEMU:
-#     qemu-user passes the HOST's cpuinfo straight through, so on Apple silicon
-#     that file describes an Apple core.
-#   - no "cpu MHz" line at all.
+#   - a qemu-x86_64 binfmt entry, except on aarch64, where it only serves x86
+#     binaries.
+#   - on x86-64, /proc/cpuinfo with no "model name", or one naming Apple or
+#     QEMU: qemu-user passes the HOST's cpuinfo straight through, so on Apple
+#     silicon that file describes an Apple core. No "cpu MHz" line at all.
+#   - on aarch64, where cpuinfo has neither line even on real silicon: an
+#     Apple implementer (0x61) is a VM on a Mac, an x86 "model name" is
+#     qemu-user on an x86 host, and a QEMU DMI vendor or devicetree is
+#     qemu-system. A CPU implementer line plus the arm64 kernel's MIDR in
+#     sysfs, with none of those, is real silicon.
 # An inconclusive answer counts as emulated, because the cost of wrongly
 # believing a number is far higher than the cost of not printing one.
 
@@ -211,8 +216,23 @@ c_detect_emulator() {
     C_EMULATOR=""
     if [ -e /run/rosetta ] || [ -e /proc/sys/fs/binfmt_misc/rosetta ]; then
         C_EMULATOR="rosetta"
-    elif [ -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ] || [ -n "${QEMU_CPU:-}" ]; then
+    elif [ -n "${QEMU_CPU:-}" ] || { [ "$(uname -m)" != aarch64 ] && [ -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; }; then
         C_EMULATOR="qemu"
+    elif [ "$(uname -m)" = aarch64 ] && [ -r /proc/cpuinfo ]; then
+        local impl vendor
+        impl="$(awk -F': ' '/^CPU implementer/{print $2; exit}' /proc/cpuinfo)"
+        vendor="$(cat /sys/class/dmi/id/sys_vendor /proc/device-tree/compatible 2>/dev/null | tr '\0' ' ')"
+        if grep -qE '^model name.*(Intel|AMD)' /proc/cpuinfo; then
+            C_EMULATOR="qemu (aarch64 binary on an x86 host)"
+        elif [ "$impl" = 0x61 ]; then
+            C_EMULATOR="emulated (CPU implementer 0x61 is Apple: a VM on a Mac)"
+        elif [[ "$vendor" == *QEMU* || "$vendor" == *qemu* || "$vendor" == *dummy-virt* ]]; then
+            C_EMULATOR="qemu ($vendor)"
+        elif [ -z "$impl" ]; then
+            C_EMULATOR="unknown (no CPU implementer in /proc/cpuinfo)"
+        elif [ ! -r /sys/devices/system/cpu/cpu0/regs/identification/midr_el1 ]; then
+            C_EMULATOR="unknown (no arm64 kernel MIDR in sysfs: qemu-user?)"
+        fi
     elif [ -r /proc/cpuinfo ]; then
         local model
         model="$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)"
@@ -378,8 +398,11 @@ c_verify() {
 # encoder will actually dispatch on. Where they disagree the binary wins, and
 # the disagreement itself is worth printing.
 
-c_cpu_model() {
-    awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null || echo unknown
+c_cpu_model() {   # aarch64 cpuinfo has no model name; lscpu names the core
+    local m
+    m="$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null)"
+    [ -n "$m" ] || m="$(lscpu 2>/dev/null | awk -F': *' '/^Model name/{print $2; exit}')"
+    echo "${m:-unknown}"
 }
 
 c_cpu_flags() {

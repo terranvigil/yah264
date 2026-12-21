@@ -5,8 +5,8 @@ description: Which processors and instruction sets yah264 is tuned for today, wh
 
 # Architectures
 
-yah264 is at parity with x264 on Apple silicon and also runs on x86-64 and ARM
-servers, which we check and time on rented machines. This page lists what runs
+yah264 is at parity with x264 on Apple silicon. On rented AMD, Intel and
+Graviton4 servers it's faster than x264 at 1 to 16 vCPUs. This page lists what runs
 where and where an encoder's speed comes from.
 
 ## Where the speed comes from
@@ -54,12 +54,12 @@ under a frame pipeline, as the [threading](threading.md) page explains.
 
 | processor | instruction set | kernels | status |
 |---|---|--:|---|
-| Apple silicon, other 64-bit ARM | NEON | 53 of 67 entry points | shipped. At parity on Apple M5 Max and checked on AWS Graviton4 |
+| Apple silicon, other 64-bit ARM | NEON | 53 of 67 entry points | shipped. At parity on Apple M5 Max and timed on AWS Graviton4 |
 | ARM with SVE at 256 bits: AWS Graviton3 | SVE | 10, plus quant | shipped, checked and timed on a cloud machine |
 | ARM with the dot-product extension: Apple M1 and later, Graviton2 and later | NEON + dot product | 3 extra | shipped, measured |
 | x86-64, anything since 2008 | SSE4.2 | 58 | shipped, checked, not timed |
 | x86-64 with AVX2, most chips from the last decade | AVX2 | 58 | shipped, checked, timed on a cloud machine |
-| x86-64 with AVX-512 | AVX-512 | 18, pixel comparison only | shipped, on by default where the chip has it; timed on AMD and Intel |
+| x86-64 with AVX-512 | AVX-512 | 7, pixel comparison only | shipped, on by default where the chip has it. Timed on AMD and Intel |
 
 The [results](results.md) page's parity tables come from the ARM tier on the
 Mac, with separate cloud readings for arm64 and x86-64. The three dot-product
@@ -80,16 +80,20 @@ hence matching instruction counts:
 | Intel Xeon, x86-64 | AVX-512 | 0.78 to 0.82 | 0.84 to 0.97 |
 | AWS Graviton3, arm64 | SVE | 0.62 to 0.67 | 0.65 to 0.74 |
 
-With every core busy on the Intel machine, we take 4% longer than x264 on a
-1080p clip and 10% less time on a 4K one. Threading at high core counts is the
-[open x86 item](results.md#by-processor).
+The AVX-512 rows were measured before the SAD kernels moved to AVX2.
+
+In the parity rows at the same file size, yah264 beats x264 at 1 to 16
+vCPUs on the AMD, Intel and Graviton4 machines. With auto threads on the
+whole 32-vCPU machine it still loses on x86, and on
+two of five clips on Graviton4, as the
+[results page](results.md#by-processor) shows.
 
 **AVX-512** is in every x86-64 build (`-Davx512=false` leaves it out) and runs
 only on chips that report it. Some chips lower the clock while it runs, which
 can make a kernel slower despite doing less work. Ours cover pixel comparison
-only and save about 2% to 4% CPU time over AVX2 on AMD EPYC and Intel Xeon, at
-one thread and on all cores. Motion compensation and the transforms still run
-on AVX2.
+only. A build without them took 4% to 9% more wall time at one thread on AMD
+EPYC and Intel Xeon, measured before the SAD kernels moved to AVX2. Motion
+compensation and the transforms still run on AVX2.
 
 ## What the tiers leave out
 
@@ -155,8 +159,8 @@ timings point at the kernels where that's worth doing.
 
 In the order I'd expect them to pay:
 
-1. Fix threading at high core counts on x86, where we still lose to x264 at
-   1080p. The loss is in thread coordination, not kernels.
+1. Use more than 16 threads when auto has the whole machine, where we still
+   lose to x264 on x86. Auto stops at 16 threads there, while x264 uses up to 48.
 2. Do less work. The block-decision search (motion search and mode decision) is
    still the largest share of our instructions.
 3. Fuse kernels. Several hot paths call three kernels back to back on one

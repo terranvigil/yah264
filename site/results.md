@@ -117,63 +117,65 @@ the most a near-null control or a repeat run moved a ladder. Big Buck Bunny at
 
 ## By processor
 
-The Apple row is the parity table above, as each goal's range of group
-medians. The other rows come from rented cloud machines on fewer clips and are
-reported apart. See [architectures](architectures.md) for the tiers.
+The Apple column is the parity table above, as the range of group medians for
+each goal. Its all-core goals use 18 cores.
 
-| processor | SIMD tier | goal 1 | goal 2 | goal 3 | what exists |
-|---|---|--:|--:|--:|---|
-| arm64: Apple M5 Max, 18 cores | NEON + dot product | 0.46-0.73 | 0.48-0.73 | 0.52-0.78 | full parity in the tables above |
-| arm64: AWS Graviton4, 96 vCPU, Linux | NEON | 0.57 | 0.44 | 0.70 | median of 5 to 7 valid cells in a seven-clip check |
-| arm64: AWS Graviton3, 32 vCPU, Linux | SVE (256-bit) + NEON | | | 0.65-0.74 CPU time, one thread | a two-clip profile and not goal 3, which is read at the default thread count |
-| x86-64: AMD EPYC, 32 vCPU, rented | AVX2 | | | 0.86-0.96 CPU time, one thread | a two-clip profile and not goal 3. Slower than x264 at the default thread count on one clip (see below). |
-| x86-64: GitHub runner | AVX2 | | | | output byte-identical to C on every push |
-| x86-64: AMD EPYC, 32 vCPU, rented | AVX-512 | | | 0.84-0.93 CPU time, one thread | pixel comparison kernels, on by default where the chip has AVX-512 |
-| x86-64: Intel Xeon, 32 vCPU, rented | AVX2 | | | 0.88-0.99 CPU time, one thread | a two-clip profile and not goal 3. Same binary as the AMD rows. Full-thread profile below. |
-| x86-64: Intel Xeon, 32 vCPU, rented | AVX-512 | | | 0.84-0.97 CPU time, one thread | pixel comparison kernels, on by default where the chip has AVX-512 |
-| x86-64 | SSE4.2 | | | | checked under emulation, no timing |
+The cloud columns come from three rented 32-vCPU AWS machines. Five clips
+from 1080p to 4K run six seconds each. x264 is built from commit b35605a. Both
+encoders are solved to about the size x264 makes at CRF 23. Both are built with
+gcc. Each cloud figure is a geometric mean over the five clips. The all-core
+goals there run on 16 vCPUs fixed with `taskset`, while the y4m feeder uses
+the other 16. See [architectures](architectures.md) for the tiers.
 
-On the Graviton4 the worst valid cells read 0.66, 0.99 and 0.75. x264's plain C
-there was built with gcc. Its clang build ran 12% to 18% faster on three cells,
-so goals 1 and 2 flatter us by about that much.
+| goal | Apple M5 Max, NEON | AMD EPYC 9R14, AVX-512 | Intel Xeon 8488C, AVX-512 | AWS Graviton4, NEON |
+|---|--:|--:|--:|--:|
+| goal 1, C, one thread | 0.46-0.73 | 0.60 | 0.61 | 0.58 |
+| goal 2, C, all cores | 0.48-0.73 | 0.56 | 0.60 | 0.49 |
+| goal 3, SIMD, all cores | 0.52-0.78 | 0.78 | 0.79 | 0.64 |
 
-The x86-64 and Graviton3 rows come from a profile instead of the parity method.
-Each is CPU time against x264's for one encode at one thread with SIMD on and
-CRF 23. The clips are 60 frames of sunflower at 1080p and 20 of crowd_run at
-4K. Retired instructions:
+The same machines with SIMD on at each vCPU count, and with auto threads on
+the whole machine:
+
+| vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
+|---|--:|--:|--:|
+| 1 | 0.74 | 0.78 | 0.63 |
+| 2 | 0.76 | 0.81 | 0.64 |
+| 4 | 0.67 | 0.77 | 0.56 |
+| 8 | 0.67 | 0.75 | 0.54 |
+| 16 | 0.78 | 0.79 | 0.64 |
+| whole machine, auto | 1.23 | 1.14 | 0.96 |
+
+yah264 wins every 1 to 16 vCPU cell on every clip. At one thread its
+bitstream is the same on all three machines. The ratio is worse on x86 because x264's x86 build
+has hand-written assembly for entropy cost, trellis and motion search, which
+run as C in its arm64 build. Neoverse-V2 also runs yah264 at more
+instructions per cycle than the x86 chips do. At one thread, yah264 on the x86 machines takes
+0.92 to 0.98 of its time on Graviton4.
+
+Both encoders' plain C was built with gcc. In a separate Graviton4 check,
+x264's clang build ran 12% to 18% faster on three cells, so goals 1 and 2 may
+flatter yah264 by about that much.
+
+The whole-machine row loses on both x86 machines and on two of five clips on
+Graviton4, although Graviton4 still comes out ahead overall. Auto stops at 16 threads while x264 runs
+up to 48 on these machines, and more threads cost x264 some compression, as the
+[threading notes](https://github.com/terranvigil/yah264/blob/main/docs/threading.md#thread-count-and-quality)
+show. Raising that ceiling where it costs no quality is the next x86 item, along with the
+EPYC at 16 vCPUs, where yah264 takes 4% longer than on Graviton4 because the
+16 vCPUs span two L3 caches and the serial mb-tree pass runs slower there.
+
+The SIMD tiers on their own come from a one-thread profile at CRF 23 on 60
+frames of sunflower at 1080p and 20 of crowd_run at 4K. Retired instructions
+against x264:
 
 | machine | yah264 instructions vs x264, two clips |
 |---|--:|
 | AMD EPYC, AVX2 | 0.88, 0.83 |
 | AMD EPYC, AVX-512 kernels | 0.82, 0.78 |
 | Intel Xeon | same as AMD (same binary) |
-| Graviton3 | 0.67, 0.62 |
+| AWS Graviton3, SVE | 0.67, 0.62 |
 
-The Intel machine is a Xeon Platinum 8488C, 16 cores with two threads each. At
-the same bitrate on sunflower, AMD retires 0.94 times x264's instructions but
-uses 1.02 times its CPU time. Output matches the Mac's byte for byte, and
-conformance passes on all three machines.
-
-At default threads on AMD, one short 60-frame run that includes tool start-up
-took 0.76 s against x264's 0.53 s on sunflower, with more CPU time. crowd_run
-took 1.17 s against 1.14 s.
-
-The Intel machine gave the first clean all-thread reading on x86-64: default
-threads, full 500-frame clips, one piped feed, median of five runs. Because both
-ran at CRF 23 instead of the same size, it's a profile and not goal 3. yah264's files
-were 0.77 and 0.94 times x264's bytes.
-
-| clip | wall vs x264 | CPU time vs x264 | yah264 CPU ms per frame | x264 CPU ms per frame |
-|---|--:|--:|--:|--:|
-| sunflower 1080p, AVX2 | 1.04 | 1.01 | 102.4 | 101.3 |
-| sunflower 1080p, AVX-512 | 1.04 | 0.98 | | |
-| crowd_run 4K, AVX2 | 0.90 | 0.76 | 541 | 714 |
-| crowd_run 4K, AVX-512 | 0.87 | 0.72 | | |
-
-On sunflower we're level on CPU time and 4% behind on wall time. At 4K we're
-ahead on both. Threading at high core counts is the open x86 item, under study on Intel. No
-goal has been read on x86-64 yet. A goal board on a rented AMD machine will fill
-them in with the Apple row's method.
+The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
 ### Estimated cost per frame
 
@@ -193,9 +195,10 @@ The inputs:
 | AMD EPYC | c7a.8xlarge | 90.9 | $1.642 | $0.334 |
 | Intel Xeon | c7i.8xlarge | 102.4 | $1.428 | $0.356 |
 
-The CPU times come from different runs: Graviton4's from the parity run's
-full-thread rows on a c8g.24xlarge, AMD's from the short 60-frame run (hence
-"about"), Intel's from the reading above. On-demand prices are AWS's published
+The CPU times come from different runs: Graviton4's from a
+full-thread run on a c8g.24xlarge, AMD's from a short 60-frame sunflower run at default threads
+that includes tool start-up (hence "about"), Intel's from 500 frames of sunflower at
+default threads, median of five runs. On-demand prices are AWS's published
 rates, not fetched live. Pricing per CPU time absorbs Intel's vCPUs being
 hyperthreads. For x264, AMD is cheapest at spot.
 
@@ -323,7 +326,13 @@ command-line encoders on stdin. The ten-clip board runs both as libraries in one
 ffmpeg process instead.
 
 Both get the same thread count: one for goal 1, and 0 (auto, as each ships) for
-goals 2 and 3. Our auto is the smaller of the online core count and 16.
+goals 2 and 3. Our auto is the smaller of the online core count and 16; on
+Linux an affinity mask or cgroup quota caps it too.
+
+The cloud tables come from the `rows` leg of `scripts/cloud/campaign.sh`. It
+gives both encoders the same explicit thread count on the same pinned vCPUs.
+Only the whole-machine row runs auto. The tables add `1` to `ROWS` and set
+`CLIPS` to the five clips.
 
 x264's configure always adds `-fno-tree-vectorize`, which denies its C the
 auto-vectorization ours gets. For the pure C rows we build x264 with

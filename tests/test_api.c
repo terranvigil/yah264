@@ -6,7 +6,12 @@
 // the unit tests reaches yah264_encoder_open; this is the smoke test a caller
 // of the library would write first.
 
+#if defined(__linux__)
+#  include <pthread.h>
+#  include <sched.h>
+#endif
 #include <yah264.h>
+#include "common/cpu.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -197,14 +202,61 @@ static int same_bytes(const struct run *x, const struct run *y)
     return x->len > 0 && x->len == y->len && !memcmp(x->buf, y->buf, (size_t)x->len);
 }
 
+#if defined(__linux__)
+static void *pinned_auto(void *out)
+{
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(sched_getcpu(), &one);
+    CHECK(pthread_setaffinity_np(pthread_self(), sizeof one, &one) == 0);
+    *(int *)out = yah264_threads_auto();
+    return NULL;
+}
+
+/* a pinned thread resolving auto first must not cap later, unpinned callers */
+static void check_affinity_per_thread(void)
+{
+    cpu_set_t mask;
+    if (sched_getaffinity(0, sizeof mask, &mask) != 0 || CPU_COUNT(&mask) < 2)
+        return;
+    pthread_t t;
+    int pinned = 0;
+    CHECK(pthread_create(&t, NULL, pinned_auto, &pinned) == 0);
+    pthread_join(t, NULL);
+    CHECK(pinned == 1);
+    int machine = y264_machine_threads_uncached();
+    if (machine < 2) {
+        printf("note: the CPU quota or count caps auto at %d; affinity cache check skipped\n", machine);
+        return;
+    }
+    CHECK(yah264_threads_auto() > 1);
+}
+#endif
+
 int main(void)
 {
+#if defined(__linux__)
+    check_affinity_per_thread();        /* first, before anything resolves the cache */
+#endif
     unsetenv("Y264_LA_BUF");            /* an A/B session's lead override would skew the delay check */
     yah264_param_t p;
     memset(&p, 0, sizeof p);
     yah264_param_default(&p);
     CHECK(p.keyint >= 1);
     CHECK(p.threads >= 0);
+
+    /* cgroup CPU quota parse: 0 = unlimited */
+    CHECK(y264_cgroup2_cpus("max 100000\n") == 0);
+    CHECK(y264_cgroup2_cpus("200000 100000\n") == 2);
+    CHECK(y264_cgroup2_cpus("150000 100000") == 2);
+    CHECK(y264_cgroup2_cpus("50000 100000") == 1);
+    CHECK(y264_cgroup2_cpus("9223372036854775807 100000") == 65536);
+    CHECK(y264_cgroup2_cpus("garbage") == 0);
+    CHECK(y264_cgroup2_cpus("") == 0);
+    CHECK(y264_cgroup1_cpus("-1\n", "100000\n") == 0);
+    CHECK(y264_cgroup1_cpus("200000\n", "100000\n") == 2);
+    CHECK(y264_cgroup1_cpus("x", "100000") == 0);
+    CHECK(y264_machine_threads() >= 1);
 
     /* 1. defaults, a small 4:2:0 picture, a few frames, single thread */
     p.width = 64; p.height = 48; p.csp = YAH264_CSP_I420;

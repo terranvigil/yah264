@@ -1402,32 +1402,10 @@ static int t_ssdsum4x4_avx2(void)
 #endif /* Y264_HAVE_AVX2 || Y264_HAVE_AVX2_10 */
 
 #if Y264_HAVE_AVX512
-/* The gated tier's rows. Only the shapes the tier carries have one; the rest
+/* The AVX-512 tier's rows. Only the shapes the tier carries have one; the rest
  * of the AVX-512 build dispatches the AVX2 kernels checked above. No emulator
  * this project uses has AVX-512, so these rows report `skip` everywhere but
  * real silicon, and a green emulated run says nothing about them. */
-static int t_sad_quad_avx512(void)
-{
-    static const struct sadquadrow rows[] = {
-        { "sad_quad_16x16_avx512", Y264_PU_16x16, 16, 16, y264_sad_quad_16x16_avx512 },
-        { "sad_quad_16x8_avx512",  Y264_PU_16x8,  16,  8, y264_sad_quad_16x8_avx512  },
-        { "sad_quad_8x16_avx512",  Y264_PU_8x16,   8, 16, y264_sad_quad_8x16_avx512  },
-        { "sad_quad_8x8_avx512",   Y264_PU_8x8,    8,  8, y264_sad_quad_8x8_avx512   },
-    };
-    return run_sad_quad(rows, 4);
-}
-
-static int t_sad_multi_avx512(void)
-{
-    static const struct sadmultirow_x rows[] = {
-        { "sad_trio_pair_16x16_avx512", Y264_PU_16x16, 16, 16, y264_sad_trio_16x16_avx512, y264_sad_pair_16x16_avx512, y264_sad_16x16_avx2 },
-        { "sad_trio_pair_16x8_avx512",  Y264_PU_16x8,  16,  8, y264_sad_trio_16x8_avx512,  y264_sad_pair_16x8_avx512,  y264_sad_16x8_avx2  },
-        { "sad_trio_pair_8x16_avx512",  Y264_PU_8x16,   8, 16, y264_sad_trio_8x16_avx512,  y264_sad_pair_8x16_avx512,  y264_sad_8x16_avx2  },
-        { "sad_trio_pair_8x8_avx512",   Y264_PU_8x8,    8,  8, y264_sad_trio_8x8_avx512,   y264_sad_pair_8x8_avx2,     y264_sad_8x8_avx2   },
-    };
-    return run_sad_multi(rows, 4);
-}
-
 static int t_satd16x16_avx512(void)
 { refs(); return run_metric2("satd16x16_avx512", y264_satd_16x16_avx512, ref.satd16x16, 16, 16); }
 static int t_satd16x8_avx512(void)
@@ -1649,8 +1627,6 @@ const ca_test ca_pixel_tests[] = {
     { "ssdsum4x4_avx2",        "pixel", Y264_CPU_AVX2_ALL, t_ssdsum4x4_avx2 },
 #endif
 #if Y264_HAVE_AVX512
-    { "sad_quad_avx512",         "pixel", Y264_CPU_AVX512_ALL, t_sad_quad_avx512 },
-    { "sad_trio_pair_avx512",       "pixel", Y264_CPU_AVX512_ALL, t_sad_multi_avx512 },
     { "satd16x16_avx512",      "pixel", Y264_CPU_AVX512_ALL, t_satd16x16_avx512 },
     { "satd16x8_avx512",       "pixel", Y264_CPU_AVX512_ALL, t_satd16x8_avx512 },
     { "satd_avg_avx512",       "pixel", Y264_CPU_AVX512_ALL, t_satd_avg_avx512 },

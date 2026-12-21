@@ -268,6 +268,8 @@ def main():
     ap.add_argument("--seconds", type=float, default=6.0)
     ap.add_argument("--target-kbps", type=float)
     ap.add_argument("--target-vmaf", type=float, help="target in VMAF v1 points")
+    ap.add_argument("--x264-crf", type=float,
+                    help="target the rate x264 achieves at this CRF")
     ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--preset", default="medium")
     # The caller passes the SAME arg strings it will hand perf-comp.sh. Not a
@@ -289,9 +291,9 @@ def main():
     ap.add_argument("--no-cache", dest="cache", action="store_false")
     args = ap.parse_args()
 
-    if (args.target_kbps is None) == (args.target_vmaf is None):
-        sys.exit("crf-solve: pass exactly one of --target-kbps / --target-vmaf")
-    mode = "kbps" if args.target_kbps is not None else "vmaf"
+    if sum(a is not None for a in (args.target_kbps, args.target_vmaf, args.x264_crf)) != 1:
+        sys.exit("crf-solve: pass exactly one of --target-kbps / --target-vmaf / --x264-crf")
+    mode = "vmaf" if args.target_vmaf is not None else "kbps"
     target = args.target_kbps if mode == "kbps" else args.target_vmaf
     # VMAF tolerance is in points, not a fraction; 0.02 VMAF is below the
     # metric's own subsampled noise, so give that mode a sane default.
@@ -331,12 +333,14 @@ def main():
     # the pin and `pin_drift_pct` says so, which is a finding rather than a
     # silent shift. Y264_CRF_PIN=0 bypasses; delete tests/.crfpin to re-derive.
     pin_target, pin_state = target, "none"
+    # only when set, so other callers' pins still match
+    xc = [] if args.x264_crf is None else [args.x264_crf]
     if os.environ.get("Y264_CRF_PIN", "1") == "1":
         ph = hashlib.md5()
         ph.update("|".join(str(x) for x in [
             os.path.basename(clip), args.seconds, mode_key, target, args.threads,
             args.preset, tol, args.seed_crf, args.subsample,
-            args.y264_args, args.x264_args]).encode())
+            args.y264_args, args.x264_args] + xc).encode())
         pinfile = os.path.join(ROOT, "tests", ".crfpin", ph.hexdigest())
         if os.path.exists(pinfile):
             try:
@@ -360,7 +364,7 @@ def main():
         h.update("|".join(str(x) for x in [
             os.path.basename(clip), args.seconds, mode_key, target, args.threads,
             args.preset, tol, args.seed_crf, args.subsample,
-            args.y264_args, args.x264_args, pin_target]).encode())
+            args.y264_args, args.x264_args] + xc + [pin_target]).encode())
         key = os.path.join(ROOT, "tests", ".crfcache", h.hexdigest())
         if os.path.exists(key):
             sys.stdout.write(open(key).read())
@@ -383,6 +387,11 @@ def main():
     encs = [Encoder("yah264", yah264, n_tmpl, args.threads),
             Encoder("x264", x264, x_tmpl, args.threads)]
     res = {}
+    if args.x264_crf is not None:
+        out = encs[1].encode(ref, args.x264_crf, work, "anchor")
+        target = os.path.getsize(out) * 8 / 1000.0 / (nframes / fps)
+        if pin_state != "hit":
+            pin_target = target
 
     # ORDER MATTERS, and it is the whole trick.
     #

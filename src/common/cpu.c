@@ -10,6 +10,9 @@
 #if defined(__APPLE__)
 #  include <sys/sysctl.h>        /* hw.nperflevels, for the asymmetric budget */
 #endif
+#if defined(__linux__)
+#  include <sched.h>             /* sched_getaffinity */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -253,6 +256,100 @@ void y264_cpu_name(uint32_t flags, char *buf, int size)
         snprintf(buf, size, "scalar");
 }
 
+static int quota_cpus_(long long quota, long long period)
+{
+    if (quota <= 0 || period <= 0)
+        return 0;
+    long long n = quota / period + (quota % period != 0);
+    return n > 65536 ? 65536 : (int)n;
+}
+
+int y264_cgroup2_cpus(const char *cpu_max)
+{
+    long long q, p;
+    return sscanf(cpu_max, "%lld %lld", &q, &p) == 2 ? quota_cpus_(q, p) : 0;
+}
+
+int y264_cgroup1_cpus(const char *cfs_quota, const char *cfs_period)
+{
+    long long q, p;
+    if (sscanf(cfs_quota, "%lld", &q) != 1 || sscanf(cfs_period, "%lld", &p) != 1)
+        return 0;
+    return quota_cpus_(q, p);
+}
+
+#if defined(__linux__)
+static int read_small_(const char *path, char *buf, size_t size)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    size_t n = fread(buf, 1, size - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return n > 0;
+}
+
+/* smallest limit from dir up to root; 0 = none */
+static int cgroup_walk_(char *dir, size_t root_len, int v2)
+{
+    int best = 0;
+    for (;;) {
+        char path[4200], a[64], b[64];
+        int n = 0;
+        if (v2) {
+            snprintf(path, sizeof(path), "%s/cpu.max", dir);
+            if (read_small_(path, a, sizeof(a)))
+                n = y264_cgroup2_cpus(a);
+        } else {
+            snprintf(path, sizeof(path), "%s/cpu.cfs_quota_us", dir);
+            if (read_small_(path, a, sizeof(a))) {
+                snprintf(path, sizeof(path), "%s/cpu.cfs_period_us", dir);
+                if (read_small_(path, b, sizeof(b)))
+                    n = y264_cgroup1_cpus(a, b);
+            }
+        }
+        if (n > 0 && (!best || n < best))
+            best = n;
+        char *slash = strrchr(dir, '/');
+        if (!slash || (size_t)(slash - dir) < root_len)
+            return best;
+        *slash = '\0';
+    }
+}
+
+/* CPU quota of this process's cgroup, v2 and v1; 0 = unlimited or unknown */
+static int cgroup_cpus_(void)
+{
+    FILE *f = fopen("/proc/self/cgroup", "r");
+    if (!f)
+        return 0;
+    char line[4096], dir[4096];
+    int best = 0;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = '\0';
+        char *ctl = strchr(line, ':');
+        char *cg = ctl ? strchr(ctl + 1, ':') : NULL;
+        if (!cg)
+            continue;
+        *ctl++ = '\0';
+        *cg++ = '\0';
+        int v2 = !strcmp(line, "0") && !*ctl, cpu = 0;
+        for (char *sv, *t = strtok_r(ctl, ",", &sv); t; t = strtok_r(NULL, ",", &sv))
+            cpu |= !strcmp(t, "cpu");
+        if (!v2 && !cpu)
+            continue;
+        const char *root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/cpu";
+        snprintf(dir, sizeof(dir), "%s%s", root, cg);
+        int n = cgroup_walk_(dir, strlen(root), v2);
+        if (n > 0 && (!best || n < best))
+            best = n;
+    }
+    fclose(f);
+    return best;
+}
+#endif
+
 /* The machine's thread budget, resolved once.
  *
  * Apple Silicon is asymmetric, so "how many cores" has more than one answer.
@@ -270,9 +367,12 @@ void y264_cpu_name(uint32_t flags, char *buf, int size)
  * and was an artefact of streaming the source off an external disk, where I/O
  * and not the thread count was the constraint.
  *
+ * On Linux the cgroup CPU quota caps the count too, so a 2-CPU container on a
+ * 32-CPU node gets 2. The affinity mask is applied per call, below.
+ *
  * The caller still clamps to yah264_frame_thread_cap: this answers "how much
  * machine is there", never "how much of it can this picture use". */
-static int machine_threads_(void)
+int y264_machine_threads_uncached(void)
 {
     long n = 0;
 #if defined(__APPLE__)
@@ -294,6 +394,11 @@ static int machine_threads_(void)
         n = sysconf(_SC_NPROCESSORS_ONLN);
 #endif
     }
+#if defined(__linux__)
+    int q = cgroup_cpus_();
+    if (q > 0 && (n <= 0 || q < n))
+        n = q;
+#endif
     if (n < 1)
         n = 1;
     if (n > 256)
@@ -306,10 +411,113 @@ int y264_machine_threads(void)
     static int cached;                  /* 0 until resolved; benign if raced */
     int v = cached;
     if (!v) {
-        v = machine_threads_();
+        v = y264_machine_threads_uncached();
         if (v < 1)
             v = 1;
         cached = v;
     }
+#if defined(__linux__)
+    /* per call, not cached: the mask belongs to the calling thread */
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int c = CPU_COUNT(&set);
+        if (c > 0 && c < v)
+            v = c;
+    }
+#endif
     return v;
+}
+
+#if defined(__linux__)
+/* Mark each CPU of a sysfs list ("0-7,16-23") still at -2 as domain `val`. */
+static void mark_cpu_list(const char *s, signed char *dom, int val)
+{
+    while (*s >= '0' && *s <= '9') {
+        char *e;
+        long a = strtol(s, &e, 10), b = a;
+        if (*e == '-')
+            b = strtol(e + 1, &e, 10);
+        for (long c = a; c <= b && c < Y264_L3_MAXCPU; c++)
+            if (dom[c] == -2) dom[c] = (signed char)val;
+        s = (*e == ',') ? e + 1 : e;
+    }
+}
+
+/* the shared_cpu_list of the cache whose level file reads 3, or 0 */
+static int read_l3_list(int cpu, char *buf, int len)
+{
+    for (int i = 0; i < 8; i++) {
+        char path[96], lv[8] = {0};
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/level", cpu, i);
+        FILE *f = fopen(path, "r");
+        if (!f)
+            return 0;
+        int ok = fgets(lv, sizeof lv, f) && atoi(lv) == 3;
+        fclose(f);
+        if (!ok)
+            continue;
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpu, i);
+        f = fopen(path, "r");
+        if (!f)
+            return 0;
+        ok = fgets(buf, len, f) != NULL;
+        fclose(f);
+        return ok;
+    }
+    return 0;
+}
+#endif
+
+int y264_l3_domains(signed char dom[Y264_L3_MAXCPU], int nthreads)
+{
+    signed char d[Y264_L3_MAXCPU];
+    int ncpu = 0, ndom = 0;
+    const char *fake = y264_env("Y264_L3_FAKE");
+    int nfake = fake ? atoi(fake) : 0;
+    memset(d, -1, sizeof d);
+    /* -2 = in the mask, domain not yet known */
+#if defined(__linux__)
+    cpu_set_t m;
+    if (sched_getaffinity(0, sizeof m, &m) != 0)
+        return 1;
+    for (int c = 0; c < Y264_L3_MAXCPU && c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, &m)) { d[c] = -2; ncpu++; }
+#else
+    if (nfake < 2)
+        return 1;
+    ncpu = y264_machine_threads();
+    for (int c = 0; c < ncpu && c < Y264_L3_MAXCPU; c++) d[c] = -2;
+#endif
+    if (nthreads < ncpu)
+        return 1;
+    if (nfake >= 2) {
+        if (nfake > ncpu) nfake = ncpu;
+        if (nfake > Y264_L3_MAXDOM) nfake = Y264_L3_MAXDOM;
+        for (int c = 0, k = 0; c < Y264_L3_MAXCPU; c++)
+            if (d[c] == -2) d[c] = (signed char)(k++ * nfake / ncpu);
+        ndom = nfake;
+    }
+#if defined(__linux__)
+    for (int c = 0; c < Y264_L3_MAXCPU && nfake < 2; c++) {
+        char buf[4096];
+        if (d[c] != -2)
+            continue;
+        if (ndom == Y264_L3_MAXDOM || !read_l3_list(c, buf, sizeof buf))
+            return 1;
+        mark_cpu_list(buf, d, ndom);
+        if (d[c] == -2)                 /* a list that leaves out its own CPU */
+            return 1;
+        ndom++;
+    }
+#endif
+    if (ndom < 2)
+        return 1;
+    int cnt[Y264_L3_MAXDOM] = {0};
+    for (int c = 0; c < Y264_L3_MAXCPU; c++)
+        if (d[c] >= 0) cnt[d[c]]++;
+    for (int k = 0; k < ndom; k++)
+        if (cnt[k] < 2)                 /* binding to one CPU would be hard pinning */
+            return 1;
+    memcpy(dom, d, sizeof d);
+    return ndom;
 }
