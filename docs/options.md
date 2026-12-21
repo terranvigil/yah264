@@ -1721,7 +1721,7 @@ something else.
 | `csp` | I400 1, I420 2, I422 6, I444 12 | x264's **I420 2, I422 6, I444 12** |
 | `subme` | 0 = fastest | 0 = the library default 10, the slowest; see below |
 
-`YAH264_ABI_VERSION` is 4. Assert on it for a build-time tripwire, and
+`YAH264_ABI_VERSION` is 5. Assert on it for a build-time tripwire, and
 `#ifndef` it if you also build against headers that predate it.
 
 From ABI 3 on, the first field of `yah264_param_t` is `size`, which

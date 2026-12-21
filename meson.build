@@ -445,7 +445,7 @@ libyah264_both = both_libraries('yah264',
   include_directories : inc,
   dependencies : lib_deps,
   version : meson.project_version(),
-  soversion : '4',
+  soversion : '5',
   gnu_symbol_visibility : 'hidden',
   install : true)
 
@@ -456,7 +456,7 @@ libyah264_10_both = both_libraries('yah264_10',
   include_directories : inc,
   dependencies : lib_deps,
   version : meson.project_version(),
-  soversion : '4',
+  soversion : '5',
   gnu_symbol_visibility : 'hidden',
   install : true)
 
