@@ -5,8 +5,8 @@ description: Which processors and instruction sets yah264 is tuned for today, wh
 
 # Architectures
 
-yah264 is at parity with x264 on Apple silicon. On rented AMD, Intel and
-Graviton4 servers it's faster than x264 at 1 to 16 vCPUs. This page lists what runs
+yah264 is at parity with x264 on Apple silicon. On rented AMD and Graviton4
+servers it's faster than x264 at 1 to 16 vCPUs. This page lists what runs
 where and where an encoder's speed comes from.
 
 ## Where the speed comes from
@@ -83,10 +83,11 @@ hence matching instruction counts:
 The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
 In the parity rows at the same file size, yah264 beats x264 at 1 to 16
-vCPUs on the AMD, Intel and Graviton4 machines. With auto threads on the
-whole 32-vCPU machine it still loses on x86, and on
-two of five clips on Graviton4, as the
-[results page](results.md#by-processor) shows.
+vCPUs on the AMD and Graviton4 machines. With auto threads on the whole
+32-vCPU machine it loses on AMD and wins on Intel and Graviton4, as the
+[results page](results.md#by-processor) shows. Against Graviton4's own wall
+time, AMD trails at 8 and 16 vCPUs. With only AVX2 it is about level with
+Graviton4 at 1 vCPU.
 
 **AVX-512** is in every x86-64 build (`-Davx512=false` leaves it out) and runs
 only on chips that report it. Some chips lower the clock while it runs, which
@@ -159,8 +160,8 @@ timings point at the kernels where that's worth doing.
 
 In the order I'd expect them to pay:
 
-1. Use more than 16 threads when auto has the whole machine, where we still
-   lose to x264 on x86. Auto stops at 16 threads there, while x264 uses up to 48.
+1. Scale better on the whole machine, where we still lose to x264 on the
+   EPYC. Auto runs up to 24 threads there, while x264 uses up to 48.
 2. Do less work. The block-decision search (motion search and mode decision) is
    still the largest share of our instructions.
 3. Fuse kernels. Several hot paths call three kernels back to back on one

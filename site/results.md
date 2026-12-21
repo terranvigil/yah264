@@ -129,40 +129,44 @@ the other 16. See [architectures](architectures.md) for the tiers.
 
 | goal | Apple M5 Max, NEON | AMD EPYC 9R14, AVX-512 | Intel Xeon 8488C, AVX-512 | AWS Graviton4, NEON |
 |---|--:|--:|--:|--:|
-| goal 1, C, one thread | 0.46-0.73 | 0.60 | 0.61 | 0.58 |
-| goal 2, C, all cores | 0.48-0.73 | 0.56 | 0.60 | 0.49 |
-| goal 3, SIMD, all cores | 0.52-0.78 | 0.78 | 0.79 | 0.64 |
+| goal 1, C, one thread | 0.46-0.73 | 0.60 | 0.61 | 0.57 |
+| goal 2, C, all cores | 0.48-0.73 | 0.56 | 0.59 | 0.48 |
+| goal 3, SIMD, all cores | 0.52-0.78 | 0.79 | not measured | 0.55 |
 
 The same machines with SIMD on at each vCPU count, and with auto threads on
 the whole machine:
 
 | vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
 |---|--:|--:|--:|
-| 1 | 0.74 | 0.78 | 0.63 |
-| 2 | 0.76 | 0.81 | 0.64 |
-| 4 | 0.67 | 0.77 | 0.56 |
-| 8 | 0.67 | 0.75 | 0.54 |
-| 16 | 0.78 | 0.79 | 0.64 |
-| whole machine, auto | 1.23 | 1.14 | 0.96 |
+| 1 | 0.74 | not measured | 0.62 |
+| 2 | 0.74 | not measured | 0.61 |
+| 4 | 0.68 | not measured | 0.53 |
+| 8 | 0.67 | not measured | 0.51 |
+| 16 | 0.79 | not measured | 0.55 |
+| whole machine, auto | 1.06 | 0.97 | 0.66 |
 
-yah264 wins every 1 to 16 vCPU cell on every clip. At one thread its
+yah264 wins every measured 1 to 16 vCPU cell on every clip. At one thread its
 bitstream is the same on all three machines. The ratio is worse on x86 because x264's x86 build
 has hand-written assembly for entropy cost, trellis and motion search, which
 run as C in its arm64 build. Neoverse-V2 also runs yah264 at more
-instructions per cycle than the x86 chips do. At one thread, yah264 on the x86 machines takes
-0.92 to 0.98 of its time on Graviton4.
+instructions per cycle than the x86 chips do. yah264 on the EPYC runs faster
+than on Graviton4 at 1 to 4 vCPUs and slower at 8 and 16. With the tier capped
+at AVX2 it is about level with Graviton4 at 1 vCPU, and it still beats x264.
+The [threading notes](https://github.com/terranvigil/yah264/blob/main/docs/threading.md#cloud-machines)
+have both comparisons.
 
 Both encoders' plain C was built with gcc. In a separate Graviton4 check,
 x264's clang build ran 12% to 18% faster on three cells, so goals 1 and 2 may
 flatter yah264 by about that much.
 
-The whole-machine row loses on both x86 machines and on two of five clips on
-Graviton4, although Graviton4 still comes out ahead overall. Auto stops at 16 threads while x264 runs
+The whole-machine row loses on the EPYC and wins on the Xeon and
+Graviton4. Auto runs up to 24 threads with the bytes of 16. x264 runs
 up to 48 on these machines, and more threads cost x264 some compression, as the
 [threading notes](https://github.com/terranvigil/yah264/blob/main/docs/threading.md#thread-count-and-quality)
-show. Raising that ceiling where it costs no quality is the next x86 item, along with the
-EPYC at 16 vCPUs, where yah264 takes 4% longer than on Graviton4 because the
-16 vCPUs span two L3 caches and the serial mb-tree pass runs slower there.
+show. The EPYC trails Graviton4 at 8 and 16 vCPUs because mb-tree is serial
+below 2160p and runs slower there. At 16 vCPUs the threads also span two L3 caches. The plan
+is to run mb-tree on the pool below 2160p, keep cross-cache reads local, and
+add AVX-512 kernels, starting with motion compensation.
 
 The SIMD tiers on their own come from a one-thread profile at CRF 23 on 60
 frames of sunflower at 1080p and 20 of crowd_run at 4K. Retired instructions
@@ -196,9 +200,9 @@ The inputs:
 | Intel Xeon | c7i.8xlarge | 102.4 | $1.428 | $0.356 |
 
 The CPU times come from different runs: Graviton4's from a
-full-thread run on a c8g.24xlarge, AMD's from a short 60-frame sunflower run at default threads
+full-thread run on a c8g.24xlarge, AMD's from a short 60-frame sunflower run at 16 threads
 that includes tool start-up (hence "about"), Intel's from 500 frames of sunflower at
-default threads, median of five runs. On-demand prices are AWS's published
+16 threads, median of five runs. On-demand prices are AWS's published
 rates, not fetched live. Pricing per CPU time absorbs Intel's vCPUs being
 hyperthreads. For x264, AMD is cheapest at spot.
 
@@ -326,7 +330,7 @@ command-line encoders on stdin. The ten-clip board runs both as libraries in one
 ffmpeg process instead.
 
 Both get the same thread count: one for goal 1, and 0 (auto, as each ships) for
-goals 2 and 3. Our auto is the smaller of the online core count and 16; on
+goals 2 and 3. Our auto is the smaller of the online core count and 24; on
 Linux an affinity mask or cgroup quota caps it too.
 
 The cloud tables come from the `rows` leg of `scripts/cloud/campaign.sh`. It

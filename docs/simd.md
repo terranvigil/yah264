@@ -288,17 +288,20 @@ The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
 In the parity rows, with SIMD on at one pinned vCPU and the file sizes
 matched, yah264 takes this share of x264's wall time. Each figure is a
-geometric mean over five clips from 1080p to 4K.
+geometric mean over five clips from 1080p to 4K. The two EPYC rows come
+from separate runs, so their gap isn't the cost of the AVX2 tier.
 
 | machine | tier | wall time against x264 |
 |---|---|--:|
+| AMD EPYC 9R14 | AVX2 | 0.81 |
 | AMD EPYC 9R14 | AVX-512 | 0.74 |
-| Intel Xeon 8488C | AVX-512 | 0.78 |
-| AWS Graviton4 | NEON | 0.63 |
+| AWS Graviton4 | NEON | 0.62 |
 
-yah264 retires 3% to 11% fewer instructions on x86-64 than on arm64. At one thread
-its time on the x86 machines is 0.92 to 0.98 of Graviton4's. The ratio is worse on x86
-for two reasons. x264 has x86-only assembly for entropy cost, trellis and
+The Xeon's pinned rows weren't measured. yah264 retires 3% to 11% fewer
+instructions on x86-64 than on arm64. At one thread its time on the EPYC is
+0.93 of Graviton4's with AVX-512. On one binary and host, capping the tier
+at AVX2 costs 3% to 6%, which leaves it about level with Graviton4 at one
+thread. The ratio is worse on x86 for two reasons. x264 has x86-only assembly for entropy cost, trellis and
 motion search, which run as C in its arm64 build. And Neoverse-V2 runs
 yah264 at 3.1 to 3.2 instructions per cycle, against 2.1 to 2.5 on the two x86
 chips.
