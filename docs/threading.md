@@ -136,6 +136,13 @@ reference finishes, with its rows held at least 4 macroblock rows behind
 to published rows, +40 pixels at the floor lag. Taller frames at narrower
 pools widen the lag and the clamp with it (`stair_lag_for`).
 
+The lag is the one input to the bits that follows the pool width. The
+`lag_threads` parameter (`--lag-threads N`) sizes it for a pool of at most N
+threads while the pool still runs at full width, so a wider pool can write
+the bytes of a narrower one. 0, the default, uses the real width. The cap
+applies to each encoder instance's own pool, so with GOP-parallel workers it
+compares against each worker's share of `--threads`, not the whole budget.
+
 With runs of 2 or 3 B frames, a mini-GOP's non-reference B frames can also
 read a reference B that's still running, with up to 3 bursts in flight
 (`Y264_STAIR_K`). The staircase needs B-pyramid and a pool. It's off under

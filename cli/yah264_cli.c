@@ -1811,6 +1811,7 @@ static void usage(const char *argv0)
         "                          QP is ABSOLUTE 0..51, or -1 to leave it to the rate control. i (a forced\n"
         "                          non-IDR I) is refused. Unlisted frames are free.\n"
         "  --gop-threads K         pin every GOP instance's frame threads to K (a shot then re-encodes byte-identically alone)\n"
+        "  --lag-threads N         size the staircase motion clamp for at most N pool threads (0 = the pool's width)\n"
         "  --segment-out PATTERN   also write each GOP to its own file, PATTERN with a %%d for the GOP index;\n"
         "                          refused where the encode runs one encoder (--nal-hrd,\n"
         "                          --keyint 1 with a VBV)\n"
@@ -6410,6 +6411,7 @@ static int cli_main(int argc, char **argv)
     } while (0)
 
     int b_bias = 0;
+    int lag_threads = 0;
     for (int i = 1; i < argc; i++) {
         argv[i] = (char *)short_alias(argv[i]);
         if (!strcmp(argv[i], "--input-y4m") && i + 1 < argc)
@@ -6849,6 +6851,8 @@ static int cli_main(int argc, char **argv)
             badapt = (int)opt_int("--b-adapt", argv[++i], 0, 2);
         else if (!strcmp(argv[i], "--b-bias") && i + 1 < argc)
             b_bias = (int)opt_int("--b-bias", argv[++i], -100, 100);
+        else if (!strcmp(argv[i], "--lag-threads") && i + 1 < argc)
+            lag_threads = (int)opt_int("--lag-threads", argv[++i], 0, INT_MAX);
         else if (!strcmp(argv[i], "--psy-rd") && i + 1 < argc)
             psy_rd = (float)opt_num("--psy-rd", argv[++i], 0.0, 100.0);
         else if (!strcmp(argv[i], "--psy-trellis") && i + 1 < argc)
@@ -7417,6 +7421,7 @@ static int cli_main(int argc, char **argv)
         param.me_method = me_method;
     param.no_mixed_refs = no_mixed_refs;
     param.b_bias = b_bias;
+    param.lag_threads = lag_threads;
     /* Both override the preset, like every other explicit tool flag. Note that
  * subme is not only an effort dial here: with no --me, the search method
  * follows it (hex below 8, UMH at 8 and above, motion.c:umh_allowed), so

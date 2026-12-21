@@ -4931,6 +4931,10 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             }
         }
     }
+    if (param->lag_threads < 0) {
+        fprintf(stderr, "yah264: --lag-threads takes 0 or more\n");
+        return NULL;
+    }
     if (param->b_bias < -100 || param->b_bias > 100) {
         fprintf(stderr, "yah264: --b-bias takes -100..100\n");
         return NULL;
@@ -6618,7 +6622,9 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * --threads. */
     {
         int pt = e->pool ? ntp_pool_nthreads(e->pool) : 0;
-        e->stair_lag = (pt >= Y264_MT_POOL_MIN) ? stair_lag_for(e->height_in_mbs, pt)
+        int lt = (e->param.lag_threads > 0 && e->param.lag_threads < pt) ? e->param.lag_threads : pt;
+        if (lt < Y264_MT_POOL_MIN) lt = Y264_MT_POOL_MIN;
+        e->stair_lag = (pt >= Y264_MT_POOL_MIN) ? stair_lag_for(e->height_in_mbs, lt)
                                                  : Y264_STAIR_LAG;
         e->stair_mvy_max = 4 * (16 * e->stair_lag - 24);
         /* Below the pool floor no staircase can run, so nothing streams and

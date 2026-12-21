@@ -875,6 +875,13 @@ typedef struct {
  * value given. 0 = none, so every size default applies. Start from
  * yah264_param_default(), or zero the struct, so the mask reads 0. */
     unsigned explicit_set;
+
+    /* The pool width the staircase's vertical motion clamp is sized for. The
+ * clamp is the one input to the bits that follows the pool width, so a wider
+ * pool can run with the clamp of a narrower one: N > 0 sizes it as if the
+ * pool were min(N, its real width) wide, while the pool keeps every thread.
+ * 1 acts as 2, the narrowest pool. 0 = the real width, the default. */
+    int lag_threads;
 } yah264_param_t;
 
 #define YAH264_SET_REF           (1u << 0)
