@@ -839,8 +839,8 @@ void y264_deblock_chroma2_h_avx2(pixel *cbq0, pixel *crq0, int cbs, int crs,
 #endif /* Y264_HAVE_AVX2 || Y264_HAVE_AVX2_10 */
 
 #if Y264_HAVE_AVX512
-/* AVX-512 (avx512f + avx512bw + avx512vl), pixel metrics only (`-Davx512=false`
- * leaves it out). It carries the shapes where a 512-bit register removes
+/* AVX-512 (avx512f + avx512bw + avx512vl), pixel metrics and the 8x8 scan
+ * (`-Davx512=false` leaves it out). It carries the shapes where a 512-bit register removes
  * instructions; every other entry stays on its AVX2 twin. */
 int  y264_satd_16x16_avx512(const pixel *, int, const pixel *, int);
 int  y264_satd_16x8_avx512(const pixel *, int, const pixel *, int);
@@ -850,6 +850,7 @@ void y264_satd_quad_8x8_avx512(const pixel *, int, const pixel *, const pixel *,
                              const pixel *, const pixel *, int, int[4]);
 void y264_texture_ac48_16x16_avx512(const pixel *, int, long[2]);
 int  y264_sa8d_16x16_avx512(const pixel *, int, const pixel *, int);
+void y264_zigzag_abs_8x8_avx512(int out[64], const dctcoef in[64]);
 #endif /* Y264_HAVE_AVX512 */
 
 /* ---- the fused prediction forms, one name on every architecture ----------

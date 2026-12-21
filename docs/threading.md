@@ -107,7 +107,7 @@ written, so when the two rows run in different groups those cells move
 between caches. On an EPYC 9R14 with 8 cores per L3, 8 threads split over two
 groups used about as much CPU time as 16 threads.
 
-When the creating thread's CPU mask spans two or more L3 domains, the pool does two
+When the creating thread's CPU mask spans two or more L3 domains, the pool does three
 things:
 
 - It binds each worker to the CPUs of one domain. Workers go to domains in
@@ -116,6 +116,10 @@ things:
   both when a worker picks its next row and when a new row wakes an idle
   worker. This is a preference only: no worker sleeps while a row is
   ready, whatever its domain.
+- The lookahead's and MB-tree's pool jobs prefer one home domain, the last
+  worker's, and the lookahead and MB-tree threads are bound to it, even
+  without the bind bit, so the lowres planes stay in one L3. A worker
+  outside the home takes such a job only when nothing else is ready.
 
 `y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
 keeps only the CPUs in the affinity mask. A container limited to part of a
@@ -275,51 +279,61 @@ The parity rows run both encoders on 1, 2, 4, 8 and 16 vCPUs fixed with
 row runs auto threads on the whole 32-vCPU machine. Each figure is yah264's
 wall time over x264's at the same file size, as a geometric mean over five
 clips from 1080p to 4K, so under 1.00 means yah264 finished first. Every
-figure in these tables comes from one final run on the finished code.
+figure in these tables comes from one final run on the finished code. The
+AVX2 columns are a build without the AVX-512 tier. The Xeon ran on an m7i,
+which has the same Xeon 8488C as a c7i, because no c7i spot capacity was free.
 
-| vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
-|---|--:|--:|--:|
-| 1 | 0.74 | not measured | 0.62 |
-| 2 | 0.74 | not measured | 0.61 |
-| 4 | 0.68 | not measured | 0.53 |
-| 8 | 0.67 | not measured | 0.51 |
-| 16 | 0.79 | not measured | 0.55 |
-| whole machine, auto | 1.06 | 0.97 | 0.66 |
+| vCPUs | EPYC 9R14, AVX-512 | EPYC 9R14, AVX2 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 | Graviton4 |
+|---|--:|--:|--:|--:|--:|
+| 1 | 0.74 | 0.75 | 0.77 | 0.79 | 0.61 |
+| 2 | 0.74 | 0.75 | 0.80 | 0.81 | 0.60 |
+| 4 | 0.67 | 0.68 | 0.76 | 0.77 | 0.52 |
+| 8 | 0.67 | 0.68 | 0.74 | 0.75 | 0.50 |
+| 16 | 0.78 | 0.79 | 0.78 | 0.79 | 0.54 |
+| whole machine, auto | 1.03 | 1.04 | 0.97 | 0.97 | 0.65 |
 
-yah264 wins every 1 to 16 vCPU row on the EPYC and Graviton4, on every
-clip. The ratio is worse on x86 for the two reasons the [SIMD notes](simd.md)
-give: x264's x86-only assembly, and yah264's higher instructions per cycle
-on Neoverse-V2. yah264's own wall time on the EPYC against Graviton4's on
-the same row:
+yah264 wins every 1 to 16 vCPU row on all three machines and both x86
+tiers, on every clip. The ratio is worse on x86 for the two reasons the
+[SIMD notes](simd.md) give: x264's x86-only assembly, and yah264's higher
+instructions per cycle on Neoverse-V2. Because each tier ran on its own
+host, the gap between the AVX2 and AVX-512 columns isn't the tier's cost
+alone.
 
-| vCPUs | EPYC over Graviton4 |
-|---|--:|
-| 1 | 0.93 |
-| 2 | 0.94 |
-| 4 | 0.96 |
-| 8 | 1.06 |
-| 16 | 1.18 |
+Our goal is for x86 to match Graviton4. The next table divides yah264's
+own wall time on each x86 machine by its wall time on Graviton4. The EPYC
+is compared at the same vCPU count. Because the Xeon has two vCPUs per
+core, we judge it per physical core: N Xeon cores on 2N vCPUs against N
+vCPUs on Graviton4. Under 1.00 means x86 finished first.
 
-With the tier capped at AVX2, yah264 on one EPYC took 3% to 6% more wall
-time than with AVX-512 at 1 to 16 vCPUs. In a separate run its ratio to
-x264 with only AVX2 was 0.81, 0.81, 0.74, 0.73 and 0.86, and 1.11 on the
-whole machine.
+| Graviton4 vCPUs | EPYC, AVX-512 | EPYC, AVX2 | Xeon per core, AVX-512 | Xeon per core, AVX2 |
+|---|--:|--:|--:|--:|
+| 1 | 0.97 | 0.99 | 0.86 | 0.87 |
+| 2 | 0.98 | 1.00 | 0.85 | 0.87 |
+| 4 | 0.99 | 1.01 | 0.89 | 0.91 |
+| 8 | 1.10 | 1.12 | 0.95 | 0.97 |
+| 16 | 1.22 | 1.24 | | |
+| whole machine | 1.28 | 1.30 | 1.56 | 1.58 |
+
+The EPYC matches Graviton4 at 1 to 4 vCPUs with AVX-512 and at 1 and 2
+with only AVX2. The Xeon matches it at every count up to 8 cores. Its 16
+cores take all 32 vCPUs, so they appear only in the whole-machine row,
+against Graviton4's 32.
 
 These rows miss:
 
-- **The EPYC at 8 and 16 vCPUs takes 6% and 18% longer than Graviton4.**
+- **The EPYC at 8 and 16 vCPUs takes 10% and 22% longer than Graviton4.**
   Below 2160p, mb-tree propagation is still serial and runs slower on the
   EPYC. At 2160p and above it runs on the pool. The EPYC also has 8 cores
   per L3, so 16 vCPUs span two domains. A row that reads cells written in
   the other domain runs at a higher CPI.
-- **With only the AVX2 tier, the EPYC trails Graviton4 at 8 and 16
-  vCPUs.** At 1 vCPU it is about level. On one profiled host pair it took
-  1.16 of Graviton4's time at 8 vCPUs on one L3 and 1.27 at 16.
-- **Auto threads on the whole machine lose to x264 on the EPYC.** They win
-  on the Xeon by 3%. Auto runs up to 24 threads with 16 threads' bytes.
-  x264 runs up to 48. 24 threads was the fastest of 16, 20, 24 and 32, or
-  tied with 32, on all three machines, so more threads alone won't close
-  the gap.
+- **With only the AVX2 tier, the EPYC trails Graviton4 from 4 vCPUs up,**
+  by 1% at 4 and by 12% and 24% at 8 and 16.
+- **Auto threads on the whole machine lose to x264 on the EPYC by 3%.**
+  They win on the Xeon, by 3% on the geometric mean, although two clips
+  still lose there. Against Graviton4 the whole EPYC takes 1.28 of its
+  time. Auto runs up to 24 threads with 16 threads' bytes. x264 runs up
+  to 48. 24 threads was the fastest of 16, 20, 24 and 32, or tied with 32,
+  on all three machines, so more threads alone won't close the gap.
 
 The plan is to run mb-tree propagation on the pool below 2160p, keep the
 other cross-domain reads local (reference frames and the helper threads
@@ -392,9 +406,12 @@ compensation.
   limit and can turn a thread-count reading upside down.
 - **`Y264_L3_SCHED` and `Y264_L3_FAKE` test the cache-domain scheduling** in
   dev_knobs builds. `Y264_L3_SCHED` is 0 for off, 1 to bind only, 2 to
-  steer rows only and 3 for both. `Y264_L3_FAKE=N` splits the mask into N
-  domains, which lets a machine with one L3 run the code. `Y264_NTP_PROF=1`
-  prints how many row claims follow a row from another domain.
+  steer rows only and 3 for both; adding 4 to a steering value homes the
+  lookahead's and MB-tree's jobs, and 7, all three, is the default.
+  `Y264_L3_FAKE=N` splits the mask into N domains, which lets a machine
+  with one L3 run the code. `Y264_NTP_PROF=1` prints how many row claims
+  follow a row from another domain, and how many home-job claims ran
+  outside the home.
 - Daytime speed work is judged by instruction counts and CPU-seconds
   (`scripts/instr-ratio.sh`). `scripts/stress_threads.py` and
   `scripts/tsan_catch.sh` are the hang and race gates.

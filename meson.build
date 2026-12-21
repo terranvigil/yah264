@@ -209,7 +209,7 @@ x86_all_families = ['metrics', 'interp', 'transform', 'intrapred', 'loopfilter']
 x86_tier_families = {
   'sse4'   : ['metrics', 'interp', 'transform', 'intrapred', 'loopfilter'],
   'avx2'   : ['metrics', 'interp', 'transform', 'intrapred', 'loopfilter'],
-  'avx512' : ['metrics', 'interp'],
+  'avx512' : ['metrics', 'interp', 'transform'],
 }
 # The 10-bit library's x86 tiers: one file per family and tier,
 # src/dsp/x86/<family>_<tier>_10.c, on 16-bit lanes, taking the 8-bit kernels'

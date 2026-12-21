@@ -5,7 +5,7 @@ description: Which processors and instruction sets yah264 is tuned for today, wh
 
 # Architectures
 
-yah264 is at parity with x264 on Apple silicon. On rented AMD and Graviton4
+yah264 is at parity with x264 on Apple silicon. On rented AMD, Intel and Graviton4
 servers it's faster than x264 at 1 to 16 vCPUs. This page lists what runs
 where and where an encoder's speed comes from.
 
@@ -59,7 +59,7 @@ under a frame pipeline, as the [threading](threading.md) page explains.
 | ARM with the dot-product extension: Apple M1 and later, Graviton2 and later | NEON + dot product | 3 extra | shipped, measured |
 | x86-64, anything since 2008 | SSE4.2 | 58 | shipped, checked, not timed |
 | x86-64 with AVX2, most chips from the last decade | AVX2 | 58 | shipped, checked, timed on a cloud machine |
-| x86-64 with AVX-512 | AVX-512 | 7, pixel comparison only | shipped, on by default where the chip has it. Timed on AMD and Intel |
+| x86-64 with AVX-512 | AVX-512 | 8, pixel comparison and the 8x8 scan | shipped, on by default where the chip has it. Timed on AMD and Intel |
 
 The [results](results.md) page's parity tables come from the ARM tier on the
 Mac, with separate cloud readings for arm64 and x86-64. The three dot-product
@@ -83,11 +83,12 @@ hence matching instruction counts:
 The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
 In the parity rows at the same file size, yah264 beats x264 at 1 to 16
-vCPUs on the AMD and Graviton4 machines. With auto threads on the whole
-32-vCPU machine it loses on AMD and wins on Intel and Graviton4, as the
-[results page](results.md#by-processor) shows. Against Graviton4's own wall
-time, AMD trails at 8 and 16 vCPUs. With only AVX2 it is about level with
-Graviton4 at 1 vCPU.
+vCPUs on the AMD, Intel and Graviton4 machines, with AVX-512 or only AVX2.
+With auto threads on the whole 32-vCPU machine it loses on AMD and wins on
+Intel and Graviton4, as the [results page](results.md#by-processor) shows.
+Against Graviton4's own wall time, AMD trails at 8 and 16 vCPUs. With only
+AVX2 it matches Graviton4 at 1 and 2 vCPUs. Judged per physical core, Intel
+runs faster than Graviton4 at 1 to 8 cores.
 
 **AVX-512** is in every x86-64 build (`-Davx512=false` leaves it out) and runs
 only on chips that report it. Some chips lower the clock while it runs, which

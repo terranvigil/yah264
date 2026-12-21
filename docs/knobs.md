@@ -51,7 +51,7 @@ The three tiers mean this:
 | `Y264_FAST_PSKIP` | 1 | src/encoder/mbcode.c:5760 |
 | `Y264_FLAT_SKIP_DC` | 1 | src/encoder/mbcode.c:11365 |
 | `Y264_GPQ_CONSUME` | 1 | src/encoder/encoder.c:8647 |
-| `Y264_L3_SCHED` | 3 | src/common/threadpool.c:1096 |
+| `Y264_L3_SCHED` | 7 | src/common/threadpool.c:1135 |
 | `Y264_MBT_BLEG_REUSE` | 1 | src/encoder/encoder.c:8637 |
 | `Y264_MBT_BREF` | 1 | src/encoder/encoder.c:250 |
 | `Y264_MBT_PAIR_SCALE` | 1 | src/encoder/encoder.c:8091 |

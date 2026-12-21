@@ -63,7 +63,7 @@ counted combination passing at all three goals, in every group from CIF to 4K.
 | core (High profile and beyond) | CAVLC and CABAC, 4x4 and 8x8 transforms, B-pyramid with adaptive placement, weighted prediction, trellis quantization, psy-RD, mb-tree, variance AQ, CQP, CRF, ABR, VBV, two-pass, custom quant matrices |
 | formats | 8 and 10 bit; 4:2:0, 4:2:2 and 4:4:4; PAFF interlaced; slices; intra refresh |
 | around the core | [per-shot CRF](shot-based.md), the [orchestrator hooks](engine-interface.md), a VideoToolbox [hardware mode](hardware-mode.md), the ffmpeg wrapper |
-| x86-64 | SSE4.2 and AVX2 for every kernel family, AVX-512 for the pixel metrics; one thread [retires fewer instructions](simd.md) than x264 on AMD and Intel |
+| x86-64 | SSE4.2 and AVX2 for every kernel family, AVX-512 for the pixel metrics and the 8x8 scan; one thread [retires fewer instructions](simd.md) than x264 on AMD and Intel |
 | ARM | an SVE tier for 256-bit parts such as Graviton3 |
 
 ## What's open
@@ -76,9 +76,9 @@ into its subsystem doc's "What didn't work" table.
 
 1. Auto threads on the whole machine, where x264 still wins on the EPYC.
    Auto runs up to 24 threads, x264 up to 48 (see [threading](threading.md)).
-2. The AMD EPYC at 8 and 16 vCPUs, where yah264 takes 6% and 18% longer than
-   on Graviton4. With only AVX2, the EPYC is about level with Graviton4 at
-   1 vCPU and further behind at 8 and 16.
+2. The AMD EPYC at 8 and 16 vCPUs, where yah264 takes 10% and 22% longer
+   than on Graviton4. With only AVX2, the EPYC matches Graviton4 at 1 and
+   2 vCPUs and trails it from 4 vCPUs up.
 
 ### Rate control ([rate-control.md](rate-control.md))
 

@@ -62,6 +62,8 @@
 #define ntp_pool_nthreads               ntp_pool_nthreads_10
 #define ntp_pool_slot                   ntp_pool_slot_10
 #define ntp_prio_hint                   ntp_prio_hint_10
+#define ntp_home_hint                   ntp_home_hint_10
+#define ntp_pool_home_bind              ntp_pool_home_bind_10
 #define ntp_prof_tag                    ntp_prof_tag_10
 #define ntp_wavefront                   ntp_wavefront_10
 #define ntp_wavefront_batch             ntp_wavefront_batch_10
@@ -639,6 +641,7 @@
 #define y264_zigzag_abs_4x4_sse4        y264_zigzag_abs_4x4_sse4_10
 #define y264_zigzag_abs_8x8             y264_zigzag_abs_8x8_10
 #define y264_zigzag_abs_8x8_avx2        y264_zigzag_abs_8x8_avx2_10
+#define y264_zigzag_abs_8x8_avx512      y264_zigzag_abs_8x8_avx512_10
 #define y264_zigzag_abs_8x8_c           y264_zigzag_abs_8x8_c_10
 #define y264_zigzag_abs_8x8_neon        y264_zigzag_abs_8x8_neon_10
 #define y264_zigzag_abs_8x8_sse4        y264_zigzag_abs_8x8_sse4_10

@@ -137,6 +137,7 @@ struct ntp_wprof {
     long     hcell[NTP_HB];         /* prof >= 2: per-cell duration histogram */
     struct ntp_sitestat site[NSS_NSITE];
     long     lead[8];
+    long     hclaims, hxdom;        /* home-domain job claims; those made outside it */
     long     xdom, xrows;           /* claims of rows r > 0 whose row above went to
                                      * another L3 domain, and of all rows r > 0 */
     char     pad[64];
@@ -157,6 +158,9 @@ void ntp_prof_tag(const char *tag) { ntp_tls_tag = tag; }
 /* One-shot latency-critical mark for the next job (see threadpool.h). */
 static _Thread_local int ntp_tls_prio;
 void ntp_prio_hint(void) { ntp_tls_prio = 1; }
+
+static _Thread_local int ntp_tls_home;
+void ntp_home_hint(void) { ntp_tls_prio = 1; ntp_tls_home = 1; }
 
 /* ntp_bg wait accounting (global across all bg threads; printed with the pool
  * dump, labeled process-wide). */
@@ -280,6 +284,7 @@ struct ntp_job {
     int  (*row_ready)(void *, int);
     void  *gate_ctx;
     int    prio;                /* latency-critical (ntp_prio_hint) */
+    int    home;                /* L3 domain preferred for every unit (ntp_home_hint), -1 = none */
     int      tag_idx;           /* prof: tag-table slot, -1 = untagged */
     uint64_t t_reg;             /* prof: registration timestamp */
     _Atomic int next_row;       /* next unclaimed row (kind 0; kind!=0 claims
@@ -356,7 +361,8 @@ struct ntp_pool {
 
     /* L3 domains (ndom > 1 only with several in the mask, see l3_setup).
      * Scheduling only: they decide which worker runs a row, never what it reads. */
-    int              ndom, l3_bind, l3_steer, l3_counted;
+    int              ndom, l3_bind, l3_steer, l3_home, l3_counted;
+    int              home_dom;                /* the last worker's domain */
     signed char     *wdom;                    /* [nthreads] */
     signed char      cpu_dom[Y264_L3_MAXCPU];
 
@@ -425,11 +431,16 @@ static void wake_dom(struct ntp_pool *p, int d)
     wake_one(p);
 }
 
-/* The L3 domain that should claim job j's row r: the one that claimed the
- * row above, whose freshly written cells row r reads. -1 = any. */
+/* The L3 domain that should claim job j's row r: the job's home, else the
+ * one that claimed the row above, whose freshly written cells row r reads.
+ * -1 = any. */
 static inline int row_dom(const struct ntp_pool *p, struct ntp_job *j, int r)
 {
-    if (p->ndom < 2 || j->kind != 0 || r <= 0)
+    if (p->ndom < 2)
+        return -1;
+    if (j->home >= 0)
+        return j->home;
+    if (j->kind != 0 || r <= 0)
         return -1;
     return atomic_load_explicit(&j->cdom[r - 1], memory_order_relaxed);
 }
@@ -572,18 +583,25 @@ static uint64_t empty_acc(const struct ntp_pool *p, uint64_t now)
  * init/attach churn; without it a two-frame pool ping-pongs workers between
  * frames on every row), else the OLDEST ready job (drain order). With L3
  * steering, a row of another job whose row above ran in this worker's
- * domain goes before a cross-domain row of its own job. w may be NULL (a
+ * domain goes before a cross-domain row of its own job. A job homed in
+ * another domain comes last: its home workers take it, this one only when
+ * nothing else is ready, its own job before the oldest. w may be NULL (a
  * peek with no affinity).
  * (pool mutex held; does not claim -- doubles as a peek.) */
 static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
 {
-    struct ntp_job *best = NULL, *aff = NULL, *hi = NULL, *near = NULL;
+    struct ntp_job *best = NULL, *aff = NULL, *hi = NULL, *near = NULL, *far = NULL;
     unsigned aseq = w ? w->cur_seq : 0;         /* seq counter starts at 1 */
     int steer = w && p->l3_steer, aff_ok = 0;
     for (int i = 0; i < NTP_MAX_JOBS; i++) {
         struct ntp_job *j = &p->job[i];
         if (!job_next_ready(j))
             continue;
+        if (w && j->home >= 0 && j->home != w->dom) {
+            if (!far || j->seq == aseq || (far->seq != aseq && j->seq < far->seq))
+                far = j;
+            continue;
+        }
         int d = steer ? row_dom(p, j, atomic_load_explicit(&j->next_row,
                                                            memory_order_relaxed)) : -1;
         if (steer && d == w->dom && (!near || j->seq < near->seq))
@@ -605,7 +623,7 @@ static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
  * order). The switch-back cost is one thread_init (~a frame-struct
  * copy), paid once per excursion, microseconds against the milliseconds
  * the blocked submitter recovers. */
-    return hi ? hi : (aff && aff_ok) ? aff : near ? near : aff ? aff : best;
+    return hi ? hi : (aff && aff_ok) ? aff : near ? near : aff ? aff : best ? best : far;
 }
 
 /* Record the claiming domain of row r; prof counts the cross-domain claims. */
@@ -619,6 +637,15 @@ static void note_claim_dom(struct ntp_pool *p, struct ntp_job *j, int idx, int r
     p->wprof[idx].xrows++;
     if (atomic_load_explicit(&j->cdom[r - 1], memory_order_relaxed) != p->wdom[idx])
         p->wprof[idx].xdom++;
+}
+
+/* prof: count a claim of a homed job, and whether it ran outside the home */
+static inline void note_home(struct ntp_pool *p, int home, int idx, int dom)
+{
+    if (p->prof && home >= 0) {
+        p->wprof[idx].hclaims++;
+        p->wprof[idx].hxdom += home != dom;
+    }
 }
 
 /* Run row r of job j to the end. A stall on the row above spins, then
@@ -884,6 +911,7 @@ static void *worker_main(void *arg)
         }
         if (j->kind == 0)
             note_claim_dom(p, j, idx, r);
+        note_home(p, j->home, idx, w.dom);
         /* Cascade: if claimable work remains beyond the unit we just took and
  * another worker is idle, wake one -- keeps the invariant "runnable
  * work + idle worker => a wakeup is in flight" through multi-row
@@ -957,7 +985,10 @@ static void *worker_main(void *arg)
  * locked picker corrects on the next claim */
                     if (o != j && __atomic_load_n(&o->used, __ATOMIC_RELAXED) &&
                         __atomic_load_n(&o->prio, __ATOMIC_RELAXED) &&
-                        !atomic_load_explicit(&o->done, memory_order_relaxed)) { prio_live = 1; break; }
+                        !atomic_load_explicit(&o->done, memory_order_relaxed)) {
+                        int home = __atomic_load_n(&o->home, __ATOMIC_RELAXED);
+                        if (home < 0 || home == w.dom) { prio_live = 1; break; }
+                    }
                 }
                 if (prio_live) break;                 /* the locked picker prefers it */
                 int r2 = atomic_load_explicit(&j->next_row, memory_order_relaxed);
@@ -977,6 +1008,7 @@ static void *worker_main(void *arg)
                 atomic_fetch_add_explicit(&j->rows_done, 1, memory_order_acq_rel);   /* never the last: r2 is open */
                 if (p->prof) p->wprof[idx].claims++;
                 note_claim_dom(p, j, idx, r2);
+                note_home(p, j->home, idx, w.dom);
                 r = r2;
                 NTP_CHECK(p, j, run_seq, "dispatch-fast", idx, r, 0);
                 run_row(p, j, idx, r);
@@ -999,7 +1031,7 @@ static void *worker_main(void *arg)
  * claim-correctness gate. */
             void (*ffn)(void *, int, int) = j->for_fn;
             void *fctx = j->ctx;
-            int fnrows = j->nrows;
+            int fnrows = j->nrows, fhome = j->home;
             for (;;) {
                 if (!p->prof) {
                     ffn(fctx, idx, r);
@@ -1020,9 +1052,12 @@ static void *worker_main(void *arg)
                                                     memory_order_acq_rel) + 1;
                 if (fin >= fnrows)
                     break;              /* we completed the job: locked path */
+                if (fhome >= 0 && fhome != w.dom)
+                    break;              /* the picker may find work nearer home */
                 int r2 = job_claim_pfor(j, s32, fnrows);
                 if (r2 < 0)
                     break;              /* exhausted: locked path */
+                note_home(p, fhome, idx, w.dom);
                 r = r2;
             }
         }
@@ -1086,8 +1121,9 @@ static void *worker_main(void *arg)
     return NULL;
 }
 
-/* Y264_L3_SCHED: 0 off, 1 bind workers to their L3 domain, 2 steer rows
- * by domain, 3 both. Worker i takes the domain of the i-th kept CPU in
+/* Y264_L3_SCHED: bit 0 binds workers to their L3 domain, bit 1 steers rows
+ * by domain, bit 2 (with bit 1) homes the ntp_home_hint jobs in the last
+ * worker's domain. Worker i takes the domain of the i-th kept CPU in
  * domain order, scaled to the pool. */
 static _Atomic int l3_live;                  /* live pools counted by l3_setup */
 
@@ -1097,7 +1133,7 @@ static void l3_setup(struct ntp_pool *p)
     int m = atomic_load_explicit(&mode, memory_order_relaxed);
     if (m < 0) {
         const char *e = y264_env("Y264_L3_SCHED");
-        m = e ? atoi(e) & 3 : 3;
+        m = e ? atoi(e) & 7 : 7;
         atomic_store_explicit(&mode, m, memory_order_relaxed);
     }
     p->ndom = 1;
@@ -1121,6 +1157,23 @@ static void l3_setup(struct ntp_pool *p)
     p->ndom = nd;
     p->l3_bind = m & 1;
     p->l3_steer = (m >> 1) & 1;
+    p->l3_home = p->l3_steer && (m >> 2) & 1;
+    p->home_dom = p->wdom[p->nthreads - 1];
+}
+
+void ntp_pool_home_bind(ntp_pool_t *p)
+{
+#if defined(__linux__)
+    if (!p || !p->l3_home)
+        return;
+    cpu_set_t m;
+    CPU_ZERO(&m);
+    for (int c = 0; c < Y264_L3_MAXCPU && c < CPU_SETSIZE; c++)
+        if (p->cpu_dom[c] == p->home_dom) CPU_SET(c, &m);
+    pthread_setaffinity_np(pthread_self(), sizeof m, &m);   /* best effort */
+#else
+    (void)p;
+#endif
 }
 
 ntp_pool_t *ntp_pool_create(int nthreads)
@@ -1277,10 +1330,15 @@ static void ntp_prof_dump(struct ntp_pool *p, uint64_t t_end)
     }
     if (p->ndom > 1) {
         long x = 0, n = 0;
-        for (int i = 0; i < p->nthreads; i++) { x += p->wprof[i].xdom; n += p->wprof[i].xrows; }
-        fprintf(stderr, "  L3 domains %d (bind %d, steer %d): %ld of %ld row claims "
-                "follow a row claimed in another domain\n", p->ndom, p->l3_bind,
-                p->l3_steer, x, n);
+        long hx = 0, hn = 0;
+        for (int i = 0; i < p->nthreads; i++) {
+            x += p->wprof[i].xdom; n += p->wprof[i].xrows;
+            hx += p->wprof[i].hxdom; hn += p->wprof[i].hclaims;
+        }
+        fprintf(stderr, "  L3 domains %d (bind %d, steer %d, home %d): %ld of %ld row claims "
+                "follow a row claimed in another domain; %ld of %ld home-job claims "
+                "outside the home\n", p->ndom, p->l3_bind, p->l3_steer, p->l3_home,
+                x, n, hx, hn);
     }
     double cap = life * p->nthreads;
     fprintf(stderr, "  SUM %9.1f %9.1f(%7ld) %8.1f %9.1f(%6ld) %9.1f(%6ld) %9.1f(%6ld) "
@@ -1505,7 +1563,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
             break;
         if (nonblock) {
             if (full) *full = 1;
-            ntp_tls_prio = 0;                /* one-shot, consumed either way */
+            ntp_tls_prio = ntp_tls_home = 0; /* one-shot, consumed either way */
             pthread_mutex_unlock(&p->mtx);
             return NULL;
         }
@@ -1526,6 +1584,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
             if (ct) j->counted = ct;
             if (cd) j->cdom = cd;
             if (!np || !ct || !cd) { /* leave old buffers; caller must retry serial */
+                ntp_tls_prio = ntp_tls_home = 0;
                 pthread_mutex_unlock(&p->mtx);
                 return NULL;
             }
@@ -1538,7 +1597,9 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
         }
     }
     __atomic_store_n(&j->prio, ntp_tls_prio, __ATOMIC_RELAXED);   /* E3 peeks unlocked */
-    ntp_tls_prio = 0;                        /* one-shot */
+    __atomic_store_n(&j->home, p->l3_home && ntp_tls_home ? p->home_dom : -1,
+                     __ATOMIC_RELAXED);
+    ntp_tls_prio = ntp_tls_home = 0;         /* one-shot */
     j->tag_idx = -1;
     if (p->prof) {
         uint64_t now = prof_now();
@@ -1583,7 +1644,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
  * idler => wake in flight) fans out one wake per claim. wake_all at every
  * registration is the largest single wake source -- it DOUBLES the wakes
  * from t8 to t12 in width_prof. */
-    wake_one(p);
+    wake_dom(p, j->home);
     pthread_mutex_unlock(&p->mtx);
     return j;
 }
@@ -1666,7 +1727,7 @@ void ntp_wavefront(ntp_pool_t *p, int nrows, int ncols,
 void ntp_wavefront_batch(ntp_pool_t *p, int n, const ntp_wf_spec_t *spec)
 {
     const char *tag = ntp_tls_tag;
-    int prio = ntp_tls_prio;
+    int prio = ntp_tls_prio, home = ntp_tls_home;
     while (n > 0) {
         int m = n < 16 ? n : 16;
         struct ntp_job *jobs[16];
@@ -1684,6 +1745,7 @@ void ntp_wavefront_batch(ntp_pool_t *p, int n, const ntp_wf_spec_t *spec)
             }
             ntp_tls_tag = tag;
             ntp_tls_prio = prio;
+            ntp_tls_home = home;
             int table_full = 0;
             jobs[i] = job_register_ex(p, 0, spec[i].nrows, spec[i].ncols,
                                       spec[i].thread_init, spec[i].cell_fn,
@@ -1709,7 +1771,7 @@ void ntp_wavefront_batch(ntp_pool_t *p, int n, const ntp_wf_spec_t *spec)
         n -= i;
     }
     ntp_tls_tag = NULL;
-    ntp_tls_prio = 0;
+    ntp_tls_prio = ntp_tls_home = 0;
 }
 
 void ntp_parallel_for(ntp_pool_t *p, int n,
