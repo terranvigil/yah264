@@ -585,7 +585,8 @@ static uint64_t empty_acc(const struct ntp_pool *p, uint64_t now)
  * steering, a row of another job whose row above ran in this worker's
  * domain goes before a cross-domain row of its own job. A job homed in
  * another domain comes last: its home workers take it, this one only when
- * nothing else is ready. w may be NULL (a peek with no affinity).
+ * nothing else is ready, its own job before the oldest. w may be NULL (a
+ * peek with no affinity).
  * (pool mutex held; does not claim -- doubles as a peek.) */
 static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
 {
@@ -597,7 +598,7 @@ static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
         if (!job_next_ready(j))
             continue;
         if (w && j->home >= 0 && j->home != w->dom) {
-            if (!far || j->seq < far->seq)
+            if (!far || j->seq == aseq || (far->seq != aseq && j->seq < far->seq))
                 far = j;
             continue;
         }
@@ -984,7 +985,10 @@ static void *worker_main(void *arg)
  * locked picker corrects on the next claim */
                     if (o != j && __atomic_load_n(&o->used, __ATOMIC_RELAXED) &&
                         __atomic_load_n(&o->prio, __ATOMIC_RELAXED) &&
-                        !atomic_load_explicit(&o->done, memory_order_relaxed)) { prio_live = 1; break; }
+                        !atomic_load_explicit(&o->done, memory_order_relaxed)) {
+                        int home = __atomic_load_n(&o->home, __ATOMIC_RELAXED);
+                        if (home < 0 || home == w.dom) { prio_live = 1; break; }
+                    }
                 }
                 if (prio_live) break;                 /* the locked picker prefers it */
                 int r2 = atomic_load_explicit(&j->next_row, memory_order_relaxed);
@@ -1580,6 +1584,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
             if (ct) j->counted = ct;
             if (cd) j->cdom = cd;
             if (!np || !ct || !cd) { /* leave old buffers; caller must retry serial */
+                ntp_tls_prio = ntp_tls_home = 0;
                 pthread_mutex_unlock(&p->mtx);
                 return NULL;
             }
@@ -1592,7 +1597,8 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
         }
     }
     __atomic_store_n(&j->prio, ntp_tls_prio, __ATOMIC_RELAXED);   /* E3 peeks unlocked */
-    j->home = p->l3_home && ntp_tls_home ? p->home_dom : -1;
+    __atomic_store_n(&j->home, p->l3_home && ntp_tls_home ? p->home_dom : -1,
+                     __ATOMIC_RELAXED);
     ntp_tls_prio = ntp_tls_home = 0;         /* one-shot */
     j->tag_idx = -1;
     if (p->prof) {

@@ -107,14 +107,15 @@ static int test_bg(void)
 }
 
 /* A home-hinted job must run even when only a worker outside its home is
- * free: all others sit in units that wait for that job. A hang fails. */
-struct hold { ntp_pool_t *p; int n; _Atomic int in, go; };
+ * free: worker 0 (the home is the last worker's domain) goes free while all
+ * others sit in units that wait for that job. A hang fails. */
+struct hold { ntp_pool_t *p; int n; _Atomic int in, free0, go, ran; };
 static void hold_unit(void *ctx, int t, int i)
 {
     struct hold *h = ctx;
-    (void)t; (void)i;
+    (void)i;
     atomic_fetch_add(&h->in, 1);
-    while (!atomic_load(&h->go)) {}
+    while (!atomic_load(t == 0 ? &h->free0 : &h->go)) {}
 }
 static void hold_all(void *arg)
 {
@@ -123,24 +124,32 @@ static void hold_all(void *arg)
 }
 static void release_unit(void *ctx, int t, int i)
 {
-    (void)t; (void)i;
-    atomic_store(&((struct hold *)ctx)->go, 1);
+    struct hold *h = ctx;
+    (void)i;
+    atomic_store(&h->ran, t);
+    atomic_store(&h->go, 1);
 }
 static int test_home_live(int nthreads)
 {
     ntp_pool_t *p = ntp_pool_create(nthreads);
     ntp_bg_t *b = ntp_bg_create();
+    int fail = 0;
     for (int k = 0; k < 100; k++) {
-        struct hold h = { .p = p, .n = nthreads - 1 };
+        struct hold h = { .p = p, .n = nthreads, .ran = -1 };
         ntp_bg_submit(b, hold_all, &h);
         while (atomic_load(&h.in) < h.n) {}
+        atomic_store(&h.free0, 1);
         ntp_home_hint();
         ntp_parallel_for(p, 1, release_unit, &h);
         ntp_bg_sync(b);
+        if (atomic_load(&h.ran) != 0) {
+            fprintf(stderr, "home job ran on worker %d, not 0\n", atomic_load(&h.ran));
+            fail = 1;
+        }
     }
     ntp_bg_destroy(b);
     ntp_pool_destroy(p);
-    return 0;
+    return fail;
 }
 
 /* every narrower pool keeps whole domains, adjacent from some start, that just cover it */
