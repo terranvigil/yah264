@@ -1498,7 +1498,7 @@ static void usage(const char *argv0)
  * 4095 bytes ISO C99 guarantees a compiler will take. */
     fprintf(stderr,
         "  --threads N        total thread budget, split between GOP workers and\n"
-        "                     row wavefronts (0/auto = min(cores, 16); on Linux\n"
+        "                     row wavefronts (0/auto = min(cores, 24); on Linux\n"
         "                     the affinity mask and cgroup quota cap the cores).\n"
         "                     The threaded path streams the input. From a file each\n"
         "                     GOP in flight holds 16 frames of read-ahead; from a\n"
@@ -5217,6 +5217,14 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         }
         if (whole && max_frames > 0 && (hold < 0 || hold > max_frames))
             hold = max_frames;
+        /* auto above the lag reference drops to it rather than refuse: same bytes */
+        if (hold > 0 && (uint64_t)hold * per_frame > budget && hold == need && !win_forced &&
+            g_lag_ref > 0 && nthreads > g_lag_ref && (long)(g_lag_ref + 1) * keyint < need) {
+            LOGF(LOG_INFO, "y264: %d threads instead of %d to keep the input window inside "
+                    "the memory budget\n", g_lag_ref, nthreads);
+            nthreads = g_lag_ref;
+            need = hold = (long)(nthreads + 1) * keyint;
+        }
         if (hold > 0 && (uint64_t)hold * per_frame > budget) {
             char nd[32], lim[32];
             fprintf(stderr, "y264: this encode needs %s of memory and the "
@@ -8004,6 +8012,11 @@ static int cli_main(int argc, char **argv)
     g_threads_auto = nthreads <= 0;
     if (nthreads <= 0) nthreads = g_api->threads_auto();
     if (nthreads < 1) nthreads = 1;
+    /* one-pass ABR and a pass-2 VBV carry follow the GOP-worker count */
+    if (g_threads_auto && nthreads > Y264_AUTO_LAG_REF && param.rc.bitrate > 0 &&
+        (param.rc.method != YAH264_RC_2PASS ||
+         (param.rc.vbv_maxrate > 0 && param.rc.vbv_bufsize > 0)))
+        nthreads = Y264_AUTO_LAG_REF;
     /* auto writes a Y264_AUTO_LAG_REF budget's bytes; GOP workers get their share */
     if (g_threads_auto && nthreads > Y264_AUTO_LAG_REF && param.lag_threads == 0) {
         g_lag_ref = Y264_AUTO_LAG_REF;

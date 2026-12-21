@@ -176,16 +176,12 @@ int y264_machine_threads_uncached(void);
 /* Ceiling on what AUTO asks for. It does not bound an explicit request: a caller
  * who says 32 gets 32, still clamped by what the picture can keep busy.
  *
- * 16 by default, an owner call, and the same ceiling the wider H.264 world
- * settles on. The reasoning is that thread scaling in a row wavefront is bounded
- * by the picture's critical path long before it is bounded by the machine, so
- * past a point extra workers buy wake traffic rather than throughput, and on an
- * asymmetric machine the last few land on the slow cores and lengthen the
- * critical path outright. A default should be the number that is safe on an
- * unknown box, not the largest number that ever helped on a known one. */
-#define Y264_AUTO_CEILING 16
-/* Auto sizes the staircase lag for at most this many pool threads, whatever
- * the ceiling above, so auto writes the bytes of a budget this wide. */
+ * Past a point, row-wavefront scaling is bounded by the picture's critical
+ * path, not the machine, and on an asymmetric machine the last workers land
+ * on the slow cores. */
+#define Y264_AUTO_CEILING 24
+/* The pool width auto sizes the staircase lag for, so auto writes the bytes
+ * of a budget this wide whatever the ceiling. */
 #define Y264_AUTO_LAG_REF 16
 
 /* CPUs a cgroup quota allows, rounded up; 0 = unlimited or unparsable.
