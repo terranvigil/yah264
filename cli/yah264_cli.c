@@ -5801,8 +5801,11 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
     tp_free_paths(gop_stats, n_gops, 1);
     free(gop_target);
 
+    int busy = g < n_gops ? g : n_gops;
+    /* early dispatch: the first GOP is an edge and takes the whole budget, up to the cap */
+    int width = g_gop_threads > 0 ? g_gop_threads : early ? (wfcap < nthreads ? wfcap : nthreads) : k;
     LOGF(LOG_INFO, "y264: encoded %d frame(s) in %d GOP(s) on %d GOP-worker(s)"
-            " x %d frame-thread(s)%s, window %d frame(s)\n", n, n_gops, g, k,
+            " x %d frame-thread(s)%s, window %d frame(s)\n", n, n_gops, busy, width,
             uneven ? " (frame-weighted)" :
             queued ? " (longest-first, per-GOP)" :
             early ? " (early dispatch, per-GOP)" :
