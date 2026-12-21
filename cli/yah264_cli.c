@@ -1959,6 +1959,7 @@ typedef struct {
  * budget and at the wavefront's knee. A function of the hand-out index alone, so it does not
  * depend on how far the reader got. early_t = 0 is off. */
     int early_t, early_kmin, early_cap, early_conc;
+    int early_n;                    /* GOP count from --frames, 0 = unknown */
     /* gop_k (or the uniform share) and early_conc for a budget of lag_t, which
  * size each GOP's lag_threads. lag_t = 0 is off. */
     int lag_t, lag_uniform, lag_conc;
@@ -2364,6 +2365,8 @@ static void *gop_worker(void *arg)
         int gops_final = j->gops_final, n_gops = j->n_gops;
         int bp_frames = g > 0 && p.nal_hrd ? j->gop_start[g] - j->gop_start[g - 1] : 0;
         pthread_mutex_unlock(&j->lock);
+        /* Early dispatch: whether EOF has been read by now is pipe timing */
+        if (j->early_t > 0) { gops_final = j->early_n > 0; n_gops = j->early_n; }
         if (j->gop_k)
             p.frame_threads = j->gop_k[g];
         int early_on = j->early_t > 0 && k >= 0;
@@ -2476,7 +2479,10 @@ static void *gop_worker(void *arg)
  * and the worker count, like the carry itself. */
         if (e && p.rc.bitrate > 0 && p.rc.vbv_maxrate > 0 && p.rc.vbv_bufsize > 0) {
             pthread_mutex_lock(&j->lock);
+            /* early dispatch without --frames: whether a GOP is last races EOF */
             int last = j->gops_final && g == j->n_gops - 1;
+            if (j->early_t > 0)
+                last = j->early_n && g == j->early_n - 1;
             pthread_mutex_unlock(&j->lock);
             int exact_next = j->nworkers == 1 && rc_carry_on() && j->rc_state;
             if (!last && !exact_next)
@@ -5708,6 +5714,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         job.early_kmin = EARLY_KMIN;
         job.early_cap = wfcap;
         job.early_conc = early_conc_for(job.store_cap, keyint, g, mem_g);
+        if (max_frames > 0 && keyint > 0 && max_frames <= INT_MAX)
+            job.early_n = (int)((max_frames + keyint - 1) / keyint);
     }
     if (g_gop_trace)
         fprintf(stderr, "gop-trace dispatch t %.3f read %d gops %d%s workers %d k %d slots 0\n",
