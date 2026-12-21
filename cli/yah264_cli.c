@@ -2065,6 +2065,14 @@ typedef struct { gop_job_t *j; int wid; } gop_arg_t;
  * the starvation valve means an underestimate costs latency, never progress. */
 #define STREAM_READAHEAD 16L
 
+/* input frames resident at once, at worst */
+static long window_hold(long need, int nthreads, long store_cap, int seek)
+{
+    long hold = store_cap < need ? store_cap : need;
+    long ahead = (long)(nthreads + 2) * STREAM_READAHEAD;
+    return seek && ahead < hold ? ahead : hold;
+}
+
 /* The early share's floor. 3, not 2: it lifts the late GOPs' share from 2 to
  * 3, and on the three 1080p segments that bought 0.98-1.03x the reference
  * encoder's wall against 1.04-1.10x at 2, with BD-rate (VMAF-NEG) equal
@@ -2386,8 +2394,8 @@ static void *gop_worker(void *arg)
             p.lag_threads = early_on ? early_share(j->lag_t, j->early_kmin, j->lag_conc,
                                                    j->early_cap, k, edge)
                           : j->lag_k ? j->lag_k[g] : j->lag_uniform;
-            /* under 2 threads there is no pool, which a lag can't stand in for */
-            if (p.lag_threads < 2 || p.frame_threads < 2)
+            /* the library caps the lag at the pool's width, and under 2 threads there is no pool */
+            if (p.lag_threads < 2 || p.frame_threads < p.lag_threads)
                 p.frame_threads = p.lag_threads;
         }
         if (g_gop_threads > 0) {
@@ -5215,22 +5223,24 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         !(nthreads > 1 && !y264_env("Y264_GOP_FORCE_G") &&
           !y264_env("Y264_GOP_FORCE_K"));
     if (budget && per_frame) {
-        long hold = whole ? y264_projected_frames(in, payload + 6) : need;
-        if (!whole && !waits_for_split && !win_forced && store_cap < hold)
-            hold = store_cap;
-        if (seek_ok) {
-            long sh = (long)(nthreads + 2) * STREAM_READAHEAD;
-            if (sh < hold) hold = sh;
-        }
+        long cap = waits_for_split || win_forced ? INT_MAX : store_cap;
+        long hold = whole ? y264_projected_frames(in, payload + 6)
+                          : window_hold(need, nthreads, cap, seek_ok);
         if (whole && max_frames > 0 && (hold < 0 || hold > max_frames))
             hold = max_frames;
         /* auto above the lag reference drops to it rather than refuse: same bytes */
-        if (hold > 0 && (uint64_t)hold * per_frame > budget && hold == need && !win_forced &&
-            g_lag_ref > 0 && nthreads > g_lag_ref && (long)(g_lag_ref + 1) * keyint < need) {
-            LOGF(LOG_INFO, "y264: %d threads instead of %d to keep the input window inside "
-                    "the memory budget\n", g_lag_ref, nthreads);
-            nthreads = g_lag_ref;
-            need = hold = (long)(nthreads + 1) * keyint;
+        if (!whole && !win_forced && (uint64_t)hold * per_frame > budget &&
+            g_lag_ref > 0 && nthreads > g_lag_ref) {
+            long ref_need = (long)(g_lag_ref + 1) * keyint;
+            if (ref_need > need) ref_need = need;
+            long ref_hold = window_hold(ref_need, g_lag_ref, cap, seek_ok);
+            if (ref_hold < hold) {
+                LOGF(LOG_INFO, "y264: %d threads instead of %d to keep the input window inside "
+                        "the memory budget\n", g_lag_ref, nthreads);
+                nthreads = g_lag_ref;
+                need = ref_need;
+                hold = ref_hold;
+            }
         }
         if (hold > 0 && (uint64_t)hold * per_frame > budget) {
             char nd[32], lim[32];

@@ -289,8 +289,10 @@ typedef struct {
  * 4 = the parameter struct grows: idr_pic_id_base and explicit_set (with its
  * YAH264_SET_* bits) are appended, and the live-control, status and HDR
  * metadata calls are new. A struct built against an ABI 3 header has the old
- * size, so yah264_encoder_open() refuses it; every caller must recompile. */
-#define YAH264_ABI_VERSION         4
+ * size, so yah264_encoder_open() refuses it; every caller must recompile.
+ *
+ * 5 = the parameter struct grows: lag_threads is appended. */
+#define YAH264_ABI_VERSION         5
 
 /* rc.method. CQP/CRF/ABR carry x264's values. 2PASS is ours; see above.   [x264-ok] */
 #define YAH264_RC_CQP              0
