@@ -2362,6 +2362,7 @@ static void *gop_worker(void *arg)
  * thread publishes boundaries and the final count under it. */
         pthread_mutex_lock(&j->lock);
         int gops_final = j->gops_final, n_gops = j->n_gops;
+        int bp_frames = g > 0 && p.nal_hrd ? j->gop_start[g] - j->gop_start[g - 1] : 0;
         pthread_mutex_unlock(&j->lock);
         if (j->gop_k)
             p.frame_threads = j->gop_k[g];
@@ -2412,7 +2413,7 @@ static void *gop_worker(void *arg)
  * them. Static in the GOP split, like the flag above, so it does not
  * depend on which worker coded which GOP. */
         if (g > 0 && p.nal_hrd)
-            p.rc.hrd_bp_ticks = 2 * (j->gop_start[g] - j->gop_start[g - 1]);
+            p.rc.hrd_bp_ticks = 2 * bp_frames;
         /* ...and tell the encoder that the count above is only meaningful if it
  * opens no buffering period of its own in between. Assume segmented
  * unless the split is FINAL and holds exactly one GOP: a streamed input
@@ -5734,6 +5735,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
     for (;;) {
         uint8_t *buf = NULL;
         size_t sz = 0;
+        long done = 0, total = 0;
         pthread_mutex_lock(&job.lock);
         for (;;) {
             if (job.abort_) break;
@@ -5746,16 +5748,15 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
             buf = job.gop_data[emitted]; sz = job.gop_size[emitted];
             job.gop_data[emitted] = NULL;
             job.held -= sz;
+            /* frames written, not read */
+            done = job.gop_start[emitted + 1];
+            total = job.gops_final ? job.gop_start[job.n_gops] : 0;
         }
         pthread_mutex_unlock(&job.lock);
         if (fin) break;
         gop_emit(&job, out, emitted, buf, sz, &wr_err);
         emitted++;
-        /* Frames written, not frames read: the progress a viewer cares about is
- * output that exists. gop_start[emitted] is the first frame of the next
- * GOP, i.e. the count already written. */
-        progress(job.gop_start && emitted <= job.n_gops ? job.gop_start[emitted] : 0,
-                 job.gops_final ? (long)job.gop_start[job.n_gops] : 0);
+        progress(done, total);
         if (wr_err) {
             pthread_mutex_lock(&job.lock);
             job.abort_ = 1;
