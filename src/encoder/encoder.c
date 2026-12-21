@@ -8047,6 +8047,9 @@ struct mbt_pa_ctx {
     double *const *pp_psw;
     const unsigned char *need;          /* 1 = memo miss: compute this source */
     short *pb_rows;                     /* NULL, or per source x MB row: deposit row span */
+    struct mbt_pa_st *pst;              /* split Phase A: per source */
+    _Atomic unsigned char *pa_state;    /* split Phase A: 1 rows pending/ok, 0 OOM, 2 done whole */
+    const int *pa_items;                /* split Phase A: source << 16 | row band */
     /* per source, 1 when its stored legs are final and inside the walk's
  * window at any lead (la_legs_in_window); read by mbt_pair_seed and the
  * bleg reuse test */
@@ -8303,7 +8306,7 @@ static struct { double invq, bind, pa, pb, fin; long calls, srcs, misses;
                 _Atomic long pa_gpu2, pa_gpu1;
                 /* per-group wall (t1 only: plain doubles), setup vs block loop */
                 double pa_ms[8], pa_setup_ms, pa_ds_ms, pa_invq_ms, pa_sub_ms; long pa_n[8];
-                long sub_built, sub_hit, pb_disp;
+                long sub_built, sub_hit, pb_disp, pa_rowsplit, pa_whole, pa_wf;
                 /* Y264_MBT_MISSWHY: the nobleg bucket split by the FIELD that
  * was missing, so "no pair legs" is attributable. nb_anchor = the ring
  * entry is an anchor (anchors never grow a B pair), nb_untyped = the
@@ -8542,10 +8545,27 @@ static long mbt_pa_hex_leg(yah264_encoder_t *e, const pixel *sb, const pixel *re
                            lowres_mvbits((mvx - pmvx) >> 2) + lowres_mvbits((mvy - pmvy) >> 2));
 }
 
-static void mbt_pa_source_slice(void *ctx, int tid, int s)
+/* One source's Phase A inputs, shared by its row tasks. */
+struct mbt_pa_st {
+    const pixel *flr, *pastlr, *futlr;
+    pixel *const *subpel0, *const *subpel1;
+    const double *pswf;
+    double *pswf_own;
+    pixel *flr_own;
+    const y264_gpq_blk *q0, *q1;
+    const y264_lr_blk *bleg0, *bleg1;
+    int16_t *pseed;
+    const int16_t *sd0x, *sd0y, *sd1x, *sd1y;
+    const long *bleg_ctab;
+    double pa_t0, pa_t1;
+    int pa_g;
+    unsigned char hex;                  /* rows depend on the row above */
+    unsigned char worker_buf;           /* reads the setup worker's scratch */
+};
+
+static int mbt_pa_setup(struct mbt_pa_ctx *c, int tid, int s, struct mbt_pa_st *st, int own)
 {
     IP_SCOPE_B(IP_MBT_PA);
-    struct mbt_pa_ctx *c = ctx;
     yah264_encoder_t *e = c->e;
     NLED_SITE(Y264_LED_SITE_LRPA);
     if (c->need[s]) NLED(leg_pa, 1 + (c->s_futlr[s] != NULL));
@@ -8562,22 +8582,21 @@ static void mbt_pa_source_slice(void *ctx, int tid, int s)
  * B. The slice is a pure function of (frame, past-anchor, fut-anchor) and
  * Phase B reads it in place, so there is nothing to do here. */
     if (!c->need[s])
-        return;
+        return 0;
     double pa_t0 = mbt_split_env() ? tprof_ms() : 0.0, pa_t1 = 0.0; int pa_g = 7;
-    long *pi = c->pp_pi[s];
-    long *pin = c->pp_pin[s];
-    signed char *plu = c->pp_plu[s];
-    int *pmv = c->pp_pmv[s];
-    double *psw = c->pp_psw[s];
-
     const pixel *flr;
     double pa_ta = pa_t0 ? tprof_ms() : 0.0;
     if (c->src[s].bbuf >= 0) {
-        downscale(e->mbt_lrtmp[tid], lw, lh, c->src[s].full[0], e->pstride[0]);
-        flr = e->mbt_lrtmp[tid];
+        pixel *lr = own ? malloc((size_t)lw * lh * sizeof(pixel)) : NULL;
+        st->flr_own = lr;
+        if (!lr) lr = e->mbt_lrtmp[tid];
+        downscale(lr, lw, lh, c->src[s].full[0], e->pstride[0]);
+        flr = lr;
     } else flr = c->src[s].lr;
     double pa_tb = pa_t0 ? tprof_ms() : 0.0;
-    double *pswf = invq_s;          /* this worker's scratch now holds 2^(-aq_off/6) */
+    double *pswf = own ? malloc((size_t)nmb * sizeof(double)) : NULL;
+    st->pswf_own = pswf;
+    if (!pswf) pswf = invq_s;       /* this worker's scratch now holds 2^(-aq_off/6) */
     mbtree_psw_k(e, c->src[s].push, c->src[s].full, e->pstride[0], wmb, hmb, pswf, aqoff_s);
     double pa_tc = pa_t0 ? tprof_ms() : 0.0;
     if (pa_t0) { g_mbt_split.pa_ds_ms += pa_tb - pa_ta; g_mbt_split.pa_invq_ms += pa_tc - pa_tb; }
@@ -8605,13 +8624,13 @@ static void mbt_pa_source_slice(void *ctx, int tid, int s)
         int i = c->s_sub0 ? c->s_sub0[s] : -1;
         if (i >= 0)
             subpel0 = e->mbt_sub[i];
-        else      { subpel0 = mbt_ws_sub(e, tid, 0); if (g_lrs_census > 0) g_lrs_site[1]++; build_lr_subpel(e, subpel0, pastlr, lw, lh); }
+        else      { subpel0 = mbt_ws_sub(e, tid, 0); st->worker_buf = 1; if (g_lrs_census > 0) g_lrs_site[1]++; build_lr_subpel(e, subpel0, pastlr, lw, lh); }
     }
     if (futlr && !q1) {
         int i = c->s_sub1 ? c->s_sub1[s] : -1;
         if (i >= 0)
             subpel1 = e->mbt_sub[i];
-        else      { subpel1 = mbt_ws_sub(e, tid, 1); if (g_lrs_census > 0) g_lrs_site[2]++; build_lr_subpel(e, subpel1, futlr, lw, lh); }
+        else      { subpel1 = mbt_ws_sub(e, tid, 1); st->worker_buf = 1; if (g_lrs_census > 0) g_lrs_site[2]++; build_lr_subpel(e, subpel1, futlr, lw, lh); }
     }
 
     if (pa_t0) g_mbt_split.pa_sub_ms += tprof_ms() - pa_tc;
@@ -8680,19 +8699,53 @@ static void mbt_pa_source_slice(void *ctx, int tid, int s)
         pa_t1 = tprof_ms();
     }
     const long *bleg_ctab = (bleg0 || pseed || q0 || q1) ? coh_tab(mvlambda) : NULL;
+
+    *st = (struct mbt_pa_st){
+        .flr = flr, .pastlr = pastlr, .futlr = futlr, .subpel0 = subpel0, .subpel1 = subpel1,
+        .pswf = pswf, .pswf_own = st->pswf_own, .q0 = q0, .q1 = q1, .bleg0 = bleg0, .bleg1 = bleg1,
+        .pseed = pseed, .sd0x = sd0x, .sd0y = sd0y, .sd1x = sd1x, .sd1y = sd1y,
+        .bleg_ctab = bleg_ctab, .pa_t0 = pa_t0, .pa_t1 = pa_t1, .pa_g = pa_g,
+        .flr_own = st->flr_own,
+        .worker_buf = st->worker_buf || (c->src[s].bbuf >= 0 && !st->flr_own) || !st->pswf_own,
+        .hex = (pastlr && !q0 && !bleg0 && !sd0x) ||
+               (!c->src[s].is_anchor && futlr && !q1 && !bleg1 && !sd1x),
+    };
+    return 1;
+}
+
+/* Phase A's block loop over source rows [my0, my1). Rows are independent
+ * unless a leg runs the hexagon, which reads the row above's vectors. */
+static int mbt_pa_rows(const struct mbt_pa_ctx *c, int s, const struct mbt_pa_st *st,
+                       int my0, int my1, int mx0, int mx1, int *rowmv_sh, int *lp)
+{
+    yah264_encoder_t *e = c->e;
+    int wmb = c->wmb, lw = c->lw, lh = c->lh;
+    double mvlambda = c->mvlambda;
+    long *pi = c->pp_pi[s];
+    long *pin = c->pp_pin[s];
+    signed char *plu = c->pp_plu[s];
+    int *pmv = c->pp_pmv[s];
+    double *psw = c->pp_psw[s];
+    const pixel *flr = st->flr, *pastlr = st->pastlr, *futlr = st->futlr;
+    pixel *const *subpel0 = st->subpel0, *const *subpel1 = st->subpel1;
+    const double *pswf = st->pswf;
+    const y264_gpq_blk *q0 = st->q0, *q1 = st->q1;
+    const y264_lr_blk *bleg0 = st->bleg0, *bleg1 = st->bleg1;
+    const int16_t *sd0x = st->sd0x, *sd0y = st->sd0y, *sd1x = st->sd1x, *sd1y = st->sd1y;
+    const long *bleg_ctab = st->bleg_ctab;
 #define COST_INF_L (1L << 40)
 
-    int *rowmv = malloc((size_t)wmb * 4 * sizeof(int));  /* above-row MVs */
+    int *rowmv = rowmv_sh ? rowmv_sh : malloc((size_t)wmb * 4 * sizeof(int));  /* above-row MVs */
     if (!rowmv) {                                        /* OOM: source stays lu=0 (skip) */
-        memset(plu, 0, (size_t)nmb);                     /* the slice is the memo array
- * itself now, so clear it here
- * (no calloc'd slab behind it) */
-        return;
+        /* the slice is the memo array, so clear it here (no calloc'd slab behind it) */
+        memset(plu + (size_t)my0 * wmb, 0, (size_t)(my1 - my0) * wmb);
+        return 0;
     }
-    for (int i = 0; i < wmb * 4; i++) rowmv[i] = 0;
-    for (int my = 0; my < hmb; my++) {
+    if (!rowmv_sh) for (int i = 0; i < wmb * 4; i++) rowmv[i] = 0;
+    for (int my = my0; my < my1; my++) {
         int pmvx0 = 0, pmvy0 = 0, pmvx1 = 0, pmvy1 = 0;
-        for (int mx = 0; mx < wmb; mx++) {
+        if (lp && mx0) { pmvx0 = lp[0]; pmvy0 = lp[1]; pmvx1 = lp[2]; pmvy1 = lp[3]; }
+        for (int mx = mx0; mx < mx1; mx++) {
             int i = my * wmb + mx;
             const pixel *sb = flr + (my * 8) * lw + mx * 8;
             long intra = c->src[s].dintra ? c->src[s].dintra[i]
@@ -8809,9 +8862,19 @@ static void mbt_pa_source_slice(void *ctx, int tid, int s)
             pmv[i*4+0] = mvx0; pmv[i*4+1] = mvy0; pmv[i*4+2] = mvx1; pmv[i*4+3] = mvy1;
             psw[i] = pswf[i];
         }
+        if (lp) { lp[0] = pmvx0; lp[1] = pmvy0; lp[2] = pmvx1; lp[3] = pmvy1; }
     }
-    free(rowmv);
-    free(pseed);
+    if (!rowmv_sh) free(rowmv);
+    return 1;
+}
+
+/* free the setup's buffers and mark the owner's memo valid */
+static void mbt_pa_finish(const struct mbt_pa_ctx *c, int s, struct mbt_pa_st *st, int ok)
+{
+    yah264_encoder_t *e = c->e;
+    free(st->pseed); free(st->pswf_own); free(st->flr_own);
+    double pa_t0 = st->pa_t0, pa_t1 = st->pa_t1; int pa_g = st->pa_g;
+    if (!ok) return;
     if (mbt_split_env()) { double te = tprof_ms(); g_mbt_split.pa_setup_ms += pa_t1 - pa_t0; g_mbt_split.pa_ms[pa_g] += te - pa_t1; g_mbt_split.pa_n[pa_g]++; }
 
     /* The slice was computed directly into its owner's memo arrays; mark the
@@ -8829,6 +8892,14 @@ static void mbt_pa_source_slice(void *ctx, int tid, int s)
         m->fut_poc  = c->s_futpoc[s];
         m->valid = 1;
     }
+}
+
+static void mbt_pa_source_slice(void *ctx, int tid, int s)
+{
+    struct mbt_pa_ctx *c = ctx;
+    struct mbt_pa_st st = { 0 };
+    if (!mbt_pa_setup(c, tid, s, &st, 0)) return;
+    mbt_pa_finish(c, s, &st, mbt_pa_rows(c, s, &st, 0, c->hmb, 0, c->wmb, NULL, NULL));
 }
 
 struct mbt_pb_ctx {
@@ -8981,6 +9052,53 @@ static void mbt_pa_source(void *ctx, int tid, int s)
     struct mbt_pa_ctx *c = ctx;
     mbt_pa_source_slice(ctx, tid, s);
     if (c->pb_rows) mbt_pb_row_span(c, s, 0, c->hmb);
+}
+
+enum { MBT_PA_ROWS = 8 };
+
+/* Split Phase A, step 1: a source's setup; one that cannot split by rows
+ * runs whole here. */
+static void mbt_pa_split_setup(void *ctx, int tid, int s)
+{
+    struct mbt_pa_ctx *c = ctx;
+    struct mbt_pa_st *st = &c->pst[s];
+    if (mbt_pa_setup(c, tid, s, st, 1) && st->worker_buf) {
+        mbt_pa_finish(c, s, st, mbt_pa_rows(c, s, st, 0, c->hmb, 0, c->wmb, NULL, NULL));
+        atomic_store_explicit(&c->pa_state[s], 2, memory_order_relaxed);
+    }
+    if (c->pb_rows && (!c->need[s] || atomic_load_explicit(&c->pa_state[s], memory_order_relaxed) == 2))
+        mbt_pb_row_span(c, s, 0, c->hmb);
+}
+
+/* step 2, a source with a hexagon leg: a wavefront over row x column chunk,
+ * so each block sees the same above and left vectors as one raster pass */
+enum { MBT_PA_CHUNK = 16 };
+struct mbt_pa_wf {
+    struct mbt_pa_ctx *c;
+    int s;
+    int *rowmv, *lp;                    /* the raster pass's above row; per-row left */
+};
+
+static void mbt_pa_wf_cell(void *ctx, int tid, int row, int col)
+{
+    (void)tid;
+    struct mbt_pa_wf *w = ctx;
+    const struct mbt_pa_ctx *c = w->c;
+    int mx0 = col * MBT_PA_CHUNK, mx1 = mx0 + MBT_PA_CHUNK < c->wmb ? mx0 + MBT_PA_CHUNK : c->wmb;
+    mbt_pa_rows(c, w->s, &c->pst[w->s], row, row + 1, mx0, mx1, w->rowmv, w->lp + row * 4);
+    if (c->pb_rows && mx1 == c->wmb) mbt_pb_row_span(c, w->s, row, row + 1);
+}
+
+/* step 2: one band of one source's rows */
+static void mbt_pa_split_rows(void *ctx, int tid, int k)
+{
+    (void)tid;
+    struct mbt_pa_ctx *c = ctx;
+    int s = c->pa_items[k] >> 16, my0 = (c->pa_items[k] & 0xffff) * MBT_PA_ROWS;
+    int my1 = my0 + MBT_PA_ROWS < c->hmb ? my0 + MBT_PA_ROWS : c->hmb;
+    if (!mbt_pa_rows(c, s, &c->pst[s], my0, my1, 0, c->wmb, NULL, NULL))
+        atomic_store_explicit(&c->pa_state[s], 0, memory_order_relaxed);
+    if (c->pb_rows) mbt_pb_row_span(c, s, my0, my1);
 }
 
 /* whole-buffer mb-tree. Replaces
@@ -9367,13 +9485,65 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     if (nband > hmb / MBT_PB_MIN_ROWS) nband = hmb / MBT_PB_MIN_ROWS;
     if (nband > 1 && !(pac.pb_rows = malloc((size_t)ns * hmb * 2 * sizeof(short))))
         nband = 1;
-    if (use_pool)
+    int nrb = (hmb + MBT_PA_ROWS - 1) / MBT_PA_ROWS;
+    int *pa_items = use_pool && wide ? malloc((size_t)ns * nrb * sizeof(int)) : NULL;
+    struct mbt_pa_st *pst = pa_items ? calloc((size_t)ns, sizeof *pst) : NULL;
+    _Atomic unsigned char pa_state[MAXS];
+    if (pst) {
+        for (int s = 0; s < ns; s++) atomic_init(&pa_state[s], 1);
+        pac.pst = pst; pac.pa_state = pa_state; pac.pa_items = pa_items;
+        ntp_prof_tag("mbtree_srcA"); ntp_prio_hint();
+        ntp_parallel_for(e->pool, ns, mbt_pa_split_setup, &pac);
+        int nitems = 0, nwf = 0;
+        ntp_wf_spec_t wfs[MAXS];
+        struct mbt_pa_wf wfc[MAXS];
+        for (int s = 0; s < ns; s++) {
+            if (!need[s] || atomic_load(&pa_state[s]) != 1) continue;
+            if (!pst[s].hex) {
+                for (int b = 0; b < nrb; b++) pa_items[nitems++] = s << 16 | b;
+                continue;
+            }
+            wfc[nwf] = (struct mbt_pa_wf){ .c = &pac, .s = s,
+                .rowmv = calloc((size_t)wmb * 4, sizeof(int)),
+                .lp = malloc((size_t)hmb * 4 * sizeof(int)) };
+            if (!wfc[nwf].rowmv || !wfc[nwf].lp) {
+                free(wfc[nwf].rowmv); free(wfc[nwf].lp);
+                atomic_store(&pa_state[s], 0);
+                continue;
+            }
+            if (split_on) g_mbt_split.pa_wf++;
+            wfs[nwf] = (ntp_wf_spec_t){ .nrows = hmb, .ncols = (wmb + MBT_PA_CHUNK - 1) / MBT_PA_CHUNK,
+                                        .cell_fn = mbt_pa_wf_cell, .ctx = &wfc[nwf] };
+            nwf++;
+        }
+        if (split_on)
+            for (int s = 0; s < ns; s++)
+                if (need[s]) { if (atomic_load(&pa_state[s]) == 2) g_mbt_split.pa_whole++; else g_mbt_split.pa_rowsplit++; }
+        if (nwf) {
+            ntp_prof_tag("mbtree_srcAwf"); ntp_prio_hint();
+            ntp_wavefront_batch(e->pool, nwf, wfs);
+            for (int k = 0; k < nwf; k++) { free(wfc[k].rowmv); free(wfc[k].lp); }
+        }
+        if (nitems) {
+            ntp_prof_tag("mbtree_srcArows"); ntp_prio_hint();
+            ntp_parallel_for(e->pool, nitems, mbt_pa_split_rows, &pac);
+        }
+        for (int s = 0; s < ns; s++)
+            if (need[s] && atomic_load(&pa_state[s]) != 2) {
+                if (!atomic_load(&pa_state[s])) {          /* OOM: the whole source skips, as on one thread */
+                    memset(pp_plu[s], 0, (size_t)nmb);
+                    if (pac.pb_rows) mbt_pb_row_span(&pac, s, 0, hmb);
+                }
+                mbt_pa_finish(&pac, s, &pst[s], atomic_load(&pa_state[s]));
+            }
+    } else if (use_pool)
     {
         ntp_prof_tag("mbtree_srcA"); ntp_prio_hint();
         ntp_parallel_for(e->pool, ns, mbt_pa_source, &pac);
     }
     else
         for (int s = 0; s < ns; s++) mbt_pa_source(&pac, 0, s);   /* serial fallback (tid 0) */
+    free(pst); free(pa_items);
     if (subheld) mbt_sub_release(e);
 
     if (split_on) { double t = tprof_ms(); g_mbt_split.pa += t - t_s; t_s = t; }
@@ -17583,6 +17753,8 @@ void yah264_encoder_close(yah264_encoder_t *e)
                 g_mbt_split.pb, g_mbt_split.pb_disp, g_mbt_split.fin);
     if (mbt_split_env())
     {
+        fprintf(stderr, "[mbt_pa_rows] %ld sources split by rows (%ld by wavefront), %ld whole\n",
+                g_mbt_split.pa_rowsplit, g_mbt_split.pa_wf, g_mbt_split.pa_whole);
         fprintf(stderr, "[mbt_warm] %ld passes, %ld srcs seen, %ld computed\n",
                 g_mbt_split.wcalls, g_mbt_split.wsrcs, g_mbt_split.wdone);
         fprintf(stderr, "[mbt_pa] searched %ld: gpu-full %ld gpu-half %ld reuse %ld "
