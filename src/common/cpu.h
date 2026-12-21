@@ -216,15 +216,14 @@ static inline int y264_asm_on(uint32_t cls)
     return (y264_cpu_detect() & Y264_CPU_SIMD_ANY) && !(y264_asm_off_ & cls);
 }
 
-/* The best tier this build compiled in AND this CPU can run, after
+/* The best tier this build compiled in AND the detected flags f allow, after
  * Y264_SIMD_FORCE has had its say (cpu.c clears the bits above the forced
  * tier, so the answer here needs no second knob). A tier is selected only if
  * every feature its translation unit was compiled with is present: an AVX2
  * file built with -mfma may emit an FMA anywhere, so AVX2 without FMA3 is a
  * SIGILL and not a slow path. */
-static inline int y264_cpu_tier(void)
+static inline int y264_cpu_tier_of(uint32_t f)
 {
-    uint32_t f = y264_cpu_detect();
     if (!(f & Y264_CPU_SIMD_ANY))
         return Y264_TIER_C;
 #if Y264_HAVE_AVX512
@@ -244,6 +243,10 @@ static inline int y264_cpu_tier(void)
         return Y264_TIER_NEON;
 #endif
     return Y264_TIER_C;
+}
+static inline int y264_cpu_tier(void)
+{
+    return y264_cpu_tier_of(y264_cpu_detect());
 }
 
 /* Human-readable list of the active features, into `buf` (NUL-terminated). */

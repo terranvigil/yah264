@@ -921,15 +921,12 @@ void y264_quant_8x8(const dctcoef coef[64], dctcoef lev[64], int qp, int intra,
     }
 }
 
-void y264_dequant_8x8(const dctcoef lev[64], dctcoef coef[64], int qp,
-                      const uint8_t *w)
+/* Out of line, so the dispatcher below needs no frame. */
+static __attribute__((noinline)) void dequant_8x8_slow(const dctcoef lev[64], dctcoef coef[64],
+                                                       int qp, const uint8_t *w)
 {
-    NLED(dq8_blk, 1);
     int m = qp % 6;
     int shift = qp / 6;
-#if Y264_HAVE_NEON || Y264_HAVE_NEON10
-    if (!w && qnt_have_neon()) { y264_dequant_8x8_neon(lev, coef, qp, dq8_row(m)); return; }
-#endif
 #if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
     if (!w) Y264_X86_DCT(Y264_ASM_QUANT, y264_dequant_8x8, (lev, coef, qp, dq8_row(m)));
 #endif
@@ -947,6 +944,28 @@ void y264_dequant_8x8(const dctcoef lev[64], dctcoef coef[64], int qp,
             coef[idx] = (dctcoef)((lev[idx] * ls + rnd) >> sh);
         }
     }
+}
+
+void y264_dequant_8x8(const dctcoef lev[64], dctcoef coef[64], int qp,
+                      const uint8_t *w)
+{
+    NLED(dq8_blk, 1);
+#if Y264_HAVE_NEON || Y264_HAVE_NEON10
+    if (!w && qnt_have_neon()) { y264_dequant_8x8_neon(lev, coef, qp, dq8_row(qp % 6)); return; }
+#endif
+#if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
+    /* cached state only: detecting the CPU and building the rows is the slow path's job */
+    if (!w && atomic_load_explicit(&y264_cpu_ready_, memory_order_acquire)
+        && __atomic_load_n(&urows_ready, __ATOMIC_ACQUIRE)
+        && !(y264_asm_off_ & Y264_ASM_QUANT)) {
+        int tier = y264_cpu_tier_of(y264_cpu_cached_);
+#if Y264_HAVE_AVX2 || Y264_HAVE_AVX2_10
+        if (tier >= Y264_TIER_AVX2) { y264_dequant_8x8_avx2(lev, coef, qp, dq8_rows[qp % 6]); return; }
+#endif
+        if (tier >= Y264_TIER_SSE4) { y264_dequant_8x8_sse4(lev, coef, qp, dq8_rows[qp % 6]); return; }
+    }
+#endif
+    dequant_8x8_slow(lev, coef, qp, w);
 }
 
 void y264_hadamard4x4(const dctcoef in[16], dctcoef out[16])
