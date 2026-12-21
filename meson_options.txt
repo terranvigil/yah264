@@ -44,7 +44,7 @@ option('simd', type : 'combo',
 # still had its own SAD batches. The kernels
 # run only on CPUs that report AVX-512; -Davx512=false leaves them out.
 option('avx512', type : 'boolean', value : true,
-  description : 'Compile the AVX-512 tier (x86-64, pixel metrics only).')
+  description : 'Compile the AVX-512 tier (x86-64, pixel metrics and the 8x8 scan).')
 
 # The aarch64 SVE tier (docs/simd.md). 'auto' builds it
 # on aarch64 Linux whenever the compiler has the SVE ACLE, and never on darwin:

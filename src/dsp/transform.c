@@ -1039,7 +1039,14 @@ void y264_zigzag_abs_8x8(int out[64], const dctcoef in[64])
 #if Y264_HAVE_NEON || Y264_HAVE_NEON10
     if (scan_have_neon()) { y264_zigzag_abs_8x8_neon(out, in); return; }
 #endif
-#if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
+#if Y264_HAVE_AVX512
+    if (y264_asm_on(Y264_ASM_SCAN)) {
+        int tier = y264_cpu_tier();
+        if (tier >= Y264_TIER_AVX512) { y264_zigzag_abs_8x8_avx512(out, in); return; }
+        if (tier >= Y264_TIER_AVX2) { y264_zigzag_abs_8x8_avx2(out, in); return; }
+        if (tier >= Y264_TIER_SSE4) { y264_zigzag_abs_8x8_sse4(out, in); return; }
+    }
+#elif Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
     Y264_X86_DCT(Y264_ASM_SCAN, y264_zigzag_abs_8x8, (out, in));
 #endif
     y264_zigzag_abs_8x8_c(out, in);

@@ -639,6 +639,7 @@
 #define y264_zigzag_abs_4x4_sse4        y264_zigzag_abs_4x4_sse4_10
 #define y264_zigzag_abs_8x8             y264_zigzag_abs_8x8_10
 #define y264_zigzag_abs_8x8_avx2        y264_zigzag_abs_8x8_avx2_10
+#define y264_zigzag_abs_8x8_avx512      y264_zigzag_abs_8x8_avx512_10
 #define y264_zigzag_abs_8x8_c           y264_zigzag_abs_8x8_c_10
 #define y264_zigzag_abs_8x8_neon        y264_zigzag_abs_8x8_neon_10
 #define y264_zigzag_abs_8x8_sse4        y264_zigzag_abs_8x8_sse4_10

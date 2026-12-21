@@ -21,7 +21,7 @@ against x264. This doc covers how the tiers are built and tested.
 | SVE | aarch64 Linux | some pixel metrics and the forward quant, listed below | the CPU reports SVE at 256 bits or wider, as Graviton3 does |
 | SSE4.2 | x86-64 | every kernel family | the x86 floor |
 | AVX2 with FMA3 and BMI2 | x86-64 | every kernel family | the main x86 tier |
-| AVX-512 F, BW and VL | x86-64 | pixel metrics only | the CPU reports all three |
+| AVX-512 F, BW and VL | x86-64 | pixel metrics and the 8x8 scan | the CPU reports all three |
 
 These tiers work on 8-bit lanes. The 10-bit library has its own NEON, SSE4.2
 and AVX2 tiers on 16-bit lanes, covered in [The 10-bit
@@ -40,7 +40,7 @@ and Graviton4 runs NEON.
 |---|---|---|---|---|---|
 | pixel metrics: SAD, SAD x4, SATD, SA8D, texture AC, variance, intra 4x4 search, intra 16x16 SATD, SSD | yes | part | yes | yes | part |
 | motion compensation: luma quarter/half-pel, chroma bilinear, copy, average, weighted average, half-pel plane build, lowres half-pel row | yes | | yes | yes | |
-| transform, quant, scan: 4x4 and 8x8 forward and inverse, batched 4x4 grid, quant, dequant, zigzag | yes | forward quant | yes | yes | |
+| transform, quant, scan: 4x4 and 8x8 forward and inverse, batched 4x4 grid, quant, dequant, zigzag | yes | forward quant | yes | yes | part |
 | intra prediction: 8x8, 16x16, chroma | yes | | yes | yes | |
 | deblock: strength, luma edges, chroma horizontal edges | yes | | yes | yes | |
 
@@ -54,6 +54,7 @@ The partial tiers have these kernels:
 | texture/AC | 16x16 | 16x16 |
 | SATD x4 | 8x8 | 8x8 |
 | forward quant | yes | |
+| zigzag abs scan | | 8x8 |
 
 Because AVX-512 has no horizontal add, its Hadamard's last stage uses
 `|x+y| + |x-y| = 2·max(|x|, |y|)`. The single 8x8 SATD, every SAD and motion
@@ -267,7 +268,7 @@ manual.
 | Intrinsics, no assembly | Reviewable as C. One source compiles for SSE4.2 and AVX2 with different flags. Hand assembly may still win on a few kernels once timings point at them. |
 | SSE4.2 as the x86 floor, AVX2 as the main tier | AVX2 pays only where the data is at least 16 lanes wide. Short rows leave half the register idle, so those kernels match SSE4.2. |
 | AVX-512 built by default | On one binary with identical output, with the tier capped at run time, it takes 0.966x AVX2's one-thread CPU time on an AMD EPYC 9R14 and 0.964x on an Intel Xeon 8488C, measured while the tier still had its own SAD batches. The 4% to 9% under What didn't work compares a separate build by wall time. |
-| AVX-512 limited to pixel metrics | The pixel kernels win on both vendors. MC has no AVX-512 kernel yet. |
+| AVX-512 limited to pixel metrics and the 8x8 scan | The pixel kernels win on both vendors. MC has no AVX-512 kernel yet. |
 | SVE only at 256 bits or wider | At 128 bits it did no better than NEON. On Graviton3 it takes 0.976x NEON's CPU time on one binary. |
 | Unaligned loads everywhere | Frame planes are plain `malloc` with a border offset. Nothing promises alignment. |
 | Per-class `Y264_ASM_OFF` bits | A profile in a dev_knobs build can price one kernel family without a rebuild. |
