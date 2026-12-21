@@ -468,13 +468,13 @@ static int read_l3_list(int cpu, char *buf, int len)
 }
 #endif
 
-/* Domain of each mask CPU into d (-1 outside); the domain count, or 1. */
-static int l3_map(signed char d[Y264_L3_MAXCPU], int nthreads, int alone)
+int y264_l3_domains(signed char dom[Y264_L3_MAXCPU], int nthreads)
 {
+    signed char d[Y264_L3_MAXCPU];
     int ncpu = 0, ndom = 0;
     const char *fake = y264_env("Y264_L3_FAKE");
     int nfake = fake ? atoi(fake) : 0;
-    memset(d, -1, Y264_L3_MAXCPU);
+    memset(d, -1, sizeof d);
     /* -2 = in the mask, domain not yet known */
 #if defined(__linux__)
     cpu_set_t m;
@@ -488,7 +488,7 @@ static int l3_map(signed char d[Y264_L3_MAXCPU], int nthreads, int alone)
     ncpu = y264_machine_threads();
     for (int c = 0; c < ncpu && c < Y264_L3_MAXCPU; c++) d[c] = -2;
 #endif
-    if (nthreads < ncpu && !alone)
+    if (nthreads < ncpu)
         return 1;
     if (nfake >= 2) {
         if (nfake > ncpu) nfake = ncpu;
@@ -518,35 +518,6 @@ static int l3_map(signed char d[Y264_L3_MAXCPU], int nthreads, int alone)
     for (int k = 0; k < ndom; k++)
         if (cnt[k] < 2)                 /* binding to one CPU would be hard pinning */
             return 1;
-    return ndom;
-}
-
-int y264_l3_domains(signed char dom[Y264_L3_MAXCPU], int nthreads, int alone)
-{
-    signed char d[Y264_L3_MAXCPU];
-    int ndom = l3_map(d, nthreads, alone);
-    if (ndom < 2)
-        return 1;
-    int cnt[Y264_L3_MAXDOM] = {0}, ncpu = 0;
-    for (int c = 0; c < Y264_L3_MAXCPU; c++)
-        if (d[c] >= 0) { cnt[d[c]]++; ncpu++; }
-    if (nthreads < ncpu) {
-        /* narrow pool: whole domains from the current CPU's, enough for the pool */
-        int first = 0, keep[Y264_L3_MAXDOM] = {0}, n = 0, k = 0;
-#if defined(__linux__)
-        int cur = sched_getcpu();
-        if (cur >= 0 && cur < Y264_L3_MAXCPU && d[cur] >= 0)
-            first = d[cur];
-#endif
-        for (; k < ndom && n < nthreads; k++) {
-            keep[(first + k) % ndom] = 1;
-            n += cnt[(first + k) % ndom];
-        }
-        if (k == ndom)
-            return 1;
-        for (int c = 0; c < Y264_L3_MAXCPU; c++)
-            if (d[c] >= 0 && !keep[d[c]]) d[c] = -1;
-    }
     memcpy(dom, d, sizeof d);
     return ndom;
 }

@@ -152,47 +152,6 @@ static int test_home_live(int nthreads)
     return fail;
 }
 
-/* every narrower pool keeps whole domains, adjacent from some start, that just cover it */
-static int test_l3_narrow(int ncpu, int nfake)
-{
-    static signed char full[Y264_L3_MAXCPU], dom[Y264_L3_MAXCPU];
-    int cnt[Y264_L3_MAXDOM] = {0}, lo = ncpu, hi = 0;
-    y264_l3_domains(full, ncpu, 1);
-    for (int c = 0; c < Y264_L3_MAXCPU; c++)
-        if (full[c] >= 0) cnt[full[c]]++;
-    for (int k = 0; k < nfake; k++) {
-        if (cnt[k] < lo) lo = cnt[k];
-        if (cnt[k] > hi) hi = cnt[k];
-    }
-    for (int w = 2; w < ncpu; w++) {
-        if (y264_l3_domains(dom, w, 0) != 1) {
-            fprintf(stderr, "L3: narrow pool at width %d bound beside another pool\n", w);
-            return 1;
-        }
-        memset(dom, 0, sizeof dom);
-        int nd = y264_l3_domains(dom, w, 1), ok;
-        if (nd == 1) {
-            ok = ncpu - hi < w;             /* only when every domain is needed */
-        } else {
-            int keep[Y264_L3_MAXDOM] = {0}, kept = 0, nkeep = 0, first = -1;
-            ok = nd == nfake && ncpu - lo >= w;
-            for (int c = 0; c < Y264_L3_MAXCPU; c++) {
-                if (dom[c] >= 0 && dom[c] != full[c]) ok = 0;
-                if (dom[c] >= 0 && !keep[dom[c]]) { keep[dom[c]] = 1; nkeep++; }
-                kept += dom[c] >= 0;
-            }
-            for (int c = 0; c < Y264_L3_MAXCPU; c++)
-                if (full[c] >= 0 && dom[c] < 0 && keep[full[c]]) ok = 0;   /* split domain */
-            for (int k = 0; k < nfake; k++)
-                if (keep[k] && !keep[(k + nfake - 1) % nfake]) first = first < 0 ? k : nfake;
-            ok = ok && first >= 0 && first < nfake && kept >= w
-                 && kept - cnt[(first + nkeep - 1) % nfake] < w;
-        }
-        if (!ok) { fprintf(stderr, "L3 narrow pick wrong at width %d (ret %d)\n", w, nd); return 1; }
-    }
-    return 0;
-}
-
 int main(void)
 {
     static long ref[NR][NC];
@@ -212,11 +171,16 @@ int main(void)
 #endif
     if (fake && ncpu >= 2 * atoi(fake) && ncpu <= most) {
         static signed char dom[Y264_L3_MAXCPU];
-        if (y264_l3_domains(dom, most, 1) != atoi(fake)) {
+        if (y264_l3_domains(dom, most) != atoi(fake)) {
             fprintf(stderr, "Y264_L3_FAKE=%s did not split the CPUs\n", fake);
             fail = 1;
         }
-        fail |= test_l3_narrow(ncpu, atoi(fake));
+        /* narrow pools stay unbound */
+        for (int w = 2; w < ncpu; w++)
+            if (y264_l3_domains(dom, w) != 1) {
+                fprintf(stderr, "L3: narrow pool at width %d bound\n", w);
+                fail = 1;
+            }
     } else if (fake) {
         printf("note: %d CPUs, outside the %d to %d the split needs; L3 split check skipped\n",
                ncpu, 2 * atoi(fake), most);
