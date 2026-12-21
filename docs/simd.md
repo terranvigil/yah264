@@ -39,7 +39,7 @@ and Graviton4 runs NEON.
 | family | NEON | SVE | SSE4.2 | AVX2 | AVX-512 |
 |---|---|---|---|---|---|
 | pixel metrics: SAD, SAD x4, SATD, SA8D, texture AC, variance, intra 4x4 search, intra 16x16 SATD, SSD | yes | part | yes | yes | part |
-| motion compensation: luma quarter/half-pel, chroma bilinear, copy, average, weighted average, half-pel plane build | yes | | yes | yes | |
+| motion compensation: luma quarter/half-pel, chroma bilinear, copy, average, weighted average, half-pel plane build, lowres half-pel row | yes | | yes | yes | |
 | transform, quant, scan: 4x4 and 8x8 forward and inverse, batched 4x4 grid, quant, dequant, zigzag | yes | forward quant | yes | yes | |
 | intra prediction: 8x8, 16x16, chroma | yes | | yes | yes | |
 | deblock: strength, luma edges, chroma horizontal edges | yes | | yes | yes | |

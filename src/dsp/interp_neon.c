@@ -719,4 +719,33 @@ void y264_pred_avg2_neon(uint8_t *dst, int dstride, const uint8_t *s1,
     }
 }
 
+/* lowres half-pel row (interp.h); the last step steps back onto the span, so n >= 8 */
+#define LR_HP_STEP(T, ld2, rh, st)                                             \
+    do {                                                                       \
+        const int i = 2 * x;                                                   \
+        T##x2_t a = ld2(r0 + i + 1), b = ld2(r1 + i), c = ld2(r2 + i);         \
+        T##_t b2 = ld2(r1 + i + 1).val[1], c2 = ld2(r2 + i + 1).val[1];        \
+        T##_t m12o = rh(b.val[1], c.val[1]);                                   \
+        st(oh + x, rh(rh(a.val[0], b.val[1]), rh(a.val[1], b2)));              \
+        st(ov + x, rh(rh(b.val[0], c.val[0]), m12o));                          \
+        st(oc + x, rh(m12o, rh(b2, c2)));                                      \
+    } while (0)
+
+void y264_lr_hp_row_neon(uint8_t *oh, uint8_t *ov, uint8_t *oc, const uint8_t *r0,
+                         const uint8_t *r1, const uint8_t *r2, int n)
+{
+    if (n < 16) {
+        for (int x = 0; x < n; x += 8) {
+            if (x > n - 8) x = n - 8;
+            LR_HP_STEP(uint8x8, vld2_u8, vrhadd_u8, vst1_u8);
+        }
+        return;
+    }
+    for (int x = 0; x < n; x += 16) {
+        if (x > n - 16) x = n - 16;
+        LR_HP_STEP(uint8x16, vld2q_u8, vrhaddq_u8, vst1q_u8);
+    }
+}
+#undef LR_HP_STEP
+
 #endif /* __aarch64__ */

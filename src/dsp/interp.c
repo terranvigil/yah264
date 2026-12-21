@@ -790,6 +790,12 @@ void y264_lr_hp_row_c(pixel *oh, pixel *ov, pixel *oc, const pixel *r0,
 void y264_lr_hp_row(pixel *oh, pixel *ov, pixel *oc, const pixel *r0,
                     const pixel *r1, const pixel *r2, int n)
 {
+#if Y264_HAVE_NEON
+    if (y264_asm_on(Y264_ASM_MC) && n >= 8) {
+        y264_lr_hp_row_neon(oh, ov, oc, r0, r1, r2, n);
+        return;
+    }
+#endif
 #if Y264_HAVE_SSE4
     /* both kernels step back to end on the span, so they need eight columns */
     if (y264_asm_on(Y264_ASM_MC) && n >= 8) {

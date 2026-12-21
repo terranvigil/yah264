@@ -6969,8 +6969,8 @@ static void lr_hp_build(pixel *const hp[3], const pixel *src, int ss, int pw, in
         int y0 = 2 * y, y1 = y0 + 1 < ph ? y0 + 1 : ph - 1, y2 = y0 + 2 < ph ? y0 + 2 : ph - 1;
         const pixel *r0 = src + y0 * ss, *r1 = src + y1 * ss, *r2 = src + y2 * ss;
         pixel *restrict oh = hp[0] + y * lw, *restrict ov = hp[1] + y * lw, *restrict oc = hp[2] + y * lw;
-#if Y264_HAVE_SSE4 && Y264_BIT_DEPTH == 8
-        /* the x86 tiers take the clamp-free span as one dispatched row; above
+#if (Y264_HAVE_SSE4 || Y264_HAVE_NEON) && Y264_BIT_DEPTH == 8
+        /* the SIMD tiers take the clamp-free span as one dispatched row; above
          * 8 bits the tiers' own rows run below, rounding to the 8-bit scale */
         y264_lr_hp_row(oh, ov, oc, r0, r1, r2, xe);
 #else
