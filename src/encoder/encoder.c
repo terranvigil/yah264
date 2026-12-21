@@ -16761,9 +16761,14 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
             downscale(e->lowres_cur, e->lr_w, e->lr_h, src_planes[0], e->pstride[0]);
             lowres_analyse(e);
         }
-        if (e->lr_bufhp[0][0])
-            lr_hp_build(e->lr_bufhp[e->lowres_cur == e->lr_buf0 ? 0 : 1], src_planes[0], e->pstride[0],
-                        e->padded_w, e->padded_h, e->lr_w, e->lr_h);
+        if (e->lr_bufhp[0][0]) {
+            pixel *const *hp = e->lr_bufhp[e->lowres_cur == e->lr_buf0 ? 0 : 1];
+            if (lren && lren->lr_hp[0] && src_planes == lren->plane)
+                for (int k = 0; k < 3; k++)
+                    memcpy(hp[k], lren->lr_hp[k], (size_t)e->lr_w * e->lr_h * sizeof(pixel));
+            else
+                lr_hp_build(hp, src_planes[0], e->pstride[0], e->padded_w, e->padded_h, e->lr_w, e->lr_h);
+        }
     });
     int mscore = frame_motion_score(e);   /* adaptive-ME signal, this display frame */
     /* The psy-flat log's tdiff column (the calm gate it was built for was
