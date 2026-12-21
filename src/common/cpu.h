@@ -173,6 +173,21 @@ int y264_machine_threads(void);
 /* the same before the cache and the affinity cap */
 int y264_machine_threads_uncached(void);
 
+/* Ceiling on what AUTO asks for. It does not bound an explicit request: a caller
+ * who says 32 gets 32, still clamped by what the picture can keep busy.
+ *
+ * 16 by default, an owner call, and the same ceiling the wider H.264 world
+ * settles on. The reasoning is that thread scaling in a row wavefront is bounded
+ * by the picture's critical path long before it is bounded by the machine, so
+ * past a point extra workers buy wake traffic rather than throughput, and on an
+ * asymmetric machine the last few land on the slow cores and lengthen the
+ * critical path outright. A default should be the number that is safe on an
+ * unknown box, not the largest number that ever helped on a known one. */
+#define Y264_AUTO_CEILING 16
+/* Auto sizes the staircase lag for at most this many pool threads, whatever
+ * the ceiling above, so auto writes the bytes of a budget this wide. */
+#define Y264_AUTO_LAG_REF 16
+
 /* CPUs a cgroup quota allows, rounded up; 0 = unlimited or unparsable.
  * v2 takes cpu.max, v1 takes cpu.cfs_quota_us and cpu.cfs_period_us. */
 int y264_cgroup2_cpus(const char *cpu_max);

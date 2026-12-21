@@ -4335,17 +4335,6 @@ static int stair_lag_for(int height_in_mbs, int pool_threads)
  * frame_threads stays the explicit low-level width and WINS when set, because
  * the CLI's GOP workers each carry their own share and must not have it
  * recomputed from the whole-machine budget. */
-/* Ceiling on what AUTO asks for. It does not bound an explicit request: a caller
- * who says 32 gets 32, still clamped by what the picture can keep busy.
- *
- * 16 by default, an owner call, and the same ceiling the wider H.264 world
- * settles on. The reasoning is that thread scaling in a row wavefront is bounded
- * by the picture's critical path long before it is bounded by the machine, so
- * past a point extra workers buy wake traffic rather than throughput, and on an
- * asymmetric machine the last few land on the slow cores and lengthen the
- * critical path outright. A default should be the number that is safe on an
- * unknown box, not the largest number that ever helped on a known one. */
-#define Y264_AUTO_CEILING 16
 
 static int auto_threads(void)
 {
@@ -5047,6 +5036,8 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
      * encoded serial in fact. Resolved, 0 becomes the machine width and stq
      * disengages, which is what a threaded encode should do. */
     e->param.threads = resolve_threads(param);
+    if (param->threads <= 0 && param->frame_threads <= 0 && param->lag_threads == 0)
+        e->param.lag_threads = Y264_AUTO_LAG_REF;
     e->width = param->width;
     e->height = param->height;
     e->prev_anchor_poc2 = -1;   /* calloc's 0 is a real POC; "none" is -1 */
