@@ -18,11 +18,13 @@
  * here differ from the narrow ones only in what is PACKED into the register:
  *
  *   - a 16-wide row becomes one register and yields four 4x4 tiles per pass
- *     instead of two (SATD 16x16, the I16x16 costs, the psy 4x4 term);
+ *     instead of two (SATD 16x16, the I16x16 costs);
  *   - an 8x8 block becomes rows 0-3 in the low lane and rows 4-7 in the high
  *     one, so its four tiles fall out of a single pass (SATD 8x8);
  *   - an 8x8 Walsh-Hadamard runs on TWO blocks at once, one per lane, which is
- *     what the 16x16 SA8D and the psy 8x8 term are made of.
+ *     what the 16x16 SA8D is made of;
+ *   - the psy texture terms take the AVX-512 kernel's one pass, two rows
+ *     per register.
  *
  * Where a shape has no second half to offer -- a lone 4x4 SATD, a lone 8x8
  * transform -- this file calls the shared 128-bit helper rather than pretend.
@@ -248,8 +250,7 @@ static inline void had8_row256(__m256i v, __m256i *sum, __m256i *dif)
 }
 
 /* Sum of the 64 coefficient magnitudes for EACH lane's 8x8, kept apart: the
- * SA8D rounds per block and the psy term subtracts a per-quadrant DC, so the
- * two answers must not be folded together. */
+ * SA8D rounds per block, so the two answers must not be folded together. */
 static inline void had8x8_absum_pair(const __m256i d[8], int *lo, int *hi)
 {
     __m256i c[8];
@@ -298,14 +299,6 @@ static inline void load8x8_pair_diff(__m256i d[8], const uint8_t *a0,
     }
 }
 
-static inline void load8x8_pair(__m256i d[8], const uint8_t *p0,
-                                const uint8_t *p1, int stride)
-{
-    for (int i = 0; i < 8; i++)
-        d[i] = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(p0 + i * stride)),
-                          _mm_cvtepu8_epi16(y264_ld64(p1 + i * stride)));
-}
-
 int y264_sa8d_16x16_avx2(const pixel *a, int as, const pixel *b, int bs)
 {
     __m256i d[8];
@@ -320,79 +313,93 @@ int y264_sa8d_16x16_avx2(const pixel *a, int as, const pixel *b, int bs)
          + ((q2 + 2) >> 2) + ((q3 + 2) >> 2);
 }
 
-static inline int sum8x8_avx2(const uint8_t *p, int stride)
+/* ---- the psy texture terms -----------------------------------------------
+ *
+ * The AVX-512 kernel's one pass at half width. Register A_i holds rows i and
+ * i + 8, B_i rows i + 4 and i + 12, so after the 4x4 stages a quadrant's top
+ * and bottom bands sit in the same lane of A and B, and the 8x8 vertical
+ * stage is A +- B with no lane crossing. Word sums stay within the AVX-512
+ * form's bounds: eight magnitudes, or four pair-maxes, before each widen. */
+
+/* (x + y, x - y) in each word pair, low word first. */
+static inline __m256i y256_pairbfly(__m256i v)
 {
-    __m256i acc = _mm256_setzero_si256();
-    for (int y = 0; y < 8; y += 4)
-        acc = _mm256_add_epi32(acc, _mm256_sad_epu8(y256_rows4x8(p + y * stride,
-                                                                 stride),
-                                                    _mm256_setzero_si256()));
-    return y256_hsum_sad(acc);
+    const __m256i swap = _mm256_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9,
+                                          14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5,
+                                          10, 11, 8, 9, 14, 15, 12, 13);
+    return _mm256_add_epi16(_mm256_shuffle_epi8(v, swap),
+                            _mm256_sign_epi16(v, _mm256_set1_epi32((int)0xffff0001)));
 }
 
-/* ---- the psy texture terms ----------------------------------------------- */
-
-/* Four rows of sixteen as four 4x4 tiles, with the four tile DCs handed back.
- * The DCs are lanes 0 and 1 of each 128-bit half of the first hadd pair. */
-static inline __m256i tex_group16(const uint8_t *p, int stride, int dc[4])
+/* 2 max(|x|, |y|) over dword pairs within each qword, both places. */
+static inline __m256i y256_dwpairmax(__m256i v)
 {
-    __m256i d[4];
-    for (int i = 0; i < 4; i++)
-        d[i] = _mm256_cvtepu8_epi16(y264_ld128(p + i * stride));
-    {
-        __m256i t0 = _mm256_add_epi16(d[0], d[1]), t1 = _mm256_sub_epi16(d[0], d[1]);
-        __m256i t2 = _mm256_add_epi16(d[2], d[3]), t3 = _mm256_sub_epi16(d[2], d[3]);
-        __m256i o0 = _mm256_add_epi16(t0, t2), o2 = _mm256_sub_epi16(t0, t2);
-        __m256i o1 = _mm256_add_epi16(t1, t3), o3 = _mm256_sub_epi16(t1, t3);
-        __m256i h01 = _mm256_hadd_epi16(o0, o1), g01 = _mm256_hsub_epi16(o0, o1);
-        __m256i h23 = _mm256_hadd_epi16(o2, o3), g23 = _mm256_hsub_epi16(o2, o3);
-        __m256i c0 = _mm256_hadd_epi16(h01, g01);
-        __m256i a = _mm256_abs_epi16(c0);
-        __m256i b = _mm256_abs_epi16(_mm256_hsub_epi16(h01, g01));
-        __m256i c = _mm256_abs_epi16(_mm256_hadd_epi16(h23, g23));
-        __m256i e = _mm256_abs_epi16(_mm256_hsub_epi16(h23, g23));
-        __m256i s = _mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_add_epi16(c, e));
-        __m128i lo = _mm256_castsi256_si128(c0);
-        __m128i hi = _mm256_extracti128_si256(c0, 1);
-        dc[0] = (int16_t)_mm_extract_epi16(lo, 0);
-        dc[1] = (int16_t)_mm_extract_epi16(lo, 1);
-        dc[2] = (int16_t)_mm_extract_epi16(hi, 0);
-        dc[3] = (int16_t)_mm_extract_epi16(hi, 1);
-        return _mm256_madd_epi16(s, _mm256_set1_epi16(1));
-    }
+    v = _mm256_abs_epi16(v);
+    return _mm256_max_epi16(v, _mm256_shuffle_epi32(v, 0xb1));
 }
 
-static inline long tex_corr(int dc)
+/* Rows 0-3 (one per register) -> the four vertical frequencies of the
+ * horizontal pair sums or differences, per w. */
+static inline void tex_vert4(const __m256i s[4], __m256i w, __m256i c[4])
 {
-    int flat = 16 * ((dc + 8) >> 4);
-    return (long)(dc < flat ? flat - dc : dc - flat) - (long)dc;
+    __m256i r0 = _mm256_maddubs_epi16(s[0], w), r1 = _mm256_maddubs_epi16(s[1], w);
+    __m256i r2 = _mm256_maddubs_epi16(s[2], w), r3 = _mm256_maddubs_epi16(s[3], w);
+    __m256i t0 = _mm256_add_epi16(r0, r1), t1 = _mm256_sub_epi16(r0, r1);
+    __m256i t2 = _mm256_add_epi16(r2, r3), t3 = _mm256_sub_epi16(r2, r3);
+    c[0] = _mm256_add_epi16(t0, t2);
+    c[1] = _mm256_sub_epi16(t0, t2);
+    c[2] = _mm256_add_epi16(t1, t3);
+    c[3] = _mm256_sub_epi16(t1, t3);
+}
+
+/* Per dword tile DC: its distance from the nearest multiple of 16, minus
+ * itself (the C reference's flat-DC correction). */
+static inline __m256i tex_flatcorr(__m256i dc)
+{
+    __m256i flat = _mm256_and_si256(_mm256_add_epi32(dc, _mm256_set1_epi32(8)),
+                                    _mm256_set1_epi32(~15));
+    return _mm256_sub_epi32(_mm256_abs_epi32(_mm256_sub_epi32(dc, flat)), dc);
 }
 
 void y264_texture_ac48_16x16_avx2(const pixel *p, int stride, long out[2])
 {
-    __m256i a4 = _mm256_setzero_si256();
-    __m256i d[8];
-    long corr = 0, e8 = 0;
-    int q0, q1;
-
-    /* The SA8D-support term takes the two quadrants of a row band together,
-     * one per lane; the 4x4-support term takes the band's four tile rows
-     * sixteen columns at a time. */
-    for (int qy = 0; qy < 16; qy += 8) {
-        const uint8_t *q = p + qy * stride;
-        load8x8_pair(d, q, q + 8, stride);
-        had8x8_absum_pair(d, &q0, &q1);
-        e8 += (long)q0 - (long)sum8x8_avx2(q, stride)
-            + (long)q1 - (long)sum8x8_avx2(q + 8, stride);
-        for (int i = 0; i < 8; i += 4) {
-            int dc[4];
-            a4 = _mm256_add_epi32(a4, tex_group16(q + i * stride, stride, dc));
-            for (int k = 0; k < 4; k++)
-                corr += tex_corr(dc[k]);
+    const __m256i one = _mm256_set1_epi16(1);
+    __m256i sa[4], sb[4], dc;
+    __m256i a4 = _mm256_setzero_si256(), a8 = _mm256_setzero_si256();
+    for (int i = 0; i < 4; i++) {
+        sa[i] = y256_2x128(y264_ld128(p + i * stride), y264_ld128(p + (i + 8) * stride));
+        sb[i] = y256_2x128(y264_ld128(p + (i + 4) * stride),
+                           y264_ld128(p + (i + 12) * stride));
+    }
+    for (int h = 0; h < 2; h++) {
+        const __m256i w = h ? _mm256_set1_epi16((short)0xff01) : _mm256_set1_epi8(1);
+        __m256i ca[4], cb[4], m = _mm256_setzero_si256();
+        tex_vert4(sa, w, ca);
+        tex_vert4(sb, w, cb);
+        if (!h) {
+            __m256i da = _mm256_madd_epi16(ca[0], one), db = _mm256_madd_epi16(cb[0], one);
+            dc = _mm256_add_epi32(da, db);
+            a4 = _mm256_add_epi32(tex_flatcorr(da), tex_flatcorr(db));
+        }
+        for (int i = 0; i < 4; i++) {
+            ca[i] = y256_pairbfly(ca[i]);
+            cb[i] = y256_pairbfly(cb[i]);
+            m = _mm256_add_epi16(m, _mm256_add_epi16(_mm256_abs_epi16(ca[i]),
+                                                     _mm256_abs_epi16(cb[i])));
+        }
+        a4 = _mm256_add_epi32(a4, _mm256_madd_epi16(m, one));
+        {
+            __m256i u = _mm256_setzero_si256(), v = _mm256_setzero_si256();
+            for (int i = 0; i < 4; i++) {
+                u = _mm256_add_epi16(u, y256_dwpairmax(_mm256_add_epi16(ca[i], cb[i])));
+                v = _mm256_add_epi16(v, y256_dwpairmax(_mm256_sub_epi16(ca[i], cb[i])));
+            }
+            a8 = _mm256_add_epi32(a8, _mm256_add_epi32(_mm256_madd_epi16(u, one),
+                                                       _mm256_madd_epi16(v, one)));
         }
     }
-    out[0] = (long)y256_hsum32(a4) + corr;
-    out[1] = e8;
+    out[0] = (long)y256_hsum32(a4);
+    out[1] = (long)y256_hsum32(_mm256_sub_epi32(a8, dc));
 }
 
 /* ---- variance ------------------------------------------------------------ */
