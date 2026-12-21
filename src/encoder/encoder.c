@@ -906,7 +906,7 @@ static int stair_unsafe_no_prevpwait(void)
 /* The lowres intra mode set: the six directional Intra8x8 modes only where
  * motion leaves inter close to intra (see lr_hpreg_set). */
 #define LR_I10_MODE 3
-static void lr_hpreg_set(const pixel *lr, pixel *const *hp);
+static void lr_hpreg_set(yah264_encoder_t *e, const pixel *lr, pixel *const *hp);
 
 /* Single-thread quality mode (see mbcode.h stq). Y264_STQ: unset = engage
  * at wf_width==1; 0 = never (restores the pre-stq t1 encoder); 1 = force on at
@@ -6238,8 +6238,8 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             e->lr_bufhp[0][k] = malloc(lrsz_h * sizeof(pixel));
             e->lr_bufhp[1][k] = malloc(lrsz_h * sizeof(pixel));
         }
-        lr_hpreg_set(e->lowres_cur, e->lr_bufhp[0]);
-        lr_hpreg_set(e->lowres_prev, e->lr_bufhp[1]);
+        lr_hpreg_set(e, e->lowres_cur, e->lr_bufhp[0]);
+        lr_hpreg_set(e, e->lowres_prev, e->lr_bufhp[1]);
     }
     {
         size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
@@ -6312,7 +6312,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             {
                 for (int k = 0; k < 3; k++)
                     e->panchor_hp[k] = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
-                lr_hpreg_set(e->code_panchor_lr, e->panchor_hp);
+                lr_hpreg_set(e, e->code_panchor_lr, e->panchor_hp);
             }
             e->code_panchor_have = 0;
             pthread_mutex_init(&e->lrset_mx, NULL);
@@ -6339,7 +6339,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
                 e->la[i].lowres = malloc(lrsz * sizeof(pixel));
                 for (int k = 0; k < 3; k++)
                     e->la[i].lr_hp[k] = malloc(lrsz * sizeof(pixel));
-                lr_hpreg_set(e->la[i].lowres, e->la[i].lr_hp);
+                lr_hpreg_set(e, e->la[i].lowres, e->la[i].lr_hp);
                 e->la[i].d_intra = malloc(nmb * sizeof(int32_t));
                 e->la[i].hint_lr = NULL; e->la[i].hint_di = NULL; e->la[i].hint = 0;
                 for (int g = 0; g < LR_NLEGS; g++)
@@ -6349,7 +6349,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             e->la_anchor_lr = malloc(lrsz * sizeof(pixel));
             for (int k = 0; k < 3; k++)
                 e->la_anchor_hp[k] = malloc(lrsz * sizeof(pixel));
-            lr_hpreg_set(e->la_anchor_lr, e->la_anchor_hp);
+            lr_hpreg_set(e, e->la_anchor_lr, e->la_anchor_hp);
             e->la_anchor_mvx = malloc(nmb * sizeof(int16_t));
             e->la_anchor_mvy = malloc(nmb * sizeof(int16_t));
             e->la_anchor_mv_have = 0;
@@ -6399,7 +6399,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         {
             for (int k = 0; k < 3; k++)
                 e->blowres_hp[i][k] = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
-            lr_hpreg_set(e->blowres[i], e->blowres_hp[i]);
+            lr_hpreg_set(e, e->blowres[i], e->blowres_hp[i]);
         }
         e->bmbtree_off[i] = malloc((size_t)e->width_in_mbs * e->height_in_mbs);
         e->bmbtree_valid[i] = 0;
@@ -7799,7 +7799,7 @@ static int lrsub_probe(void)
 /* Every lowres phase build (mb-tree Phase A, the anchor and B pair legs)
  * takes the source half-pel planes when the reference lowres plane has them,
  * instead of interpolating the lowres plane. The planes are found by the
- * lowres plane's address in a small process-wide registry (lookahead ring
+ * lowres plane's address in a small per-encoder registry (lookahead ring
  * slots and the retained anchor; a plane with none, e.g. mb-tree's
  * re-downscaled coded frames, keeps the bilinear build). The lookahead's own
  * field-ME legs (the anchor field and the B pair legs) also try the predictor
@@ -7815,28 +7815,21 @@ static int lrsub_probe(void)
  * --threads 12, instructions retired): the half-pel planes alone -0.5% (their
  * builders run clamp-free and beat the bilinear build), the quarter-pel
  * predictor +1.2% (one more SATD per block per leg). */
-#define LR_HPREG_N 2048
-static struct { const pixel *lr; pixel *const *hp; } g_lr_hpreg[LR_HPREG_N];
-static pthread_mutex_t g_lr_hpreg_mx = PTHREAD_MUTEX_INITIALIZER;
-static void lr_hpreg_set(const pixel *lr, pixel *const *hp)
+static void lr_hpreg_set(yah264_encoder_t *e, const pixel *lr, pixel *const *hp)
 {
-    pthread_mutex_lock(&g_lr_hpreg_mx);
-    int free_i = -1;
-    for (int i = 0; i < LR_HPREG_N; i++) {
-        if (g_lr_hpreg[i].lr == lr) { free_i = i; break; }
-        if (free_i < 0 && !g_lr_hpreg[i].lr) free_i = i;
+    int n = (int)(sizeof e->hpreg / sizeof e->hpreg[0]);
+    if (e->hpreg_n == n) {              /* open registers a fixed set; a miss would change the bits */
+        fprintf(stderr, "yah264: half-pel registry full\n");
+        abort();
     }
-    if (free_i >= 0) {
-        g_lr_hpreg[free_i].hp = hp;
-        __atomic_store_n(&g_lr_hpreg[free_i].lr, hp ? lr : NULL, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_lr_hpreg_mx);
+    e->hpreg[e->hpreg_n].lr = lr;
+    e->hpreg[e->hpreg_n++].hp = hp;
 }
-static pixel *const *lr_hpreg_get(const pixel *lr)
+static pixel *const *lr_hpreg_get(const yah264_encoder_t *e, const pixel *lr)
 {
-    for (int i = 0; i < LR_HPREG_N; i++)
-        if (__atomic_load_n(&g_lr_hpreg[i].lr, __ATOMIC_ACQUIRE) == lr)
-            return g_lr_hpreg[i].hp;
+    for (int i = 0; i < e->hpreg_n; i++)
+        if (e->hpreg[i].lr == lr)
+            return e->hpreg[i].hp;
     return NULL;
 }
 
@@ -7845,16 +7838,16 @@ static pixel *const *lr_hpreg_get(const pixel *lr)
 static void lr_copy_hp(yah264_encoder_t *e, pixel *const dst[3], const pixel *src)
 {
     if (!dst[0]) return;
-    pixel *const *hp = lr_hpreg_get(src);
+    pixel *const *hp = lr_hpreg_get(e, src);
     if (hp && hp[0])
         for (int k = 0; k < 3; k++) memcpy(dst[k], hp[k], (size_t)e->lr_w * e->lr_h * sizeof(pixel));
 }
 /* Every site takes the source half-pel planes when ref has them. */
-static void build_lr_subpel(pixel *const plane[16], const pixel *ref, int lw, int lh)
+static void build_lr_subpel(const yah264_encoder_t *e, pixel *const plane[16], const pixel *ref, int lw, int lh)
 {
     IP_SCOPE_B(IP_LA_SUBPEL);
     {
-        pixel *const *hp = lr_hpreg_get(ref);
+        pixel *const *hp = lr_hpreg_get(e, ref);
         if (hp && hp[0]) { lr_phases_from_hp(plane, ref, hp, lw, lh); return; }
     }
     (void)lrsub_probe();
@@ -8115,7 +8108,7 @@ static void mbt_sub_build_one(void *ctx, int tid, int k)
     struct mbt_sub_ctx *c = ctx;
     (void)tid;
     int i = c->slots[k];
-    if (g_lrs_census > 0) g_lrs_site[0]++; build_lr_subpel(c->e->mbt_sub[i], c->e->mbt_sub_key[i], c->lw, c->lh);
+    if (g_lrs_census > 0) g_lrs_site[0]++; build_lr_subpel(c->e, c->e->mbt_sub[i], c->e->mbt_sub_key[i], c->lw, c->lh);
 }
 
 /* Key the distinct anchor lowres planes this Phase A will search, build the
@@ -8611,13 +8604,13 @@ static void mbt_pa_source(void *ctx, int tid, int s)
         int i = c->s_sub0 ? c->s_sub0[s] : -1;
         if (i >= 0)
             subpel0 = e->mbt_sub[i];
-        else      { subpel0 = mbt_ws_sub(e, tid, 0); if (g_lrs_census > 0) g_lrs_site[1]++; build_lr_subpel(subpel0, pastlr, lw, lh); }
+        else      { subpel0 = mbt_ws_sub(e, tid, 0); if (g_lrs_census > 0) g_lrs_site[1]++; build_lr_subpel(e, subpel0, pastlr, lw, lh); }
     }
     if (futlr && !q1) {
         int i = c->s_sub1 ? c->s_sub1[s] : -1;
         if (i >= 0)
             subpel1 = e->mbt_sub[i];
-        else      { subpel1 = mbt_ws_sub(e, tid, 1); if (g_lrs_census > 0) g_lrs_site[2]++; build_lr_subpel(subpel1, futlr, lw, lh); }
+        else      { subpel1 = mbt_ws_sub(e, tid, 1); if (g_lrs_census > 0) g_lrs_site[2]++; build_lr_subpel(e, subpel1, futlr, lw, lh); }
     }
 
     if (pa_t0) g_mbt_split.pa_sub_ms += tprof_ms() - pa_tc;
@@ -11334,7 +11327,7 @@ static void lowres_anchor_me(yah264_encoder_t *e, struct la_entry *en)
         } else {
             if (g_lrs_census > 0) g_lrs_site[3]++;
             lr_sub_fresh(e, 0);
-            build_lr_subpel(e->lr_subpel[0], ref, lw, lh);
+            build_lr_subpel(e, e->lr_subpel[0], ref, lw, lh);
         }
     }
     e->lr_sub1_is_anchor = 0;
@@ -11402,7 +11395,7 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
     if (stage >= 3) {
         if (g_lrs_census > 0) g_lrs_site[4]++;
         lr_sub_fresh(e, 1);
-        build_lr_subpel(e->lr_subpel[1], en->lowres, lw, lh);
+        build_lr_subpel(e, e->lr_subpel[1], en->lowres, lw, lh);
         lr_sub_publish(e, 1, en->push_idx, en->lowres);
         e->lr_sub1_is_anchor = 1;       /* en->lowres becomes la_anchor_lr below */
     }
@@ -17526,7 +17519,6 @@ void yah264_encoder_close(yah264_encoder_t *e)
     for (int w = 0; w < e->hpel_ws_n; w++) free(e->hpel_scratch_ws[w]);
     for (int i = 0; i < e->la_cap; i++) {
         for (int c = 0; c < 3; c++) plane_free(e->la[i].plane[c], pw[c], pb[c], e->pvmul);
-        lr_hpreg_set(e->la[i].lowres, NULL);
         free(e->la[i].lowres);
         for (int k = 0; k < 3; k++) free(e->la[i].lr_hp[k]);
         free(e->la[i].d_intra);
@@ -17577,9 +17569,6 @@ void yah264_encoder_close(yah264_encoder_t *e)
     ctl_free(e->ctl);
     free(e->mbqp);
     free(e->mb_tr8);
-    if (e->lr_bufhp[0][0]) { lr_hpreg_set(e->lowres_cur, NULL); lr_hpreg_set(e->lowres_prev, NULL); }
-    if (e->panchor_hp[0] && e->code_panchor_lr) lr_hpreg_set(e->code_panchor_lr, NULL);
-    for (int i = 0; i < 8; i++) if (e->blowres_hp[i][0]) lr_hpreg_set(e->blowres[i], NULL);
     for (int k = 0; k < 3; k++) {
         free(e->lr_bufhp[0][k]); free(e->lr_bufhp[1][k]); free(e->panchor_hp[k]);
         for (int i = 0; i < 8; i++) free(e->blowres_hp[i][k]);
@@ -17591,7 +17580,6 @@ void yah264_encoder_close(yah264_encoder_t *e)
     for (int g = 0; g < 2; g++)
         if (!e->lrset_init || e->lr_sub_obj[g] < 0)      /* a privately owned set */
             for (int p = 1; p < 16; p++) free(e->lr_subpel[g][p]);
-    if (e->la_anchor_lr) lr_hpreg_set(e->la_anchor_lr, NULL);
     for (int k = 0; k < 3; k++) free(e->la_anchor_hp[k]);
     for (int i = 0; i < e->lrset_n; i++)                 /* the slots point into these */
         for (int p = 1; p < 16; p++) free(e->lrset[i].pl[p]);
