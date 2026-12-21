@@ -8046,6 +8046,7 @@ struct mbt_pa_ctx {
     int   *const *pp_pmv;
     double *const *pp_psw;
     const unsigned char *need;          /* 1 = memo miss: compute this source */
+    short *pb_rows;                     /* NULL, or per source x MB row: deposit row span */
     /* per source, 1 when its stored legs are final and inside the walk's
  * window at any lead (la_legs_in_window); read by mbt_pair_seed and the
  * bleg reuse test */
@@ -8302,7 +8303,7 @@ static struct { double invq, bind, pa, pb, fin; long calls, srcs, misses;
                 _Atomic long pa_gpu2, pa_gpu1;
                 /* per-group wall (t1 only: plain doubles), setup vs block loop */
                 double pa_ms[8], pa_setup_ms, pa_ds_ms, pa_invq_ms, pa_sub_ms; long pa_n[8];
-                long sub_built, sub_hit;
+                long sub_built, sub_hit, pb_disp;
                 /* Y264_MBT_MISSWHY: the nobleg bucket split by the FIELD that
  * was missing, so "no pair legs" is attributable. nb_anchor = the ring
  * entry is an anchor (anchors never grow a B pair), nb_untyped = the
@@ -8541,7 +8542,7 @@ static long mbt_pa_hex_leg(yah264_encoder_t *e, const pixel *sb, const pixel *re
                            lowres_mvbits((mvx - pmvx) >> 2) + lowres_mvbits((mvy - pmvy) >> 2));
 }
 
-static void mbt_pa_source(void *ctx, int tid, int s)
+static void mbt_pa_source_slice(void *ctx, int tid, int s)
 {
     IP_SCOPE_B(IP_MBT_PA);
     struct mbt_pa_ctx *c = ctx;
@@ -8830,6 +8831,158 @@ static void mbt_pa_source(void *ctx, int tid, int s)
     }
 }
 
+struct mbt_pb_ctx {
+    double *prop;
+    int nmb, wmb, hmb, depfloor, bipw;
+    const int *s_self, *s_past, *s_fut, *anc_read_at;
+    long  *const *pp_pi, *const *pp_pin;
+    signed char *const *pp_plu;
+    int   *const *pp_pmv;
+    double *const *pp_psw;
+    const short *span;                  /* mbt_pb_row_span, per source */
+    int nband, s0, s1;
+};
+
+enum { MBT_PB_MIN_ROWS = 6 };
+
+static inline __attribute__((always_inline))
+void splat_prop_qp_rows(double *grid, int wmb, int hmb, int tx32, int ty32, double amt,
+                        int r0, int r1, int banded)
+{
+    int bx = tx32 >> 5, by = ty32 >> 5;
+    int dx = tx32 - bx * 32, dy = ty32 - by * 32;
+    int w0 = (32 - dx) * (32 - dy), w1 = dx * (32 - dy);
+    int w2 = (32 - dx) * dy,        w3 = dx * dy;
+    int x0 = bx     < 0 ? 0 : (bx     >= wmb ? wmb - 1 : bx);
+    int x1 = bx + 1 < 0 ? 0 : (bx + 1 >= wmb ? wmb - 1 : bx + 1);
+    int y0 = by     < 0 ? 0 : (by     >= hmb ? hmb - 1 : by);
+    int y1 = by + 1 < 0 ? 0 : (by + 1 >= hmb ? hmb - 1 : by + 1);
+    double *g0 = grid + (size_t)y0 * wmb, *g1 = grid + (size_t)y1 * wmb;
+    if (!banded || (y0 >= r0 && y0 < r1)) {
+        g0[x0] += amt * w0 / 1024.0;
+        g0[x1] += amt * w1 / 1024.0;
+    }
+    if (!banded || (y1 >= r0 && y1 < r1)) {
+        g1[x0] += amt * w2 / 1024.0;
+        g1[x1] += amt * w3 / 1024.0;
+    }
+}
+
+/* Phase B: one source's deposits into destination rows [r0, r1), scanning
+ * source rows [y0, y1). Each cell receives the same additions in the same
+ * order whatever the banding, so the bands are byte-identical to one pass. */
+static inline __attribute__((always_inline))
+void mbt_pb_source_k(const struct mbt_pb_ctx *c, int s, int y0, int y1, int r0, int r1, int banded)
+{
+    int nmb = c->nmb, wmb = c->wmb, hmb = c->hmb, depfloor = c->depfloor, bipw = c->bipw;
+    double *prop = c->prop;
+    const double *inh = c->s_self[s] >= 0 ? prop + (size_t)c->s_self[s] * nmb : NULL;
+    double *dst0 = c->s_past[s] >= 0 && c->anc_read_at[c->s_past[s]] > s ? prop + (size_t)c->s_past[s] * nmb : NULL;
+    double *dst1 = c->s_fut[s]  >= 0 && c->anc_read_at[c->s_fut[s]]  > s ? prop + (size_t)c->s_fut[s]  * nmb : NULL;
+    if (!dst0 && !dst1) return;
+    const long *pi = c->pp_pi[s], *pin = c->pp_pin[s];
+    const signed char *plu = c->pp_plu[s];
+    const int *pmv = c->pp_pmv[s];
+    const double *psw = c->pp_psw[s];
+    /* the scatter dominates, and its per-cell add order sets the bytes */
+    for (int my = y0; my < y1; my++)
+        for (int mx = 0; mx < wmb; mx++) {
+            int i = my * wmb + mx, lu = plu[i];
+            if (!lu) continue;
+            long intra = pi[i], inter = pin[i];
+            /* The deposit floor. The propagation fraction is (intra - inter) / intra,
+ * and below depfloor/256 of it this block is telling us it is nearly as dear
+ * to predict as to code, so the four bilinear accumulates it is about to pay
+ * for carry an amount that cannot survive the finish step's rounding into an
+ * 8-bit QP offset. Refusing the deposit outright is cheaper than computing it.
+ * The deposit IS the bits, so this is a quality arm, gated on the band, never
+ * a kernel. */
+            if (depfloor > 0 &&
+                (intra - inter) * 256 < (long)depfloor * intra) continue;
+            double amount = (inh ? inh[i] : 0.0) + (double)intra * psw[i];
+            double d = amount * (double)(intra - inter) / (double)intra;
+            if ((lu & 1) && dst0) {
+                double a0 = lu == 3 ? d * bipw / 64.0 : d;
+                splat_prop_qp_rows(dst0, wmb, hmb, mx * 32 + pmv[i*4+0], my * 32 + pmv[i*4+1], a0, r0, r1, banded);
+            }
+            if ((lu & 2) && dst1) {
+                double a1 = lu == 3 ? d * (64 - bipw) / 64.0 : d;
+                splat_prop_qp_rows(dst1, wmb, hmb, mx * 32 + pmv[i*4+2], my * 32 + pmv[i*4+3], a1, r0, r1, banded);
+            }
+        }
+}
+
+static void mbt_pb_source(const struct mbt_pb_ctx *c, int s, int y0, int y1, int r0, int r1)
+{
+    mbt_pb_source_k(c, s, y0, y1, r0, r1, 1);
+}
+
+static void mbt_pb_source_all(const struct mbt_pb_ctx *c, int s)
+{
+    mbt_pb_source_k(c, s, 0, c->hmb, 0, c->hmb, 0);
+}
+
+/* Sources [s0, s1)' deposits into one destination band. */
+static void mbt_pb_band(void *ctx, int tid, int b)
+{
+    (void)tid;
+    const struct mbt_pb_ctx *c = ctx;
+    int r0 = c->hmb * b / c->nband, r1 = c->hmb * (b + 1) / c->nband;
+    for (int s = c->s0; s < c->s1; s++) {
+        const short *sp = c->span + (size_t)s * c->hmb * 2;
+        for (int my = 0; my < c->hmb; my++)
+            if (sp[my*2] < r1 && sp[my*2+1] >= r0)
+                mbt_pb_source(c, s, my, my + 1, r0, r1);
+    }
+}
+
+/* One source's deposits into one destination band. Run as a wavefront of
+ * source x band: a band reads its source's accumulator at most one band
+ * away (the caller keeps band height >= reach), and the earlier sources
+ * that write those rows have finished there. */
+static void mbt_pb_cell(void *ctx, int tid, int row, int b)
+{
+    (void)tid;
+    const struct mbt_pb_ctx *c = ctx;
+    int s = c->s0 + row;
+    int r0 = c->hmb * b / c->nband, r1 = c->hmb * (b + 1) / c->nband;
+    const short *sp = c->span + (size_t)s * c->hmb * 2;
+    for (int my = 0; my < c->hmb; my++)
+        if (sp[my*2] < r1 && sp[my*2+1] >= r0)
+            mbt_pb_source(c, s, my, my + 1, r0, r1);
+}
+
+/* Rows [lo, hi] that MB row my's deposits can land in (hi < lo: none). */
+static void mbt_pb_row_span(const struct mbt_pa_ctx *c, int s, int my0, int my1)
+{
+    int wmb = c->wmb, hmb = c->hmb;
+    const signed char *plu = c->pp_plu[s];
+    const int *pmv = c->pp_pmv[s];
+    short *span = c->pb_rows + (size_t)s * hmb * 2;
+    for (int my = my0; my < my1; my++) {
+        int lo = hmb, hi = -1;
+        for (int mx = 0; mx < wmb; mx++) {
+            int i = my * wmb + mx, lu = plu[i];
+            for (int l = 0; l < 2; l++) {
+                if (!(lu & (1 << l))) continue;
+                int by = (my * 32 + pmv[i*4+1+2*l]) >> 5;
+                int y0 = by < 0 ? 0 : (by >= hmb ? hmb - 1 : by);
+                int y1 = by + 1 < 0 ? 0 : (by + 1 >= hmb ? hmb - 1 : by + 1);
+                if (y0 < lo) lo = y0;
+                if (y1 > hi) hi = y1;
+            }
+        }
+        span[my*2] = (short)lo; span[my*2+1] = (short)hi;
+    }
+}
+
+static void mbt_pa_source(void *ctx, int tid, int s)
+{
+    struct mbt_pa_ctx *c = ctx;
+    mbt_pa_source_slice(ctx, tid, s);
+    if (c->pb_rows) mbt_pb_row_span(c, s, 0, c->hmb);
+}
+
 /* whole-buffer mb-tree. Replaces
  * the per-anchor propagation with a single backward pass. At anchor F's code
  * time the display-order dependency buffer [prev_anchor, buffered B's, F, future
@@ -9047,7 +9200,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     }
 
     /* Per-source anchor topology + reference legs (prop-independent), computed
- * serially so Phase A (parallel) and Phase B (serial splat) both read them. */
+ * serially so Phase A and Phase B both read them. */
     int *s_past = malloc((size_t)ns * sizeof(int));
     int *s_fut  = malloc((size_t)ns * sizeof(int));
     int *s_self = malloc((size_t)ns * sizeof(int));
@@ -9209,6 +9362,11 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     } else if (g_lrs_census > 0) {
         g_lrs_plan[1]++;
     }
+    int wide = y264_size_class(e->param.width, e->param.height) == 3;
+    int nband = use_pool && wide ? pool_nt : 1;
+    if (nband > hmb / MBT_PB_MIN_ROWS) nband = hmb / MBT_PB_MIN_ROWS;
+    if (nband > 1 && !(pac.pb_rows = malloc((size_t)ns * hmb * 2 * sizeof(short))))
+        nband = 1;
     if (use_pool)
     {
         ntp_prof_tag("mbtree_srcA"); ntp_prio_hint();
@@ -9233,52 +9391,72 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     for (int s = 0; s < ns; s++) if (s_self[s] >= 0) anc_read_at[s_self[s]] = s;
     anc_read_at[0] = INT_MAX;
     if (refb_anc >= 0) anc_read_at[refb_anc] = INT_MAX;
-    for (int s = 0; s < ns; s++) {
-        const double *inh = s_self[s] >= 0 ? prop + (size_t)s_self[s] * nmb : NULL;
-        double *dst0 = s_past[s] >= 0 && anc_read_at[s_past[s]] > s ? prop + (size_t)s_past[s] * nmb : NULL;
-        double *dst1 = s_fut[s]  >= 0 && anc_read_at[s_fut[s]]  > s ? prop + (size_t)s_fut[s]  * nmb : NULL;
-        if (!dst0 && !dst1) continue;
-        const long *pi = pp_pi[s], *pin = pp_pin[s];
-        const signed char *plu = pp_plu[s];
-        const int *pmv = pp_pmv[s];
-        const double *psw = pp_psw[s];
-        /* DO NOT SPLIT OR VECTORISE THIS LOOP -- built twice, null twice.
-         * The per-MB `d` compute is per-element independent and CAN be hoisted
-         * / NEON'd byte-identically (a split+unroll, and an independent
-         * f64x2-fma kernel, bit-exact both tiers) -- and both measure EXACT
-         * NULL against their controls, because the compute is 7-9% of the
-         * stage and the other ~90% is the scatter, whose accumulation order is
-         * the bits and whose border clamp aliases two of the four bilinear
-         * targets onto one cell. Phase B's serial 4% of the t12 wall is the
-         * SCATTER, and collecting it means changing the deposit, which changes
-         * the offsets -- a quality arm, not a kernel. */
-        for (int my = 0; my < hmb; my++)
-            for (int mx = 0; mx < wmb; mx++) {
-                int i = my * wmb + mx, lu = plu[i];
-                if (!lu) continue;
-                long intra = pi[i], inter = pin[i];
-                /* HD parity stage 3, candidate 3: the deposit floor. The
- * propagation fraction is (intra - inter) / intra, and below depfloor/256 of
- * it this block is telling us it is nearly as dear to predict as to code, so
- * the four bilinear accumulates it is about to pay for carry an amount that
- * cannot survive the finish step's rounding into an 8-bit QP offset. Refusing
- * the deposit outright is cheaper than computing it, and the comment above
- * this loop is the standing warning about what it is: the deposit IS the bits,
- * so this is a quality arm, gated on the band, never a kernel. */
-                if (depfloor > 0 &&
-                    (intra - inter) * 256 < (long)depfloor * intra) continue;
-                double amount = (inh ? inh[i] : 0.0) + (double)intra * psw[i];
-                double d = amount * (double)(intra - inter) / (double)intra;
-                if ((lu & 1) && dst0) {
-                    double a0 = lu == 3 ? d * bipw / 64.0 : d;
-                    splat_prop_qp(dst0, wmb, hmb, mx * 32 + pmv[i*4+0], my * 32 + pmv[i*4+1], a0);
+    struct mbt_pb_ctx pbc = {
+        .prop = prop, .nmb = nmb, .wmb = wmb, .hmb = hmb,
+        .depfloor = depfloor, .bipw = bipw,
+        .s_self = s_self, .s_past = s_past, .s_fut = s_fut, .anc_read_at = anc_read_at,
+        .pp_pi = pp_pi, .pp_pin = pp_pin, .pp_plu = pp_plu, .pp_pmv = pp_pmv, .pp_psw = pp_psw,
+    };
+    if (nband > 1) {
+        int reach[MAXS];
+        for (int s = 0; s < ns; s++) {
+            const short *sp = pac.pb_rows + (size_t)s * hmb * 2;
+            int r = 0;
+            for (int my = 0; my < hmb; my++)
+                if (sp[my*2] <= sp[my*2+1]) {
+                    if (my - sp[my*2] > r) r = my - sp[my*2];
+                    if (sp[my*2+1] - my > r) r = sp[my*2+1] - my;
                 }
-                if ((lu & 2) && dst1) {
-                    double a1 = lu == 3 ? d * (64 - bipw) / 64.0 : d;
-                    splat_prop_qp(dst1, wmb, hmb, mx * 32 + pmv[i*4+2], my * 32 + pmv[i*4+3], a1);
-                }
+            reach[s] = r;
+        }
+        pbc.span = pac.pb_rows;
+        /* a dispatch never reads an accumulator a later source in it writes */
+        for (int s0 = 0; s0 < ns; ) {
+            unsigned char rd[MAXA] = { 0 };
+            int s1 = s0, rmax = MBT_PB_MIN_ROWS;
+            for (; s1 < ns; s1++) {
+                int w0 = s_past[s1] >= 0 && anc_read_at[s_past[s1]] > s1 ? s_past[s1] : -1;
+                int w1 = s_fut[s1]  >= 0 && anc_read_at[s_fut[s1]]  > s1 ? s_fut[s1]  : -1;
+                if (s1 > s0 && ((w0 >= 0 && rd[w0]) || (w1 >= 0 && rd[w1])))
+                    break;
+                if (s_self[s1] >= 0) rd[s_self[s1]] = 1;
+                if (reach[s1] > rmax) rmax = reach[s1];
             }
-    }
+            /* sources reading an accumulator written earlier in the dispatch */
+            int cut[MAXS], ncut = 0;
+            unsigned char wr[MAXA] = { 0 };
+            for (int s = s0; s < s1; s++) {
+                if (s > s0 && s_self[s] >= 0 && wr[s_self[s]]) {
+                    cut[ncut++] = s;
+                    memset(wr, 0, sizeof wr);
+                }
+                if (s_past[s] >= 0 && anc_read_at[s_past[s]] > s) wr[s_past[s]] = 1;
+                if (s_fut[s]  >= 0 && anc_read_at[s_fut[s]]  > s) wr[s_fut[s]]  = 1;
+            }
+            cut[ncut] = s1;
+            int nb = nband < hmb / rmax ? nband : hmb / rmax;
+            if (nb > 1 && s1 - s0 >= 2 * (ncut + 1)) {
+                /* mostly independent sources: whole bands, one dispatch per cut */
+                pbc.nband = nband;
+                for (int k = 0, a0 = s0; k <= ncut; a0 = cut[k++]) {
+                    if (split_on) g_mbt_split.pb_disp++;
+                    pbc.s0 = a0; pbc.s1 = cut[k];
+                    ntp_prof_tag("mbtree_srcB"); ntp_prio_hint();
+                    ntp_parallel_for(e->pool, nband, mbt_pb_band, &pbc);
+                }
+            } else if (nb > 1) {
+                /* a chain: pipeline it */
+                if (split_on) g_mbt_split.pb_disp++;
+                pbc.s0 = s0; pbc.nband = nb;
+                ntp_prof_tag("mbtree_srcB"); ntp_prio_hint();
+                ntp_wavefront(e->pool, s1 - s0, nb, NULL, mbt_pb_cell, &pbc);
+            } else
+                for (int s = s0; s < s1; s++) mbt_pb_source_all(&pbc, s);
+            s0 = s1;
+        }
+    } else
+        for (int s = 0; s < ns; s++) mbt_pb_source_all(&pbc, s);
+    free(pac.pb_rows);
     /* --- Y264_DIRECT_LRVOTE: does the LOOKAHEAD already know which B direct mode
  * this content wants? -------------------------------------------------------
  *
@@ -17399,10 +17577,10 @@ void yah264_encoder_close(yah264_encoder_t *e)
     }
     if (mbt_split_env())
         fprintf(stderr, "[mbt_split] %ld calls, %ld srcs (%ld miss) | invq %.1f "
-                "bind %.1f phaseA %.1f phaseB %.1f finish %.1f ms\n",
+                "bind %.1f phaseA %.1f phaseB %.1f (%ld band dispatches) finish %.1f ms\n",
                 g_mbt_split.calls, g_mbt_split.srcs, g_mbt_split.misses,
                 g_mbt_split.invq, g_mbt_split.bind, g_mbt_split.pa,
-                g_mbt_split.pb, g_mbt_split.fin);
+                g_mbt_split.pb, g_mbt_split.pb_disp, g_mbt_split.fin);
     if (mbt_split_env())
     {
         fprintf(stderr, "[mbt_warm] %ld passes, %ld srcs seen, %ld computed\n",
