@@ -5,7 +5,7 @@ description: Which processors and instruction sets yah264 is tuned for today, wh
 
 # Architectures
 
-yah264 is at parity with x264 on Apple silicon. On rented AMD and Graviton4
+yah264 is at parity with x264 on Apple silicon. On rented AMD, Intel and Graviton4
 servers it's faster than x264 at 1 to 16 vCPUs. This page lists what runs
 where and where an encoder's speed comes from.
 
@@ -83,11 +83,12 @@ hence matching instruction counts:
 The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
 In the parity rows at the same file size, yah264 beats x264 at 1 to 16
-vCPUs on the AMD and Graviton4 machines. With auto threads on the whole
-32-vCPU machine it loses on AMD and wins on Intel and Graviton4, as the
-[results page](results.md#by-processor) shows. Against Graviton4's own wall
-time, AMD trails at 8 and 16 vCPUs. With only AVX2 it is about level with
-Graviton4 at 1 vCPU.
+vCPUs on the AMD, Intel and Graviton4 machines, with AVX-512 or only AVX2.
+With auto threads on the whole 32-vCPU machine it loses on AMD and wins on
+Intel and Graviton4, as the [results page](results.md#by-processor) shows.
+Against Graviton4's own wall time, AMD trails at 8 and 16 vCPUs. With only
+AVX2 it matches Graviton4 at 1 and 2 vCPUs. Judged per physical core, Intel
+runs faster than Graviton4 at 1 to 8 cores.
 
 **AVX-512** is in every x86-64 build (`-Davx512=false` leaves it out) and runs
 only on chips that report it. Some chips lower the clock while it runs, which

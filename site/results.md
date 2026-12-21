@@ -131,27 +131,30 @@ the other 16. See [architectures](architectures.md) for the tiers.
 |---|--:|--:|--:|--:|
 | goal 1, C, one thread | 0.46-0.73 | 0.60 | 0.61 | 0.57 |
 | goal 2, C, all cores | 0.48-0.73 | 0.56 | 0.59 | 0.48 |
-| goal 3, SIMD, all cores | 0.52-0.78 | 0.79 | not measured | 0.55 |
+| goal 3, SIMD, all cores | 0.52-0.78 | 0.78 | 0.78 | 0.54 |
 
 The same machines with SIMD on at each vCPU count, and with auto threads on
-the whole machine:
+the whole machine. The AVX2 columns are a build without the AVX-512 tier.
+The Xeon ran on an m7i, which has the same chip as a c7i, because no c7i
+spot capacity was free.
 
-| vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
-|---|--:|--:|--:|
-| 1 | 0.74 | not measured | 0.62 |
-| 2 | 0.74 | not measured | 0.61 |
-| 4 | 0.68 | not measured | 0.53 |
-| 8 | 0.67 | not measured | 0.51 |
-| 16 | 0.79 | not measured | 0.55 |
-| whole machine, auto | 1.06 | 0.97 | 0.66 |
+| vCPUs | AMD EPYC 9R14, AVX-512 | AMD EPYC 9R14, AVX2 | Intel Xeon 8488C, AVX-512 | Intel Xeon 8488C, AVX2 | AWS Graviton4 |
+|---|--:|--:|--:|--:|--:|
+| 1 | 0.74 | 0.75 | 0.77 | 0.79 | 0.61 |
+| 2 | 0.74 | 0.75 | 0.80 | 0.81 | 0.60 |
+| 4 | 0.67 | 0.68 | 0.76 | 0.77 | 0.52 |
+| 8 | 0.67 | 0.68 | 0.74 | 0.75 | 0.50 |
+| 16 | 0.78 | 0.79 | 0.78 | 0.79 | 0.54 |
+| whole machine, auto | 1.03 | 1.04 | 0.97 | 0.97 | 0.65 |
 
-yah264 wins every measured 1 to 16 vCPU cell on every clip. At one thread its
+yah264 wins every 1 to 16 vCPU cell on every clip. At one thread its
 bitstream is the same on all three machines. The ratio is worse on x86 because x264's x86 build
 has hand-written assembly for entropy cost, trellis and motion search, which
 run as C in its arm64 build. Neoverse-V2 also runs yah264 at more
 instructions per cycle than the x86 chips do. yah264 on the EPYC runs faster
-than on Graviton4 at 1 to 4 vCPUs and slower at 8 and 16. With the tier capped
-at AVX2 it is about level with Graviton4 at 1 vCPU, and it still beats x264.
+than on Graviton4 at 1 to 4 vCPUs and slower at 8 and 16. With only AVX2 it
+matches Graviton4 at 1 and 2 vCPUs, and it still beats x264. Judged per
+physical core, the Xeon runs faster than Graviton4 at 1 to 8 cores.
 The [threading notes](https://github.com/terranvigil/yah264/blob/main/docs/threading.md#cloud-machines)
 have both comparisons.
 
@@ -159,9 +162,10 @@ Both encoders' plain C was built with gcc. In a separate Graviton4 check,
 x264's clang build ran 12% to 18% faster on three cells, so goals 1 and 2 may
 flatter yah264 by about that much.
 
-The whole-machine row loses on the EPYC and wins on the Xeon and
-Graviton4. Auto runs up to 24 threads with the bytes of 16. x264 runs
-up to 48 on these machines, and more threads cost x264 some compression, as the
+The whole-machine row loses on the EPYC by 3% and wins on the Xeon and
+Graviton4. Against Graviton4's whole machine, the EPYC takes 1.28 of its
+time and the Xeon, with 16 cores against 32, takes 1.56. Auto runs up to
+24 threads with the bytes of 16. x264 runs up to 48 on these machines, and more threads cost x264 some compression, as the
 [threading notes](https://github.com/terranvigil/yah264/blob/main/docs/threading.md#thread-count-and-quality)
 show. The EPYC trails Graviton4 at 8 and 16 vCPUs because mb-tree is serial
 below 2160p and runs slower there. At 16 vCPUs the threads also span two L3 caches. The plan
