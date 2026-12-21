@@ -107,7 +107,7 @@ written, so when the two rows run in different groups those cells move
 between caches. On an EPYC 9R14 with 8 cores per L3, 8 threads split over two
 groups used about as much CPU time as 16 threads.
 
-When the creating thread's CPU mask spans two or more L3 domains, the pool does two
+When the creating thread's CPU mask spans two or more L3 domains, the pool does three
 things:
 
 - It binds each worker to the CPUs of one domain. Workers go to domains in
@@ -116,6 +116,10 @@ things:
   both when a worker picks its next row and when a new row wakes an idle
   worker. This is a preference only: no worker sleeps while a row is
   ready, whatever its domain.
+- The lookahead's and MB-tree's pool jobs prefer one home domain, the last
+  worker's, and the lookahead and MB-tree threads are bound to it, even
+  without the bind bit, so the lowres planes stay in one L3. A worker
+  outside the home takes such a job only when nothing else is ready.
 
 `y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
 keeps only the CPUs in the affinity mask. A container limited to part of a
@@ -392,9 +396,12 @@ compensation.
   limit and can turn a thread-count reading upside down.
 - **`Y264_L3_SCHED` and `Y264_L3_FAKE` test the cache-domain scheduling** in
   dev_knobs builds. `Y264_L3_SCHED` is 0 for off, 1 to bind only, 2 to
-  steer rows only and 3 for both. `Y264_L3_FAKE=N` splits the mask into N
-  domains, which lets a machine with one L3 run the code. `Y264_NTP_PROF=1`
-  prints how many row claims follow a row from another domain.
+  steer rows only and 3 for both; adding 4 to a steering value homes the
+  lookahead's and MB-tree's jobs, and 7, all three, is the default.
+  `Y264_L3_FAKE=N` splits the mask into N domains, which lets a machine
+  with one L3 run the code. `Y264_NTP_PROF=1` prints how many row claims
+  follow a row from another domain, and how many home-job claims ran
+  outside the home.
 - Daytime speed work is judged by instruction counts and CPU-seconds
   (`scripts/instr-ratio.sh`). `scripts/stress_threads.py` and
   `scripts/tsan_catch.sh` are the hang and race gates.

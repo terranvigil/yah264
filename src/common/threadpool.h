@@ -118,6 +118,14 @@ void ntp_prof_tag(const char *tag);
  * Scheduling-only: WHO runs a cell never reaches the bitstream. */
 void ntp_prio_hint(void);
 
+/* ntp_prio_hint plus an L3 home: with Y264_L3_SCHED bits 1 and 2, every
+ * unit of the next job prefers one fixed cache domain, so jobs sharing data
+ * stay in one L3. Workers elsewhere take it only when nothing else is
+ * ready. Scheduling-only. */
+void ntp_home_hint(void);
+/* Bind the calling thread to the home domain's CPUs (Linux; no-op unless homing is on). */
+void ntp_pool_home_bind(ntp_pool_t *p);
+
 /*
  * Deterministic dynamic parallel-for over [0, n). `for_fn(ctx, thread_idx, i)` is
  * invoked exactly once per index i, on some worker, in NO guaranteed order and with

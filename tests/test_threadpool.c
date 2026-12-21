@@ -106,6 +106,43 @@ static int test_bg(void)
     return fail;
 }
 
+/* A home-hinted job must run even when only a worker outside its home is
+ * free: all others sit in units that wait for that job. A hang fails. */
+struct hold { ntp_pool_t *p; int n; _Atomic int in, go; };
+static void hold_unit(void *ctx, int t, int i)
+{
+    struct hold *h = ctx;
+    (void)t; (void)i;
+    atomic_fetch_add(&h->in, 1);
+    while (!atomic_load(&h->go)) {}
+}
+static void hold_all(void *arg)
+{
+    struct hold *h = arg;
+    ntp_parallel_for(h->p, h->n, hold_unit, h);
+}
+static void release_unit(void *ctx, int t, int i)
+{
+    (void)t; (void)i;
+    atomic_store(&((struct hold *)ctx)->go, 1);
+}
+static int test_home_live(int nthreads)
+{
+    ntp_pool_t *p = ntp_pool_create(nthreads);
+    ntp_bg_t *b = ntp_bg_create();
+    for (int k = 0; k < 100; k++) {
+        struct hold h = { .p = p, .n = nthreads - 1 };
+        ntp_bg_submit(b, hold_all, &h);
+        while (atomic_load(&h.in) < h.n) {}
+        ntp_home_hint();
+        ntp_parallel_for(p, 1, release_unit, &h);
+        ntp_bg_sync(b);
+    }
+    ntp_bg_destroy(b);
+    ntp_pool_destroy(p);
+    return 0;
+}
+
 /* every narrower pool keeps whole domains, adjacent from some start, that just cover it */
 static int test_l3_narrow(int ncpu, int nfake)
 {
@@ -200,6 +237,8 @@ int main(void)
     ntp_pool_destroy(p);
 
     fail |= test_bg();
+    if (ncpu >= 2)
+        fail |= test_home_live(ncpu < most ? ncpu : most);
 
     printf(fail ? "test_threadpool: FAIL\n" : "test_threadpool: OK\n");
     return fail ? 1 : skipped ? 77 : 0;      /* 77: meson skip */

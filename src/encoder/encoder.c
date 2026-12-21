@@ -7405,7 +7405,7 @@ static void lowres_analyse(yah264_encoder_t *e)
 {
     if (!e->la_inline &&
         e->pool && ntp_pool_nthreads(e->pool) > 1 && e->height_in_mbs > 1) {
-        ntp_prof_tag("lowres_analyse"); ntp_prio_hint();
+        ntp_prof_tag("lowres_analyse"); ntp_home_hint();
         ntp_parallel_for(e->pool, e->height_in_mbs, lowres_row_task, e);
         return;
     }
@@ -8233,7 +8233,7 @@ partial:
     if (nfresh > 0) {
         struct mbt_sub_ctx c = { e, e->lr_w, e->lr_h, fresh };
         if (e->pool && ntp_pool_nthreads(e->pool) > 1 && nfresh > 1) {
-            ntp_prof_tag("mbtree_subpel"); ntp_prio_hint();
+            ntp_prof_tag("mbtree_subpel"); ntp_home_hint();
             ntp_parallel_for(e->pool, nfresh, mbt_sub_build_one, &c);
         } else
             for (int i = 0; i < nfresh; i++) mbt_sub_build_one(&c, 0, i);
@@ -9516,7 +9516,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     if (pst) {
         for (int s = 0; s < ns; s++) atomic_init(&pa_state[s], 1);
         pac.pst = pst; pac.pa_state = pa_state; pac.pa_items = pa_items;
-        ntp_prof_tag("mbtree_srcA"); ntp_prio_hint();
+        ntp_prof_tag("mbtree_srcA"); ntp_home_hint();
         ntp_parallel_for(e->pool, ns, mbt_pa_split_setup, &pac);
         int nitems = 0, nwf = 0;
         ntp_wf_spec_t wfs[MAXS];
@@ -9544,12 +9544,12 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
             for (int s = 0; s < ns; s++)
                 if (need[s]) { if (atomic_load(&pa_state[s]) == 2) g_mbt_split.pa_whole++; else g_mbt_split.pa_rowsplit++; }
         if (nwf) {
-            ntp_prof_tag("mbtree_srcAwf"); ntp_prio_hint();
+            ntp_prof_tag("mbtree_srcAwf"); ntp_home_hint();
             ntp_wavefront_batch(e->pool, nwf, wfs);
             for (int k = 0; k < nwf; k++) { free(wfc[k].rowmv); free(wfc[k].lp); }
         }
         if (nitems) {
-            ntp_prof_tag("mbtree_srcArows"); ntp_prio_hint();
+            ntp_prof_tag("mbtree_srcArows"); ntp_home_hint();
             ntp_parallel_for(e->pool, nitems, mbt_pa_split_rows, &pac);
         }
         for (int s = 0; s < ns; s++)
@@ -9562,7 +9562,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
             }
     } else if (use_pool)
     {
-        ntp_prof_tag("mbtree_srcA"); ntp_prio_hint();
+        ntp_prof_tag("mbtree_srcA"); ntp_home_hint();
         ntp_parallel_for(e->pool, ns, mbt_pa_source, &pac);
     }
     else
@@ -9635,14 +9635,14 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
                 for (int k = 0, a0 = s0; k <= ncut; a0 = cut[k++]) {
                     if (split_on) g_mbt_split.pb_disp++;
                     pbc.s0 = a0; pbc.s1 = cut[k];
-                    ntp_prof_tag("mbtree_srcB"); ntp_prio_hint();
+                    ntp_prof_tag("mbtree_srcB"); ntp_home_hint();
                     ntp_parallel_for(e->pool, nband, mbt_pb_band, &pbc);
                 }
             } else if (nb > 1) {
                 /* a chain: pipeline it */
                 if (split_on) g_mbt_split.pb_disp++;
                 pbc.s0 = s0; pbc.nband = nb;
-                ntp_prof_tag("mbtree_srcB"); ntp_prio_hint();
+                ntp_prof_tag("mbtree_srcB"); ntp_home_hint();
                 ntp_wavefront(e->pool, s1 - s0, nb, NULL, mbt_pb_cell, &pbc);
             } else
                 for (int s = s0; s < s1; s++) mbt_pb_source_all(&pbc, s);
@@ -10391,7 +10391,7 @@ static void mbt_warm_window(yah264_encoder_t *e, int head, int navail,
             g_lrs_plan[1]++;
         }
         if (pool_nt > 1 && mbt_ensure_ws(e, pool_nt)) {
-            ntp_prof_tag("mbtree_warm"); ntp_prio_hint();
+            ntp_prof_tag("mbtree_warm"); ntp_home_hint();
             ntp_parallel_for(e->pool, ns, mbt_pa_source, &pac);
         } else if (mbt_ensure_ws(e, 1)) {
             for (int s = 0; s < ns; s++) mbt_pa_source(&pac, 0, s);
@@ -10408,6 +10408,7 @@ static void mbt_pre_main(void *arg)
 {
     yah264_encoder_t *e = arg;
     struct mbt_pre *mp = e->mbtp;
+    ntp_pool_home_bind(e->pool);
     pthread_mutex_lock(&mp->mx);
     for (;;) {
         while (!mp->exit && !(mp->req && !mp->done))
@@ -11508,7 +11509,7 @@ static void lowres_field_me(yah264_encoder_t *e, const pixel *cur,
                                       colsf256, colsub, mvlambda, price, leg,
                                       &fc, &sp);
     if (pooled) {
-        ntp_prof_tag("lookahead_fme"); ntp_prio_hint();
+        ntp_prof_tag("lookahead_fme"); ntp_home_hint();
         ntp_wavefront_batch(e->pool, 1, &sp);
         return;
     }
@@ -11800,7 +11801,7 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
         if (d0 <= 0 || d1 <= 0 || d0 + d1 != D) break;   /* stale-slot guard */
         int sf0 = (d0 * 256 + D / 2) / D;
         if (ns + 2 > 16) {                       /* flush a full batch (bf > 7) */
-            ntp_prof_tag("lookahead_fme"); ntp_prio_hint();
+            ntp_prof_tag("lookahead_fme"); ntp_home_hint();
             ntp_wavefront_batch(e->pool, ns, sps);
             ns = 0;
         }
@@ -11827,7 +11828,7 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
         if (npend < 16) pend[npend++] = bn;
     }
     if (ns) {
-        ntp_prof_tag("lookahead_fme"); ntp_prio_hint();
+        ntp_prof_tag("lookahead_fme"); ntp_home_hint();
         ntp_wavefront_batch(e->pool, ns, sps);
     }
     for (int j = 0; j < npend; j++)
@@ -12251,7 +12252,7 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
         psum = ntp_pool_slot(e->pool, 5, (size_t)hmb * 2 * sizeof(long));
     if (psum) {
         lc.ic = psum; lc.pc = psum + hmb;
-        ntp_prof_tag("lookahead_lr"); ntp_prio_hint();
+        ntp_prof_tag("lookahead_lr"); ntp_home_hint();
         ntp_parallel_for(e->pool, hmb, la_lr_row_task, &lc);
         for (int my = 0; my < hmb; my++) { ic += lc.ic[my]; pc += lc.pc[my]; }
     } else {
@@ -12307,6 +12308,7 @@ static void la_th_main(void *arg)
     yah264_encoder_t *e = arg;
     struct la_thread *lt = e->la_th;
     s_la_chain_tls = 1;
+    ntp_pool_home_bind(e->pool);
     pthread_mutex_lock(&lt->mx);
     for (;;) {
         while (!lt->exit && lt->done == lt->pushed)
