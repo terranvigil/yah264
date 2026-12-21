@@ -115,11 +115,18 @@ things:
 `y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
 keeps only the CPUs in the affinity mask. A container limited to part of a
 domain uses that part. It does nothing with one domain, on systems without
-sysfs, when a domain holds only one CPU of the mask (binding would pin a
-worker to that CPU), or when the pool is narrower than the mask. The last
-case covers GOP-parallel workers, whose small pools would otherwise all bind
-to the first domains. Output doesn't change, because the domain only decides
-which worker runs a row.
+sysfs, or when a domain holds only one CPU of the mask (binding would pin a
+worker to that CPU). A pool narrower than the mask, such as auto threads on a
+whole machine or a container held back only by a CPU quota, binds only when
+it opens as the only live pool of the library, and stays bound until it
+closes. It keeps the whole domains that cover its width, starting at the
+domain of the CPU the creating thread runs on, and leaves the rest of the mask
+alone. A narrow pool that would need every domain, or that opens while another
+pool is live, binds nothing, so at most one narrow pool is bound at a time.
+Most GOP-parallel workers open beside a sibling and don't bind; one that opens
+alone, such as the first, does. The 8-bit and 10-bit libraries count their
+pools separately. Output doesn't change, because the domain only
+decides which worker runs a row.
 
 ### Frames overlapping inside a GOP
 

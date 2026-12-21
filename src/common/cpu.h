@@ -180,12 +180,18 @@ int y264_cgroup1_cpus(const char *cfs_quota, const char *cfs_period);
 
 /* L3 cache domains of the CPUs this process may run on, for a pool of
  * `nthreads` workers. dom[cpu] gets the domain index, or -1 for a CPU outside
- * the affinity mask. Returns the domain count, or 1 (dom untouched) when
- * there is only one domain, a domain would hold fewer than 2 CPUs, the
- * platform can't say, or the pool is smaller than the mask. Y264_L3_FAKE=N splits the mask into N domains for testing. */
+ * the affinity mask. A pool narrower than the mask binds only when `alone`
+ * (no other pool of this library is live as it opens): it then keeps only the whole
+ * domains that cover it, starting at the domain of the CPU the caller runs
+ * on, and the other domains' CPUs get -1. Several narrow pools (GOP workers,
+ * several encoders) would otherwise stack on one domain. Returns the mask's
+ * domain count, or 1 (dom untouched) when there is only one domain, a domain
+ * would hold fewer than 2 CPUs, the platform can't say, or the pool is
+ * narrower than the mask and not alone or needs every domain.
+ * Y264_L3_FAKE=N splits the mask into N domains for testing. */
 #define Y264_L3_MAXCPU 1024
 #define Y264_L3_MAXDOM 127
-int y264_l3_domains(signed char dom[Y264_L3_MAXCPU], int nthreads);
+int y264_l3_domains(signed char dom[Y264_L3_MAXCPU], int nthreads, int alone);
 
 extern uint32_t y264_asm_off_;
 

@@ -356,7 +356,7 @@ struct ntp_pool {
 
     /* L3 domains (ndom > 1 only with several in the mask, see l3_setup).
      * Scheduling only: they decide which worker runs a row, never what it reads. */
-    int              ndom, l3_bind, l3_steer;
+    int              ndom, l3_bind, l3_steer, l3_counted;
     signed char     *wdom;                    /* [nthreads] */
     signed char      cpu_dom[Y264_L3_MAXCPU];
 
@@ -1087,8 +1087,10 @@ static void *worker_main(void *arg)
 }
 
 /* Y264_L3_SCHED: 0 off, 1 bind workers to their L3 domain, 2 steer rows
- * by domain, 3 both. Worker i takes the domain of the i-th CPU of the
- * mask in domain order, scaled to the pool. */
+ * by domain, 3 both. Worker i takes the domain of the i-th kept CPU in
+ * domain order, scaled to the pool. */
+static _Atomic int l3_live;                  /* live pools counted by l3_setup */
+
 static void l3_setup(struct ntp_pool *p)
 {
     static _Atomic int mode = -1;
@@ -1101,7 +1103,9 @@ static void l3_setup(struct ntp_pool *p)
     p->ndom = 1;
     if (!m || p->nthreads < 2)
         return;
-    int nd = y264_l3_domains(p->cpu_dom, p->nthreads);
+    p->l3_counted = 1;
+    int alone = atomic_fetch_add(&l3_live, 1) == 0;
+    int nd = y264_l3_domains(p->cpu_dom, p->nthreads, alone);
     if (nd < 2)
         return;
     int cnt[Y264_L3_MAXDOM] = {0}, ncpu = 0;
@@ -1168,7 +1172,9 @@ ntp_pool_t *ntp_pool_create(int nthreads)
             for (int k = 0; k < NTP_CV_SLOTS; k++) pthread_cond_destroy(&p->prog_cv[k]);
             for (int k = 0; k < NTP_MAX_JOBS; k++) pthread_cond_destroy(&p->job[k].done_cv);
             free(p->threads); free(p->worker_cv); free(p->idle_stack);
-            free(p->in_stack); free(p->wprof); free(p->wdom); free(p);
+            free(p->in_stack); free(p->wprof); free(p->wdom);
+            if (p->l3_counted) atomic_fetch_sub(&l3_live, 1);
+            free(p);
             return NULL;
         }
     }
@@ -1430,6 +1436,7 @@ void ntp_pool_destroy(ntp_pool_t *p)
     free(p->idle_stack);
     free(p->in_stack);
     free(p->wdom);
+    if (p->l3_counted) atomic_fetch_sub(&l3_live, 1);
     free(p);
 }
 

@@ -55,8 +55,10 @@ if get_option('dev_knobs')
     'test_aqdc.c',
     dependencies : yah264_dep)
   test('aqdc', test_aqdc, timeout : test_timeout_floor)
-  # splits only on 4 to 64 CPUs (Linux CI, not the 3-CPU macOS runner)
+  # each splits only on 2N to 64 CPUs and skips elsewhere (the 3-CPU macOS runner)
   test('threadpool_l3', test_threadpool, env : ['Y264_L3_FAKE=2'],
+       timeout : test_timeout_floor)
+  test('threadpool_l3_4', test_threadpool, env : ['Y264_L3_FAKE=4'],
        timeout : test_timeout_floor)
 endif
 
