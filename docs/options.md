@@ -1238,7 +1238,8 @@ cost on threaded encodes.
 
 | Option | Argument | Default | What it does |
 | --- | --- | --- | --- |
-| `--threads` | N or `auto` | 0 = auto: online cores (on Linux capped by affinity and cgroup quota), at most 16 | Total thread budget, split across GOP workers and in-frame wavefront threads. |
+| `--threads` | N or `auto` | 0 = auto: online cores (on Linux capped by affinity and cgroup quota), at most 24 | Total thread budget, split across GOP workers and in-frame wavefront threads. Auto above 16 writes the bytes of 16 threads (see `--lag-threads`). One-pass `--bitrate` and two-pass with a VBV stay at 16 under auto. |
+| `--lag-threads` | N | 0 = the pool's width | Size the staircase's vertical motion clamp as if the wavefront pool were at most N threads wide. The pool keeps every thread. The clamp is the input to the bits that depends on the pool width. It applies to each encoder's own pool, so with several GOP workers it caps each worker's share, not the whole `--threads` budget (see [threading](threading.md#frames-overlapping-inside-a-gop)). Auto above 16 threads sets it per GOP to the share a 16-thread budget would give. |
 | `--max-memory` | MiB | half of physical RAM | Memory budget for the threaded encode. When the GOP workers wouldn't fit, fewer run at once, each with a wider wavefront. See [Memory](#memory-the-parallel-path-streams-through-a-bounded-window). |
 | `--sync-lookahead` | frames or `auto` | auto | Input frames buffered so the lookahead runs ahead on its own thread. `0` disables. A negative count is refused. |
 
@@ -1405,7 +1406,7 @@ From a file, the frame count and GOP table are known up front and every frame
 is one seek away. The reader keeps each GOP in flight at most 16 frames ahead
 of its worker, plus the first 16 frames of the next GOP to be handed out. The
 store is `(GOPs in flight + 1) x 16` frames, whatever the title length or disk
-speed: 272 frames (611 MiB) on a ten-minute 1920x818 title at default threads.
+speed: 272 frames (611 MiB) on a ten-minute 1920x818 title at 16 threads.
 Because frames are the same bytes in any order, the stream matches an in-order
 reader's at every thread count.
 
@@ -1413,7 +1414,7 @@ From a pipe, the reader must read in display order, so starting a GOP means
 holding every frame back to the oldest GOP still coding. The window is
 `(--threads + 1) x --keyint` frames, narrowed to read-ahead once the workers
 start. Early dispatch hands GOPs out in display order as the reader reaches
-them, which keeps the ones in flight contiguous (558 frames on the same title).
+them, which keeps the ones in flight contiguous (558 frames on the same title at 16 threads).
 Above 1080p the store is capped at an eighth of physical RAM.
 
 The rest is the GOP workers. Each is a whole encoder with its own lookahead
@@ -1428,16 +1429,24 @@ records, and peak memory is close to the worker count times its size:
 `--max-memory MIB` budgets the whole encode, half of physical RAM by default.
 When the workers wouldn't fit, fewer GOPs run at once, each with a wider
 wavefront. The thread budget doesn't change. On a 64 GiB machine the default
-never limits 1080p, or 2160p titles at default threads. On a 16 GiB laptop it
+never limits 1080p, or 2160p titles at 16 threads. On a 16 GiB laptop it
 keeps a 2160p encode out of swap. When it limits, stderr says so:
 
 ```
 y264: 3 GOP worker(s) instead of 8 to stay inside the memory budget (about 2.6 GiB of 2.9 GiB; --max-memory sets it)
 ```
 
+Auto above 16 threads has one more fallback. When the input window wouldn't
+fit at the auto count, the encode drops to 16 threads, which write the same
+bytes:
+
+```
+y264: 16 threads instead of 24 to keep the input window inside the memory budget
+```
+
 The table gives peak footprint (`/usr/bin/time -l`), the median of interleaved
 runs. The title is
-ten minutes of 1920x818 (13177 frames, `--crf 23`, default threads, 16
+ten minutes of 1920x818 (13177 frames, `--crf 23`, 16 threads, 16
 workers). The 2160p clip is the 600-frame `meridian` on 3 workers of 8 frame
 threads.
 
@@ -1712,7 +1721,7 @@ something else.
 | `csp` | I400 1, I420 2, I422 6, I444 12 | x264's **I420 2, I422 6, I444 12** |
 | `subme` | 0 = fastest | 0 = the library default 10, the slowest; see below |
 
-`YAH264_ABI_VERSION` is 4. Assert on it for a build-time tripwire, and
+`YAH264_ABI_VERSION` is 5. Assert on it for a build-time tripwire, and
 `#ifndef` it if you also build against headers that predate it.
 
 From ABI 3 on, the first field of `yah264_param_t` is `size`, which
@@ -1762,10 +1771,11 @@ x264 user expects, and `keyint_min` 0 is auto in both. These still surprise
 people:
 
 - `param.threads` is a budget for one encoder instance. 0 picks the machine's
-  thread count, capped at 16 and on Linux by affinity and cgroup quota, 1 is serial and N means up to N, so `threads = 8`
+  thread count, capped at 24 and on Linux by affinity and cgroup quota, 1 is serial and N means up to N, so `threads = 8`
   gets a wavefront of 8. `frame_threads` is still the explicit low-level width
   and wins when set, which lets the CLI's GOP workers each take their own
-  share.
+  share. With both at 0 and more than 16 threads, the instance writes the
+  bytes of a 16-thread budget through `lag_threads`.
 - `param.annexb` is read by nothing. Annex-B is the only output mode.
 - `badapt` 2 (trellis B-frame placement) is silently narrowed to fast b-adapt.
 - `cqm` 2 is `YAH264_CQM_CUSTOM`. It reads `cqm_4x4[6][16]` (Intra Y, Cb, Cr,

@@ -549,6 +549,9 @@ struct yah264_encoder {
     pixel   *lr_buf0;           /* the buffer lowres_cur started as */
     pixel   *lr_bufhp[2][3];    /* half-pel planes of buffer 0 / buffer 1 */
     pixel   *panchor_hp[3];     /* of code_panchor_lr */
+    /* lowres plane -> its half-pel planes: cur, prev, panchor, the ring, la anchor, B */
+    struct { const pixel *lr; pixel *const *hp; } hpreg[Y264_LA_CAP_MAX + 12];
+    int      hpreg_n;
     pixel   *blowres_hp[8][3];  /* of blowres[i] */
     /* Per-macroblock lookahead costs/MVs from the last lowres analysis (cur vs
  * prev): intra and best-inter SATD, and the winning lowres MV. */

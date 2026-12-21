@@ -289,8 +289,10 @@ typedef struct {
  * 4 = the parameter struct grows: idr_pic_id_base and explicit_set (with its
  * YAH264_SET_* bits) are appended, and the live-control, status and HDR
  * metadata calls are new. A struct built against an ABI 3 header has the old
- * size, so yah264_encoder_open() refuses it; every caller must recompile. */
-#define YAH264_ABI_VERSION         4
+ * size, so yah264_encoder_open() refuses it; every caller must recompile.
+ *
+ * 5 = the parameter struct grows: lag_threads is appended. */
+#define YAH264_ABI_VERSION         5
 
 /* rc.method. CQP/CRF/ABR carry x264's values. 2PASS is ours; see above.   [x264-ok] */
 #define YAH264_RC_CQP              0
@@ -875,6 +877,14 @@ typedef struct {
  * value given. 0 = none, so every size default applies. Start from
  * yah264_param_default(), or zero the struct, so the mask reads 0. */
     unsigned explicit_set;
+
+    /* The pool width the staircase's vertical motion clamp is sized for. The
+ * clamp is the one input to the bits that follows the pool width, so a wider
+ * pool can run with the clamp of a narrower one: N > 0 sizes it as if the
+ * pool were min(N, its real width) wide, while the pool keeps every thread.
+ * 1 acts as 2, the narrowest pool. 0 = the real width, the default, or 16
+ * when threads and frame_threads are both 0 (see yah264_threads_auto). */
+    int lag_threads;
 } yah264_param_t;
 
 #define YAH264_SET_REF           (1u << 0)
@@ -1216,8 +1226,12 @@ YAH264_EXPORT int yah264_encoder_frame_stats(yah264_encoder_t *enc, yah264_frame
 
 YAH264_EXPORT int yah264_frame_thread_cap(int width, int height);
 
-/* What param.threads = 0 resolves to on this machine: the online cores, at most 16.
+/* What param.threads = 0 resolves to on this machine: the online cores, at most 24.
  * On Linux the calling thread's affinity mask and the cgroup CPU quota cap it too.
+ * An instance left at threads = 0 and frame_threads = 0 writes the bytes of a
+ * 16-thread budget when auto resolves above 16, through lag_threads. Any
+ * caller that passes this value as threads, or splits it over several
+ * instances, sets lag_threads itself to keep that.
  * Exported so a caller splitting work across several encoder instances sizes its
  * budget from the same number the library would have used, instead of asking the
  * OS separately and drifting. Clamp per instance with yah264_frame_thread_cap:

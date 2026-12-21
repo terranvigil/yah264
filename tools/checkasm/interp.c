@@ -775,9 +775,9 @@ static int run_hpel_rows(const char *name, hrow_fn hrow, outrow_fn outrow)
 
 #endif /* Y264_HAVE_NEON || Y264_HAVE_NEON10 || Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10 */
 
-#if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10 || Y264_HAVE_NEON10
+#if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10 || Y264_HAVE_NEON || Y264_HAVE_NEON10
 
-/* ---- the bodies the x86 tiers and the 10-bit NEON tier have rows for ------ */
+/* ---- the lowres half-pel row ---------------------------------------------- */
 
 typedef void (*lr_hp_row_fn)(pixel *, pixel *, pixel *, const pixel *,
                              const pixel *, const pixel *, int);
@@ -869,6 +869,12 @@ static int run_lr_hp_row(const char *name, lr_hp_row_fn kern, lr_hp_row_fn cref)
     for (int k = 0; k < 3; k++) ca_guard_free(o[k]);
     return bad;
 }
+
+#endif /* Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10 || Y264_HAVE_NEON || Y264_HAVE_NEON10 */
+
+#if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10 || Y264_HAVE_NEON10
+
+/* ---- the bodies the x86 tiers and the 10-bit NEON tier have rows for ------ */
 
 typedef void (*hpel_band_fn)(pixel *, pixel *, pixel *, int, const pixel *, int,
                              int, int, int, uint8_t *, int, int);
@@ -1003,6 +1009,11 @@ static int t_mc_luma_win_neon(void)
 static int t_mc_chroma_win_neon(void)
 { return run_mc_chroma_win("mc_chroma_win", y264_mc_chroma_neon_w8h,
                            y264_mc_chroma_neon_w4h, y264_mc_chroma_neon8); }
+
+#if Y264_HAVE_NEON
+static int t_lr_hp_row_neon(void)
+{ return run_lr_hp_row("lr_hp_row", y264_lr_hp_row_neon, y264_lr_hp_row_c); }
+#endif
 
 #if Y264_HAVE_NEON10
 static int t_hpel_rows_neon(void)
@@ -1460,6 +1471,7 @@ const ca_test ca_mc_tests[] = {
     { "avg_mb420_flat",    "mc", Y264_CPU_NEON, t_avg_mb420_flat_neon },
     { "mc_luma_win",       "mc", Y264_CPU_NEON, t_mc_luma_win_neon },
     { "mc_chroma_win",     "mc", Y264_CPU_NEON, t_mc_chroma_win_neon },
+    { "lr_hp_row",         "mc", Y264_CPU_NEON, t_lr_hp_row_neon },
 #endif
 #if Y264_HAVE_NEON10
     { "pred_copy",         "mc", Y264_CPU_NEON, t_pred_copy_neon },

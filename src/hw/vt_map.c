@@ -36,6 +36,7 @@ static const struct y264_hw_opt table[] = {
     { "--preset",           Y264_HW_IGNORED, "the hardware has no presets" },
     { "--tune",             Y264_HW_IGNORED, "zerolatency excepted in a later step" },
     { "--threads",          Y264_HW_IGNORED, "the hardware has its own parallelism" },
+    { "--lag-threads",      Y264_HW_IGNORED, NULL },
     { "--aq-strength",      Y264_HW_IGNORED, NULL },
     { "--psy-rd",           Y264_HW_IGNORED, NULL },
     { "--psy-trellis",      Y264_HW_IGNORED, NULL },

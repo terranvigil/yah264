@@ -74,10 +74,11 @@ into its subsystem doc's "What didn't work" table.
 
 ### Speed on other machines
 
-1. Auto threads above 16 when yah264 has the whole machine, where x264 still
-   wins on x86-64 and on two of five clips on Graviton4 (see [threading](threading.md)).
-2. The AMD EPYC at 16 vCPUs, which span two L3 caches. yah264 there takes 4%
-   longer than on Graviton4.
+1. Auto threads on the whole machine, where x264 still wins on the EPYC.
+   Auto runs up to 24 threads, x264 up to 48 (see [threading](threading.md)).
+2. The AMD EPYC at 8 and 16 vCPUs, where yah264 takes 6% and 18% longer than
+   on Graviton4. With only AVX2, the EPYC is about level with Graviton4 at
+   1 vCPU and further behind at 8 and 16.
 
 ### Rate control ([rate-control.md](rate-control.md))
 

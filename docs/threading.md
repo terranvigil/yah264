@@ -20,8 +20,13 @@ resolved width is
 
 ```
 min(request or auto, yah264_frame_thread_cap(width, height))
-auto = min(online cores, affinity mask, cgroup CPU quota, 16)
+auto = min(online cores, affinity mask, cgroup CPU quota, 24)
 ```
+
+Auto above 16 threads sizes the staircase lag for a 16-thread budget (see
+[the lag](#frames-overlapping-inside-a-gop)), so it writes the same bytes as
+16 threads. One-pass `--bitrate` and two-pass with a VBV
+stay at 16 under auto, because the GOP-worker count moves their bits.
 
 `y264_machine_threads()` in `src/common/cpu.c` counts the cores. On Apple
 Silicon it sums every level in `hw.nperflevels` without assuming which is the
@@ -29,7 +34,7 @@ performance tier. Elsewhere it uses `sysconf(_SC_NPROCESSORS_ONLN)`. On
 Linux the count is capped by the affinity mask and the cgroup CPU quota
 (v1 or v2, the smallest limit up the hierarchy, rounded up), so auto under
 `taskset` or in a container can resolve to fewer threads, and its output
-then differs from an unlimited run. The ceiling of 16 applies to auto only.
+then differs from an unlimited run. The ceiling of 24 applies to auto only.
 An explicit request passes through, although the picture cap still clamps
 it.
 
@@ -50,9 +55,9 @@ is `frame_thread_cap_k` in `src/encoder/encoder.c`.
 |---|--:|--:|--:|--:|--:|--:|--:|
 | QCIF 176x144 | 5 | 4 | 5 | 5 | 5 | 5 | 5 |
 | CIF 352x288 | 12 | 4 | 8 | 12 | 12 | 12 | 12 |
-| 720p | 21 | 4 | 8 | 12 | 16 | 16 | 16 |
-| 1080p | 32 | 4 | 8 | 12 | 16 | 16 | 16 |
-| 4K | 63 | 4 | 8 | 12 | 16 | 16 | 16 |
+| 720p | 21 | 4 | 8 | 12 | 16 | 21 | 21 |
+| 1080p | 32 | 4 | 8 | 12 | 16 | 24 | 24 |
+| 4K | 63 | 4 | 8 | 12 | 16 | 24 | 24 |
 
 The exported `yah264_threads_auto()` lets a caller splitting work across
 instances size its budget from the library's own number. Through ffmpeg,
@@ -115,11 +120,18 @@ things:
 `y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
 keeps only the CPUs in the affinity mask. A container limited to part of a
 domain uses that part. It does nothing with one domain, on systems without
-sysfs, when a domain holds only one CPU of the mask (binding would pin a
-worker to that CPU), or when the pool is narrower than the mask. The last
-case covers GOP-parallel workers, whose small pools would otherwise all bind
-to the first domains. Output doesn't change, because the domain only decides
-which worker runs a row.
+sysfs, or when a domain holds only one CPU of the mask (binding would pin a
+worker to that CPU). A pool narrower than the mask, such as auto threads on a
+whole machine or a container held back only by a CPU quota, binds only when
+it opens as the only live pool of the library, and stays bound until it
+closes. It keeps the whole domains that cover its width, starting at the
+domain of the CPU the creating thread runs on, and leaves the rest of the mask
+alone. A narrow pool that would need every domain, or that opens while another
+pool is live, binds nothing, so at most one narrow pool is bound at a time.
+Most GOP-parallel workers open beside a sibling and don't bind; one that opens
+alone, such as the first, does. The 8-bit and 10-bit libraries count their
+pools separately. Output doesn't change, because the domain only
+decides which worker runs a row.
 
 ### Frames overlapping inside a GOP
 
@@ -128,6 +140,21 @@ reference finishes, with its rows held at least 4 macroblock rows behind
 (`Y264_STAIR_LAG`). Vertical motion vectors into that reference are clamped
 to published rows, +40 pixels at the floor lag. Taller frames at narrower
 pools widen the lag and the clamp with it (`stair_lag_for`).
+
+The lag is the one input to the bits that follows the pool width. The
+`lag_threads` parameter (`--lag-threads N`) sizes it for a pool of at most N
+threads while the pool still runs at full width, so a wider pool can write
+the bytes of a narrower one. 0, the default, uses the real width. The cap
+applies to each encoder instance's own pool, so with GOP-parallel workers it
+compares against each worker's share of `--threads`, not the whole budget.
+
+Auto threads use this. When auto resolves above 16, the CLI plans the GOP
+split twice, for the real budget and for 16 threads, and sets each GOP's
+`lag_threads` to the share the 16-thread plan gives that GOP. Its one-instance
+paths and a library caller that leaves `threads` and `frame_threads` at 0 use
+16. A caller that passes `yah264_threads_auto()` as `threads`, or splits it
+over its own instances, sets `lag_threads` itself. An explicit `--threads`, a nonzero
+`--lag-threads` or `--gop-threads` turns this off.
 
 With runs of 2 or 3 B frames, a mini-GOP's non-reference B frames can also
 read a reference B that's still running, with up to 3 bursts in flight
@@ -178,8 +205,12 @@ range outright, nothing needs reference counting.
 
 | input | how it's read | store size |
 |---|---|---|
-| file (seek reader) | takes the frame count from the file length because a Y4M frame is a fixed-size record. The GOP table is known before the first read. Every frame header is checked against the first and a mismatch fails loudly. Reads in display order until the schedule is published, then GOPs as workers get them. A GOP stays at most 16 frames ahead of its worker | about `(GOPs in flight + 1) x 16` frames at any length: 272 frames (0.6 GiB) for a ten-minute 1920x818 title at default threads |
+| file (seek reader) | takes the frame count from the file length because a Y4M frame is a fixed-size record. The GOP table is known before the first read. Every frame header is checked against the first and a mismatch fails loudly. Reads in display order until the schedule is published, then GOPs as workers get them. A GOP stays at most 16 frames ahead of its worker | about `(GOPs in flight + 1) x 16` frames at any length: 272 frames (0.6 GiB) for a ten-minute 1920x818 title at 16 threads |
 | pipe | display order; above one thread, early dispatch hands GOPs out as the reader reaches them | `(--threads + 1) x --keyint` frames, narrowed to read-ahead once workers start; above 1080p, at most an eighth of physical RAM |
+
+A piped encode without `--frames`, or with a `--frames` above the input's
+length, doesn't know its GOP count, so its last GOPs keep the shared width.
+Under a capped VBV its real last GOP also still runs the buffer handoff.
 
 Frame slots live in fixed 512-frame segments, not one growing array, because
 the reader grows the store while workers index into it. A read error after
@@ -235,7 +266,7 @@ quality.
 Above 16 threads, quality drops on the 4K clip: about 0.7% for yah264 at 32 threads
 and 2% to 3% for x264. At 1080p the loss is 0.1% or less for yah264, and up to
 1% for x264 at 48 threads. Past 16 vCPUs, more vCPUs never change yah264's
-output, because auto stops at 16.
+auto output: auto runs up to 24 threads but sizes the lag for 16.
 
 ### Cloud machines
 
@@ -243,55 +274,63 @@ The parity rows run both encoders on 1, 2, 4, 8 and 16 vCPUs fixed with
 `taskset`, whole cores first, with the y4m feeder on the other vCPUs. A last
 row runs auto threads on the whole 32-vCPU machine. Each figure is yah264's
 wall time over x264's at the same file size, as a geometric mean over five
-clips from 1080p to 4K, so under 1.00 means yah264 finished first.
+clips from 1080p to 4K, so under 1.00 means yah264 finished first. Every
+figure in these tables comes from one final run on the finished code.
 
 | vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
 |---|--:|--:|--:|
-| 1 | 0.74 | 0.78 | 0.63 |
-| 2 | 0.76 | 0.81 | 0.64 |
-| 4 | 0.67 | 0.77 | 0.56 |
-| 8 | 0.67 | 0.75 | 0.54 |
-| 16 | 0.78 | 0.79 | 0.64 |
-| whole machine, auto | 1.23 | 1.14 | 0.96 |
+| 1 | 0.74 | not measured | 0.62 |
+| 2 | 0.74 | not measured | 0.61 |
+| 4 | 0.68 | not measured | 0.53 |
+| 8 | 0.67 | not measured | 0.51 |
+| 16 | 0.79 | not measured | 0.55 |
+| whole machine, auto | 1.06 | 0.97 | 0.66 |
 
-yah264 wins every 1 to 16 vCPU row on every machine and every clip. The
-ratio is worse on x86 for the two reasons the [SIMD notes](simd.md) give:
-x264's x86-only assembly, and yah264's higher instructions per cycle on
-Neoverse-V2. yah264's own wall time against Graviton4's
-on the same row:
+yah264 wins every 1 to 16 vCPU row on the EPYC and Graviton4, on every
+clip. The ratio is worse on x86 for the two reasons the [SIMD notes](simd.md)
+give: x264's x86-only assembly, and yah264's higher instructions per cycle
+on Neoverse-V2. yah264's own wall time on the EPYC against Graviton4's on
+the same row:
 
-| vCPUs | EPYC over Graviton4 | Xeon over Graviton4 |
-|---|--:|--:|
-| 1 | 0.92 | 0.98 |
-| 2 | 0.92 | 1.48 |
-| 4 | 0.92 | 1.48 |
-| 8 | 1.00 | 1.44 |
-| 16 | 1.04 | 1.32 |
+| vCPUs | EPYC over Graviton4 |
+|---|--:|
+| 1 | 0.93 |
+| 2 | 0.94 |
+| 4 | 0.96 |
+| 8 | 1.06 |
+| 16 | 1.18 |
 
-A Xeon vCPU is one SMT thread, so its 2 to 16 vCPU rows run on half as many
-cores. Per physical core the Xeon takes 0.80 to 0.87 of Graviton4's time,
-from its 2 to 16 vCPU rows against Graviton4's 1 to 8.
+With the tier capped at AVX2, yah264 on one EPYC took 3% to 6% more wall
+time than with AVX-512 at 1 to 16 vCPUs. In a separate run its ratio to
+x264 with only AVX2 was 0.81, 0.81, 0.74, 0.73 and 0.86, and 1.11 on the
+whole machine.
 
-Two rows miss:
+These rows miss:
 
-- **EPYC at 16 vCPUs is 4% slower than Graviton4.** The EPYC has 8 cores per
-  L3, so 16 vCPUs span two domains. A row that reads cells written in the
-  other domain runs at a higher CPI. At 8 vCPUs, on one domain, the EPYC
-  ties Graviton4. The plan is to run mb-tree propagation in parallel, since
-  that pass is serial and slower on the EPYC, and to keep the other
-  cross-domain reads local: reference frames and the helper threads that
-  aren't bound yet.
-- **Auto threads on the whole machine lose to x264 on both x86 machines,**
-  and on two of five clips on Graviton4. Auto
-  stops at 16 threads on a 32-vCPU machine, while x264 runs up to 48. The plan is
-  to raise the ceiling above 16 where it costs no quality, from a 16, 24 and
-  32 thread sweep on all three machines.
+- **The EPYC at 8 and 16 vCPUs takes 6% and 18% longer than Graviton4.**
+  Below 2160p, mb-tree propagation is still serial and runs slower on the
+  EPYC. At 2160p and above it runs on the pool. The EPYC also has 8 cores
+  per L3, so 16 vCPUs span two domains. A row that reads cells written in
+  the other domain runs at a higher CPI.
+- **With only the AVX2 tier, the EPYC trails Graviton4 at 8 and 16
+  vCPUs.** At 1 vCPU it is about level. On one profiled host pair it took
+  1.16 of Graviton4's time at 8 vCPUs on one L3 and 1.27 at 16.
+- **Auto threads on the whole machine lose to x264 on the EPYC.** They win
+  on the Xeon by 3%. Auto runs up to 24 threads with 16 threads' bytes.
+  x264 runs up to 48. 24 threads was the fastest of 16, 20, 24 and 32, or
+  tied with 32, on all three machines, so more threads alone won't close
+  the gap.
+
+The plan is to run mb-tree propagation on the pool below 2160p, keep the
+other cross-domain reads local (reference frames and the helper threads
+that aren't bound yet), and add AVX-512 kernels, starting with motion
+compensation.
 
 ## What we chose and why
 
 | choice | why | measured |
 |---|---|---|
-| auto ceiling of 16 | The last cores were spinning. On asymmetric chips they run on efficiency cores and lengthen the critical path. | Free on an 18-core Apple Silicon box at 1080p: 1.01 s against 1.00 s uncapped, with occupancy down from 13.9 cores to 12.1 |
+| auto ceiling of 24, lag sized for 16 | Past a point the picture's critical path bounds the wavefront, and on asymmetric chips the last cores are efficiency cores. Sizing the lag for 16 keeps auto's bytes, so the extra threads cost no bits. | On 32-vCPU EPYC, Xeon and Graviton4 machines, 24 threads was the fastest or tied of 16, 20, 24 and 32. Whole-machine auto took 10% to 12% less wall time than at 16, with the same bytes |
 | auto counts every perf level | | All 18 cores beat 12 at 1080p, on y4m input and on in-process mp4 decode |
 | auto resolved in the library | A caller that sets only `threads = 0` gets a threaded encode without counting cores. One exported number keeps the CLI, ffmpeg and library callers from drifting apart. | |
 | GOP parallelism stays in the caller | Inside one handle it would need whole-GOP input buffering, split rate control and output reordering. | On 1080p one instance with a wide wavefront beat a GOP split on wall and spent 4.6% fewer bits, because the split forced keyframes |

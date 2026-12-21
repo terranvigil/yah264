@@ -5,6 +5,7 @@
  */
 #include "yah264.h"
 #include "common/env.h"
+#include "common/cpu.h"
 #include "hw/vt_map.h"
 #include "ctl_log.h"
 #include <stdio.h>
@@ -333,6 +334,7 @@ static volatile int g_force_reject_base = -1;
 static volatile int g_gop_encode_err;
 static int g_gop_threads;                 /* --gop-threads K: every GOP instance's frame_threads */
 static int g_threads_auto;                /* --threads was left to auto (0 / unset) */
+static int g_lag_ref;                     /* the budget auto sizes the lag for; 0 = off */
 /* Y264_GOP_TRACE=1: one stderr line per GOP (worker, frame-thread share, start
  * and end on the encode's own clock, the worker thread's CPU seconds, and the
  * process's CPU seconds and retired instructions over the GOP) plus the
@@ -1496,7 +1498,7 @@ static void usage(const char *argv0)
  * 4095 bytes ISO C99 guarantees a compiler will take. */
     fprintf(stderr,
         "  --threads N        total thread budget, split between GOP workers and\n"
-        "                     row wavefronts (0/auto = min(cores, 16); on Linux\n"
+        "                     row wavefronts (0/auto = min(cores, 24); on Linux\n"
         "                     the affinity mask and cgroup quota cap the cores).\n"
         "                     The threaded path streams the input. From a file each\n"
         "                     GOP in flight holds 16 frames of read-ahead; from a\n"
@@ -1811,6 +1813,7 @@ static void usage(const char *argv0)
         "                          QP is ABSOLUTE 0..51, or -1 to leave it to the rate control. i (a forced\n"
         "                          non-IDR I) is refused. Unlisted frames are free.\n"
         "  --gop-threads K         pin every GOP instance's frame threads to K (a shot then re-encodes byte-identically alone)\n"
+        "  --lag-threads N         size the staircase motion clamp for at most N pool threads (0 = the pool's width)\n"
         "  --segment-out PATTERN   also write each GOP to its own file, PATTERN with a %%d for the GOP index;\n"
         "                          refused where the encode runs one encoder (--nal-hrd,\n"
         "                          --keyint 1 with a VBV)\n"
@@ -1956,6 +1959,11 @@ typedef struct {
  * budget and at the wavefront's knee. A function of the hand-out index alone, so it does not
  * depend on how far the reader got. early_t = 0 is off. */
     int early_t, early_kmin, early_cap, early_conc;
+    int early_n;                    /* GOP count from --frames, 0 = unknown */
+    /* gop_k (or the uniform share) and early_conc for a budget of lag_t, which
+ * size each GOP's lag_threads. lag_t = 0 is off. */
+    int lag_t, lag_uniform, lag_conc;
+    const int *lag_k;
     /* A streamed keyint split (no frame count, no cut split, no per-GOP plan
  * or rate carry): GOP g starts at g * keyint, so a worker may start it as
  * soon as that frame has been read instead of waiting for the GOP's last
@@ -2056,6 +2064,14 @@ typedef struct { gop_job_t *j; int wid; } gop_arg_t;
  * at 720p) against a frame's encode (tens of ms) with two orders to spare, and
  * the starvation valve means an underestimate costs latency, never progress. */
 #define STREAM_READAHEAD 16L
+
+/* input frames resident at once, at worst */
+static long window_hold(long need, int nthreads, long store_cap, int seek)
+{
+    long hold = store_cap < need ? store_cap : need;
+    long ahead = (long)(nthreads + 2) * STREAM_READAHEAD;
+    return seek && ahead < hold ? ahead : hold;
+}
 
 /* The early share's floor. 3, not 2: it lifts the late GOPs' share from 2 to
  * 3, and on the three 1080p segments that bought 0.98-1.03x the reference
@@ -2206,6 +2222,38 @@ static void y264_thread_name(const char *name)
 #endif
 }
 
+/* Under early dispatch, the frame threads of the GOP handed out k-th from a
+ * budget of t. */
+static int early_share(int t, int kmin, int conc, int cap, int k, int edge)
+{
+    int ek = (t + k) / (k + 1);
+    if (ek < kmin) ek = kmin;
+    if (conc > 0) {                     /* the store runs this many GOPs at once */
+        int kc = (t + conc - 1) / conc;
+        if (ek < kc) ek = kc;
+    }
+    if (edge)
+        ek = t;
+    if (ek > t) ek = t;
+    return ek < cap ? ek : cap;
+}
+
+/* How many GOPs early dispatch shares the budget over, 0 = all g. A store
+ * ceiling below g GOPs of input bounds how many GOPs can be coding at once, and
+ * so does the memory budget's worker count: shared over g, the later GOPs
+ * would start on the floor share and the machine would idle. */
+static int early_conc_for(int store_cap, int keyint, int g, int mem_g)
+{
+    int conc = 0;
+    if (store_cap < INT_MAX && keyint > 0) {
+        int c = store_cap / keyint;
+        if (c < 1) c = 1;
+        if (c < g) conc = c;
+    }
+    if (mem_g && (!conc || conc > mem_g)) conc = mem_g;
+    return conc;
+}
+
 static void *gop_worker(void *arg)
 {
     gop_arg_t *a = arg;
@@ -2323,17 +2371,14 @@ static void *gop_worker(void *arg)
  * thread publishes boundaries and the final count under it. */
         pthread_mutex_lock(&j->lock);
         int gops_final = j->gops_final, n_gops = j->n_gops;
+        int bp_frames = g > 0 && p.nal_hrd ? j->gop_start[g] - j->gop_start[g - 1] : 0;
         pthread_mutex_unlock(&j->lock);
+        /* Early dispatch: whether EOF has been read by now is pipe timing */
+        if (j->early_t > 0) { gops_final = j->early_n > 0; n_gops = j->early_n; }
         if (j->gop_k)
             p.frame_threads = j->gop_k[g];
-        if (j->early_t > 0 && k >= 0) {
-            int ek = (j->early_t + k) / (k + 1);
-            if (ek < j->early_kmin) ek = j->early_kmin;
-            if (j->early_conc > 0) {                /* the store runs this many GOPs at once */
-                int kc = (j->early_t + j->early_conc - 1) / j->early_conc;
-                if (ek < kc) ek = kc;
-            }
-            /* The edges run at full width. A GOP's frame threads are fixed
+        int early_on = j->early_t > 0 && k >= 0;
+        /* The edges run at full width. A GOP's frame threads are fixed
  * when its encoder opens, so a GOP that ends up running alone keeps
  * the share it was given while its siblings were alive: on a short
  * input (three 2160p GOPs) the second GOP ran its last 2.4 s on 8 of
@@ -2341,13 +2386,22 @@ static void *gop_worker(void *arg)
  * final, the last two take the whole budget instead; the middle of a
  * long input keeps the shared form, where full width everywhere cost
  * 8-14% more CPU-s. */
-            if (k < 3 || (gops_final && g >= n_gops - 2))
-                ek = j->early_t;
-            if (ek > j->early_t) ek = j->early_t;   /* never above the budget: --threads 1 stays serial */
-            p.frame_threads = ek < j->early_cap ? ek : j->early_cap;
+        int edge = k < 3 || (gops_final && g >= n_gops - 2);
+        if (early_on)
+            p.frame_threads = early_share(j->early_t, j->early_kmin, j->early_conc,
+                                          j->early_cap, k, edge);
+        if (j->lag_t > 0) {
+            p.lag_threads = early_on ? early_share(j->lag_t, j->early_kmin, j->lag_conc,
+                                                   j->early_cap, k, edge)
+                          : j->lag_k ? j->lag_k[g] : j->lag_uniform;
+            /* the library caps the lag at the pool's width, and under 2 threads there is no pool */
+            if (p.lag_threads < 2 || p.frame_threads < p.lag_threads)
+                p.frame_threads = p.lag_threads;
         }
-        if (g_gop_threads > 0)
+        if (g_gop_threads > 0) {
             p.frame_threads = g_gop_threads;  /* --gop-threads: pinned, so a shot re-encodes byte-identically */
+            if (g_lag_ref > 0) p.lag_threads = 0;
+        }
         if (j->gop_rf)
             p.rc.rf = j->gop_rf[g];           /* --shot-crf: this GOP's shot CRF */
         if (j->gop_stats) {
@@ -2370,7 +2424,7 @@ static void *gop_worker(void *arg)
  * them. Static in the GOP split, like the flag above, so it does not
  * depend on which worker coded which GOP. */
         if (g > 0 && p.nal_hrd)
-            p.rc.hrd_bp_ticks = 2 * (j->gop_start[g] - j->gop_start[g - 1]);
+            p.rc.hrd_bp_ticks = 2 * bp_frames;
         /* ...and tell the encoder that the count above is only meaningful if it
  * opens no buffering period of its own in between. Assume segmented
  * unless the split is FINAL and holds exactly one GOP: a streamed input
@@ -2433,7 +2487,10 @@ static void *gop_worker(void *arg)
  * and the worker count, like the carry itself. */
         if (e && p.rc.bitrate > 0 && p.rc.vbv_maxrate > 0 && p.rc.vbv_bufsize > 0) {
             pthread_mutex_lock(&j->lock);
+            /* early dispatch without --frames: whether a GOP is last races EOF */
             int last = j->gops_final && g == j->n_gops - 1;
+            if (j->early_t > 0)
+                last = j->early_n && g == j->early_n - 1;
             pthread_mutex_unlock(&j->lock);
             int exact_next = j->nworkers == 1 && rc_carry_on() && j->rc_state;
             if (!last && !exact_next)
@@ -4773,6 +4830,213 @@ static void gop_emit(gop_job_t *job, FILE *out, int idx, uint8_t *buf, size_t sz
     free(buf);
 }
 
+/* Split a budget of nthreads over the GOPs. */
+typedef struct {
+    int n_gops, n, gstart_known, wfcap, early, store_cap, seek_rd, keyint, la;
+    const int *gstart;
+    uint64_t per_frame, mem_budget;
+} gop_plan_in_t;
+
+typedef struct {
+    int g, k, mem_g, g0;
+    uint64_t mem_est;
+    int *kw;            /* g == n_gops with ragged GOPs: worker (and GOP) i's share */
+    int *qk, *qorder;   /* more GOPs than workers: GOP i's share, and the hand-out order */
+} gop_plan_t;
+
+static void gop_plan(int nthreads, const gop_plan_in_t *in, gop_plan_t *pl)
+{
+    int n_gops = in->n_gops, n = in->n, gstart_known = in->gstart_known;
+    int wfcap = in->wfcap, early = in->early, store_cap = in->store_cap, keyint = in->keyint;
+    const int *gstart = in->gstart;
+    uint64_t per_frame = in->per_frame;
+    memset(pl, 0, sizeof *pl);
+    /* Budget split: g GOP-workers x k in-frame (row-wavefront) threads. GOP
+ * parallelism is capped at the GOP count, so the wavefront fills the cores
+ * GOP-parallel can't (e.g. a 2-GOP clip on 8 threads = 2 x 4 instead of 2). */
+    int g = nthreads < n_gops ? nthreads : n_gops;
+    if (g < 1) g = 1;
+    int k = (nthreads + g - 1) / g;                 /* in-frame threads per GOP-worker */
+    /* DIAG (not a feature): force the split so the (g,k) landscape can be swept
+ * on a clip whose GOP count exceeds the thread count, where the rule above
+ * pins k at 1. NOT bitstream-neutral: a GOP's bits depend on its frame-thread
+ * share (500 frames of meridian_1080p, one worker, k = 1 / 2 / 3: three
+ * different md5s, measured 2026-09-26), so a forced k moves the bytes. */
+    if (y264_env("Y264_GOP_FORCE_G")) {
+        int fg = atoi(y264_env("Y264_GOP_FORCE_G"));
+        if (fg > 0) g = fg < n_gops ? fg : n_gops;
+    }
+    /* A forced k is the share every worker gets: the per-GOP sizing below
+     * (the ragged-GOP redistribution and the queued longest-first shares)
+     * would otherwise replace it -- with fewer workers than GOPs every GOP got
+     * ceil(len * nthreads / total), 2 on a 12-GOP 1080p segment at --threads 0,
+     * whatever K asked for. */
+    int force_k = 0;
+    if (y264_env("Y264_GOP_FORCE_K")) {
+        int fk = atoi(y264_env("Y264_GOP_FORCE_K"));
+        if (fk > 0) { k = fk; force_k = 1; }
+    }
+    /* Size the GOP concurrency to the memory budget (--max-memory, else half
+ * of physical RAM). Every GOP worker is a whole encoder, so the workers, not
+ * the input, are what an encode holds once the input store is bounded, and
+ * the default worker count follows the cores rather than the RAM: sixteen
+ * 2160p workers want ~27 GiB, which a 64 GiB box takes and a 16 GiB laptop
+ * does not. Fewer GOPs in flight, each with a wider wavefront, keeps the
+ * thread budget; where the budget does not bind nothing changes. Under early
+ * dispatch with a store ceiling the ceiling already bounds how many GOPs
+ * run at once, so only that many are priced. */
+    int mem_g = 0;
+    if (in->mem_budget && per_frame && g > 1 && !force_k && !y264_env("Y264_GOP_FORCE_G")) {
+        int la = in->la;
+        long ra = STREAM_READAHEAD;
+        long conc_cap = early && store_cap < INT_MAX ? store_cap / keyint + 1 : LONG_MAX;
+        int g0 = g;
+        uint64_t est = 0;
+        for (; g >= 1; g--) {
+            int kk = (nthreads + g - 1) / g;
+            long conc = g < conc_cap ? g : conc_cap;
+            uint64_t st = in->seek_rd ? (uint64_t)(g + 2) * (uint64_t)ra
+                        : store_cap < INT_MAX ? (uint64_t)store_cap
+                        : (uint64_t)(g + 1) * (uint64_t)ra;
+            est = (uint64_t)conc * y264_worker_mem(per_frame, kk > 1 || early, la) +
+                  st * per_frame;
+            if (est <= in->mem_budget || g == 1) break;
+        }
+        if (g < g0) {
+            mem_g = g;
+            k = (nthreads + g - 1) / g;
+            pl->g0 = g0;
+            pl->mem_est = est;
+        }
+    }
+
+    /* When GOP-parallelism is NOT thread-capped (g == n_gops) every worker owns
+ * exactly one GOP, so the pull queue balances nothing -- and a trailing
+ * partial GOP then gets an equal thread share it cannot use, while the
+ * worker holding a full GOP runs the critical path on a fraction of the
+ * machine. Size each worker's wavefront to the frames it will actually
+ * code instead (greedy: hand the next thread to the worker with the worst
+ * frames-per-thread). The budget REDISTRIBUTED is the one the uniform rule
+ * would have handed out, g*k, not nthreads: when g does not divide nthreads
+ * the uniform rule oversubscribes, and that oversubscription is load-bearing
+ * (a wavefront's gate/ramp gaps let a sleeping worker free its core, the
+ * documented staircase result) -- shrinking it to nthreads measured 0.89x on
+ * an 8-GOP clip. NOT byte-identical: a GOP's bits depend on its share (see
+ * Y264_GOP_FORCE_K above), so this split and the uniform one write different
+ * streams, each deterministic.
+ *
+ * The greedy skips a worker already at the wavefront cap, so the budget
+ * flows to workers that can still spend it instead of piling onto the
+ * longest GOP past the point its grid can feed. That budget is still the
+ * uniform rule's g*k, for the oversubscription reason above -- the cap only
+ * REDIRECTS threads, it never shrinks the total handed out, and the leftover
+ * when every worker is saturated is unspendable anyway (the encoder would
+ * refuse it). */
+    int *kw = NULL;
+    /* Weight by the frames each worker actually owns whenever the GOPs are not
+ * all the same length. Arithmetically that is exactly `n % keyint != 0`; a
+ * cut-aware split makes it the common case rather than the trailing-partial
+ * one. */
+    int ragged = 0;
+    for (int i = 1; gstart_known && i < n_gops; i++)
+        if (gstart[i + 1] - gstart[i] != gstart[1] - gstart[0]) { ragged = 1; break; }
+    int uneven = !force_k && gstart_known && g > 1 && g == n_gops && ragged;
+    if (uneven) {
+        int *len = malloc((size_t)g * sizeof(int));
+        kw = malloc((size_t)g * sizeof(int));
+        for (int i = 0; i < g; i++) {
+            len[i] = gstart[i + 1] - gstart[i];     /* worker i owns GOP i */
+            kw[i] = 1;
+        }
+        for (int left = g * k - g; left > 0; left--) {
+            int b = -1;                             /* worst frames-per-thread */
+            for (int w = 0; w < g; w++) {
+                if (kw[w] >= wfcap) continue;       /* its grid is already full */
+                if (b < 0 || (long)len[w] * kw[b] > (long)len[b] * kw[w]) b = w;
+            }
+            if (b < 0) break;                       /* every worker at its knee */
+            kw[b]++;
+        }
+        k = kw[0];                                  /* the critical GOP's share */
+        free(len);
+    }
+
+    /* The other side of that test: MORE GOPs than workers, which a cut-aware
+ * split makes ordinary (cuts do not arrive one per core). Here g == nthreads,
+ * so k = ceil(nthreads/g) collapses to exactly 1 and every GOP is coded by a
+ * lone serial encoder -- including the longest, which IS the wall. On a 25-GOP
+ * 720p clip built as one 250-frame shot against 24 of 25 frames, t18 measured
+ * 11.07 s, and the pole alone at one thread is 10.22 s of it: the other 71% of
+ * the frames finish inside the pole and 14 of 18 cores idle (CPU/wall 3.8x,
+ * against 13.9x for the arithmetic split of the same clip).
+ *
+ * Two scheduling-only measures answer that, and neither touches the
+ * g == n_gops path above:
+ *
+ * - Hand the queue out longest-first. A straggler cannot recruit a sibling's
+ * thread once it is already running, so the only cheap defence is to start
+ * it first; display order is otherwise free to schedule the long pole last.
+ *
+ * - Size the wavefront to the GOP rather than to the worker. The worker opens
+ * a fresh encoder per GOP, so this is free, and a 250-frame GOP and a
+ * 25-frame one plainly do not want the same width. The share that stops GOP
+ * i being the floor is the one that finishes it inside the throughput bound
+ * total/nthreads -- i.e. len_i * nthreads / total -- which needs no constant
+ * of its own. On the pole that is 6 threads, and 6 threads codes it in
+ * 2.38 s against a 2.43 s bound, so the pole lands exactly on the bound.
+ *
+ * A minimum share under that formula is REJECTED by measurement. The theory
+ * is that a lone GOP still stalls on its own gates, ramps and drain, so a
+ * share of 1 leaves nothing to cover them -- and the oversubscription note above
+ * says exactly that. Swept at t18 (best of 3, ms, floor applied after the
+ * formula):
+ *
+ * floor 1 2 3 4 6
+ * uneven_720p 3444 4102 3951 5098 5085
+ * sintel_720p 2739 2875 3001 2569 2673
+ *
+ * uneven_720p wants no floor at all, and not marginally: a floor is threads
+ * handed to 24 short GOPs that cannot use them, taken from the pole that can.
+ * sintel_720p does not order its column at all -- 1 beats 2 beats 3, then 4
+ * beats all three -- and a knob whose response is not monotonic is not being
+ * measured on this box (an identical-arms null reads 1.013x on medians with a
+ * 38% spread between the fastest and slowest of 14 runs). So sintel cannot pay
+ * for the constant either, and uneven actively refuses it: no floor.
+ * The per-GOP share moves that GOP's
+ * bits (see Y264_GOP_FORCE_K above), but it is a function of the GOP table
+ * alone, and the output is written in GOP order however the queue ran, so
+ * the stream stays deterministic. */
+    int *qk = NULL, *qorder = NULL;
+    /* Skipped when the count is still being discovered, and skipping it costs
+ * nothing there: that branch is reached only with n_gops > nthreads, where
+ * ceil(len*nthreads/n) is 1 for every GOP and the sort is the identity, so
+ * the flat queue below IS this schedule. */
+    int queued = !force_k && gstart_known && g > 1 && g < n_gops;
+    if (queued) {
+        gop_len_t *ord = malloc((size_t)n_gops * sizeof(*ord));
+        qk = malloc((size_t)n_gops * sizeof(int));
+        qorder = malloc((size_t)n_gops * sizeof(int));
+        for (int i = 0; i < n_gops; i++) {
+            int len = gstart[i + 1] - gstart[i];
+            long want = ((long)len * nthreads + n - 1) / n;      /* ceil */
+            /* with the workers cut to the memory budget, a share of one
+             * would leave cores no worker can use */
+            if (mem_g && want < k) want = k;
+            if (want < 1) want = 1;
+            if (want > wfcap) want = wfcap;
+            qk[i] = (int)want;
+            ord[i].len = len; ord[i].idx = i;
+        }
+        qsort(ord, (size_t)n_gops, sizeof(*ord), gop_len_cmp);
+        for (int i = 0; i < n_gops; i++) qorder[i] = ord[i].idx;
+        k = qk[qorder[0]];                          /* the longest GOP's share */
+        free(ord);
+    }
+    pl->g = g; pl->k = k; pl->mem_g = mem_g;
+    pl->kw = kw; pl->qk = qk; pl->qorder = qorder;
+}
+
+
 static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
                            long max_frames, int nthreads)
 {
@@ -4959,15 +5223,25 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         !(nthreads > 1 && !y264_env("Y264_GOP_FORCE_G") &&
           !y264_env("Y264_GOP_FORCE_K"));
     if (budget && per_frame) {
-        long hold = whole ? y264_projected_frames(in, payload + 6) : need;
-        if (!whole && !waits_for_split && !win_forced && store_cap < hold)
-            hold = store_cap;
-        if (seek_ok) {
-            long sh = (long)(nthreads + 2) * STREAM_READAHEAD;
-            if (sh < hold) hold = sh;
-        }
+        long cap = waits_for_split || win_forced ? INT_MAX : store_cap;
+        long hold = whole ? y264_projected_frames(in, payload + 6)
+                          : window_hold(need, nthreads, cap, seek_ok);
         if (whole && max_frames > 0 && (hold < 0 || hold > max_frames))
             hold = max_frames;
+        /* auto above the lag reference drops to it rather than refuse: same bytes */
+        if (!whole && !win_forced && (uint64_t)hold * per_frame > budget &&
+            g_lag_ref > 0 && nthreads > g_lag_ref) {
+            long ref_need = (long)(g_lag_ref + 1) * keyint;
+            if (ref_need > need) ref_need = need;
+            long ref_hold = window_hold(ref_need, g_lag_ref, cap, seek_ok);
+            if (ref_hold < hold) {
+                LOGF(LOG_INFO, "y264: %d threads instead of %d to keep the input window inside "
+                        "the memory budget\n", g_lag_ref, nthreads);
+                nthreads = g_lag_ref;
+                need = ref_need;
+                hold = ref_hold;
+            }
+        }
         if (hold > 0 && (uint64_t)hold * per_frame > budget) {
             char nd[32], lim[32];
             fprintf(stderr, "y264: this encode needs %s of memory and the "
@@ -5260,200 +5534,50 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         }
     }
 
-    /* Budget split: g GOP-workers x k in-frame (row-wavefront) threads. GOP
- * parallelism is capped at the GOP count, so the wavefront fills the cores
- * GOP-parallel can't (e.g. a 2-GOP clip on 8 threads = 2 x 4 instead of 2). */
-    int g = nthreads < n_gops ? nthreads : n_gops;
-    if (g < 1) g = 1;
-    int k = (nthreads + g - 1) / g;                 /* in-frame threads per GOP-worker */
-    /* DIAG (not a feature): force the split so the (g,k) landscape can be swept
- * on a clip whose GOP count exceeds the thread count, where the rule above
- * pins k at 1. NOT bitstream-neutral: a GOP's bits depend on its frame-thread
- * share (500 frames of meridian_1080p, one worker, k = 1 / 2 / 3: three
- * different md5s, measured 2026-09-26), so a forced k moves the bytes. */
-    if (y264_env("Y264_GOP_FORCE_G")) {
-        int fg = atoi(y264_env("Y264_GOP_FORCE_G"));
-        if (fg > 0) g = fg < n_gops ? fg : n_gops;
-    }
-    /* A forced k is the share every worker gets: the per-GOP sizing below
-     * (the ragged-GOP redistribution and the queued longest-first shares)
-     * would otherwise replace it -- with fewer workers than GOPs every GOP got
-     * ceil(len * nthreads / total), 2 on a 12-GOP 1080p segment at --threads 0,
-     * whatever K asked for. */
-    int force_k = 0;
-    if (y264_env("Y264_GOP_FORCE_K")) {
-        int fk = atoi(y264_env("Y264_GOP_FORCE_K"));
-        if (fk > 0) { k = fk; force_k = 1; }
-    }
-    /* Size the GOP concurrency to the memory budget (--max-memory, else half
- * of physical RAM). Every GOP worker is a whole encoder, so the workers, not
- * the input, are what an encode holds once the input store is bounded, and
- * the default worker count follows the cores rather than the RAM: sixteen
- * 2160p workers want ~27 GiB, which a 64 GiB box takes and a 16 GiB laptop
- * does not. Fewer GOPs in flight, each with a wider wavefront, keeps the
- * thread budget; where the budget does not bind nothing changes. Under early
- * dispatch with a store ceiling the ceiling already bounds how many GOPs
- * run at once, so only that many are priced. */
-    int mem_g = 0;
-    uint64_t mem_budget = y264_mem_budget();
-    if (mem_budget && per_frame && g > 1 && !force_k && !y264_env("Y264_GOP_FORCE_G")) {
-        int la = param->rc.lookahead;
-        long ra = STREAM_READAHEAD;
-        long conc_cap = early && store_cap < INT_MAX ? store_cap / keyint + 1 : LONG_MAX;
-        int g0 = g;
-        uint64_t est = 0;
-        for (; g >= 1; g--) {
-            int kk = (nthreads + g - 1) / g;
-            long conc = g < conc_cap ? g : conc_cap;
-            uint64_t st = job.seek_rd ? (uint64_t)(g + 2) * (uint64_t)ra
-                        : store_cap < INT_MAX ? (uint64_t)store_cap
-                        : (uint64_t)(g + 1) * (uint64_t)ra;
-            est = (uint64_t)conc * y264_worker_mem(per_frame, kk > 1 || early, la) +
-                  st * per_frame;
-            if (est <= mem_budget || g == 1) break;
-        }
-        if (g < g0) {
-            char e[32], b[32];
-            mem_g = g;
-            k = (nthreads + g - 1) / g;
-            LOGF(LOG_INFO, "y264: %d GOP worker(s) instead of %d to stay inside the "
-                    "memory budget (about %s of %s; --max-memory sets it)\n", g, g0,
-                    y264_hsize(e, sizeof e, est), y264_hsize(b, sizeof b, mem_budget));
-        }
+    int wfcap = g_api->frame_thread_cap(W, H);
+    gop_plan_in_t pin = {
+        .n_gops = n_gops, .n = n, .gstart_known = gstart_known, .wfcap = wfcap,
+        .early = early, .store_cap = store_cap, .seek_rd = job.seek_rd, .keyint = keyint,
+        .la = param->rc.lookahead, .gstart = gstart, .per_frame = per_frame,
+        .mem_budget = y264_mem_budget(),
+    };
+    gop_plan_t pl;
+    gop_plan(nthreads, &pin, &pl);
+    int g = pl.g, k = pl.k, mem_g = pl.mem_g;
+    int *qk = pl.qk, *qorder = pl.qorder;
+    if (mem_g) {
+        char e[32], b[32];
+        LOGF(LOG_INFO, "y264: %d GOP worker(s) instead of %d to stay inside the "
+                "memory budget (about %s of %s; --max-memory sets it)\n", g, pl.g0,
+                y264_hsize(e, sizeof e, pl.mem_est), y264_hsize(b, sizeof b, pin.mem_budget));
     }
     /* A wavefront refuses threads past its grid's critical-path knee (the
  * encoder clamps to it
  * regardless), so a share above the cap is not a share -- it is a thread
- * that will never be created. Cap what a worker is offered and, below,
- * hand the refused threads to a worker that will still use them. */
-    int wfcap = g_api->frame_thread_cap(W, H);
+ * that will never be created. Cap what a worker is offered; gop_plan has
+ * already handed the refused threads to a worker that will still use them. */
     yah264_param_t p = *param;
     p.frame_threads = k < wfcap ? k : wfcap;
-
-    /* When GOP-parallelism is NOT thread-capped (g == n_gops) every worker owns
- * exactly one GOP, so the pull queue balances nothing -- and a trailing
- * partial GOP then gets an equal thread share it cannot use, while the
- * worker holding a full GOP runs the critical path on a fraction of the
- * machine. Size each worker's wavefront to the frames it will actually
- * code instead (greedy: hand the next thread to the worker with the worst
- * frames-per-thread). The budget REDISTRIBUTED is the one the uniform rule
- * would have handed out, g*k, not nthreads: when g does not divide nthreads
- * the uniform rule oversubscribes, and that oversubscription is load-bearing
- * (a wavefront's gate/ramp gaps let a sleeping worker free its core, the
- * documented staircase result) -- shrinking it to nthreads measured 0.89x on
- * an 8-GOP clip. NOT byte-identical: a GOP's bits depend on its share (see
- * Y264_GOP_FORCE_K above), so this split and the uniform one write different
- * streams, each deterministic.
- *
- * The greedy skips a worker already at the wavefront cap, so the budget
- * flows to workers that can still spend it instead of piling onto the
- * longest GOP past the point its grid can feed. That budget is still the
- * uniform rule's g*k, for the oversubscription reason above -- the cap only
- * REDIRECTS threads, it never shrinks the total handed out, and the leftover
- * when every worker is saturated is unspendable anyway (the encoder would
- * refuse it). */
     yah264_param_t *wp = NULL; int *owner = NULL;
-    /* Weight by the frames each worker actually owns whenever the GOPs are not
- * all the same length. Arithmetically that is exactly `n % keyint != 0`; a
- * cut-aware split makes it the common case rather than the trailing-partial
- * one. */
-    int ragged = 0;
-    for (int i = 1; gstart_known && i < n_gops; i++)
-        if (gstart[i + 1] - gstart[i] != gstart[1] - gstart[0]) { ragged = 1; break; }
-    int uneven = !force_k && gstart_known && g > 1 && g == n_gops && ragged;
-    if (uneven) {
-        int *len = malloc((size_t)g * sizeof(int));
-        int *kw  = malloc((size_t)g * sizeof(int));
-        owner = malloc((size_t)n_gops * sizeof(int));
-        for (int i = 0; i < g; i++) {
-            len[i] = gstart[i + 1] - gstart[i];     /* worker i owns GOP i */
-            owner[i] = i; kw[i] = 1;
-        }
-        for (int left = g * k - g; left > 0; left--) {
-            int b = -1;                             /* worst frames-per-thread */
-            for (int w = 0; w < g; w++) {
-                if (kw[w] >= wfcap) continue;       /* its grid is already full */
-                if (b < 0 || (long)len[w] * kw[b] > (long)len[b] * kw[w]) b = w;
-            }
-            if (b < 0) break;                       /* every worker at its knee */
-            kw[b]++;
-        }
+    if (pl.kw) {
         wp = malloc((size_t)g * sizeof(*wp));
-        for (int w = 0; w < g; w++) { wp[w] = *param; wp[w].frame_threads = kw[w]; }
-        k = kw[0];                                  /* the critical GOP's share */
-        free(len); free(kw);
+        owner = malloc((size_t)n_gops * sizeof(int));
+        for (int w = 0; w < g; w++) { wp[w] = *param; wp[w].frame_threads = pl.kw[w]; owner[w] = w; }
+        free(pl.kw);
     }
-
-    /* The other side of that test: MORE GOPs than workers, which a cut-aware
- * split makes ordinary (cuts do not arrive one per core). Here g == nthreads,
- * so k = ceil(nthreads/g) collapses to exactly 1 and every GOP is coded by a
- * lone serial encoder -- including the longest, which IS the wall. On a 25-GOP
- * 720p clip built as one 250-frame shot against 24 of 25 frames, t18 measured
- * 11.07 s, and the pole alone at one thread is 10.22 s of it: the other 71% of
- * the frames finish inside the pole and 14 of 18 cores idle (CPU/wall 3.8x,
- * against 13.9x for the arithmetic split of the same clip).
- *
- * Two scheduling-only measures answer that, and neither touches the
- * g == n_gops path above:
- *
- * - Hand the queue out longest-first. A straggler cannot recruit a sibling's
- * thread once it is already running, so the only cheap defence is to start
- * it first; display order is otherwise free to schedule the long pole last.
- *
- * - Size the wavefront to the GOP rather than to the worker. The worker opens
- * a fresh encoder per GOP, so this is free, and a 250-frame GOP and a
- * 25-frame one plainly do not want the same width. The share that stops GOP
- * i being the floor is the one that finishes it inside the throughput bound
- * total/nthreads -- i.e. len_i * nthreads / total -- which needs no constant
- * of its own. On the pole that is 6 threads, and 6 threads codes it in
- * 2.38 s against a 2.43 s bound, so the pole lands exactly on the bound.
- *
- * A minimum share under that formula is REJECTED by measurement. The theory
- * is that a lone GOP still stalls on its own gates, ramps and drain, so a
- * share of 1 leaves nothing to cover them -- and the oversubscription note above
- * says exactly that. Swept at t18 (best of 3, ms, floor applied after the
- * formula):
- *
- * floor 1 2 3 4 6
- * uneven_720p 3444 4102 3951 5098 5085
- * sintel_720p 2739 2875 3001 2569 2673
- *
- * uneven_720p wants no floor at all, and not marginally: a floor is threads
- * handed to 24 short GOPs that cannot use them, taken from the pole that can.
- * sintel_720p does not order its column at all -- 1 beats 2 beats 3, then 4
- * beats all three -- and a knob whose response is not monotonic is not being
- * measured on this box (an identical-arms null reads 1.013x on medians with a
- * 38% spread between the fastest and slowest of 14 runs). So sintel cannot pay
- * for the constant either, and uneven actively refuses it: no floor.
- * The per-GOP share moves that GOP's
- * bits (see Y264_GOP_FORCE_K above), but it is a function of the GOP table
- * alone, and the output is written in GOP order however the queue ran, so
- * the stream stays deterministic. */
-    int *qk = NULL, *qorder = NULL;
-    /* Skipped when the count is still being discovered, and skipping it costs
- * nothing there: that branch is reached only with n_gops > nthreads, where
- * ceil(len*nthreads/n) is 1 for every GOP and the sort is the identity, so
- * the flat queue below IS this schedule. */
-    int queued = !force_k && gstart_known && g > 1 && g < n_gops;
-    if (queued) {
-        gop_len_t *ord = malloc((size_t)n_gops * sizeof(*ord));
-        qk = malloc((size_t)n_gops * sizeof(int));
-        qorder = malloc((size_t)n_gops * sizeof(int));
-        for (int i = 0; i < n_gops; i++) {
-            int len = gstart[i + 1] - gstart[i];
-            long want = ((long)len * nthreads + n - 1) / n;      /* ceil */
-            /* with the workers cut to the memory budget, a share of one
-             * would leave cores no worker can use */
-            if (mem_g && want < k) want = k;
-            if (want < 1) want = 1;
-            if (want > wfcap) want = wfcap;
-            qk[i] = (int)want;
-            ord[i].len = len; ord[i].idx = i;
-        }
-        qsort(ord, (size_t)n_gops, sizeof(*ord), gop_len_cmp);
-        for (int i = 0; i < n_gops; i++) qorder[i] = ord[i].idx;
-        k = qk[qorder[0]];                          /* the longest GOP's share */
-        free(ord);
+    int uneven = owner != NULL, queued = qk != NULL;
+    int *lag_k = NULL;
+    if (g_lag_ref > 0 && g_lag_ref < nthreads) {
+        gop_plan_in_t rin = pin;
+        if (!gstart_known) rin.n_gops = g_lag_ref + 1;     /* the placeholder above, for that budget */
+        gop_plan_t rl;
+        gop_plan(g_lag_ref, &rin, &rl);
+        lag_k = rl.kw ? rl.kw : rl.qk;      /* at most one is set */
+        free(rl.qorder);
+        job.lag_t = g_lag_ref;
+        job.lag_uniform = rl.k < wfcap ? rl.k : wfcap;
+        job.lag_k = lag_k;
+        job.lag_conc = early_conc_for(job.store_cap, keyint, rl.g, rl.mem_g);
     }
     if (qorder && cut_split && !whole)
         gop_order_horizon(qorder, gstart, n_gops, (long)(nthreads + 1) * keyint / 2);
@@ -5599,18 +5723,9 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         job.early_t = nthreads;
         job.early_kmin = EARLY_KMIN;
         job.early_cap = wfcap;
-        /* A store ceiling below g GOPs of input bounds how many GOPs can be
- * coding at once: a GOP starts only when the reader reaches it, and the
- * reader cannot pass the ceiling while the GOPs before it still hold their
- * frames. Share the threads over that many rather than over g, or the
- * later GOPs start on the floor share and the machine idles. */
-        if (job.store_cap < INT_MAX && keyint > 0) {
-            int conc = job.store_cap / keyint;
-            if (conc < 1) conc = 1;
-            if (conc < g) job.early_conc = conc;
-        }
-        /* the budget's worker count bounds it the same way */
-        if (mem_g && (!job.early_conc || job.early_conc > mem_g)) job.early_conc = mem_g;
+        job.early_conc = early_conc_for(job.store_cap, keyint, g, mem_g);
+        if (max_frames > 0 && keyint > 0 && max_frames <= INT_MAX)
+            job.early_n = (int)((max_frames + keyint - 1) / keyint);
     }
     if (g_gop_trace)
         fprintf(stderr, "gop-trace dispatch t %.3f read %d gops %d%s workers %d k %d slots 0\n",
@@ -5638,6 +5753,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
     for (;;) {
         uint8_t *buf = NULL;
         size_t sz = 0;
+        long done = 0, total = 0;
         pthread_mutex_lock(&job.lock);
         for (;;) {
             if (job.abort_) break;
@@ -5650,16 +5766,15 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
             buf = job.gop_data[emitted]; sz = job.gop_size[emitted];
             job.gop_data[emitted] = NULL;
             job.held -= sz;
+            /* frames written, not read */
+            done = job.gop_start[emitted + 1];
+            total = job.gops_final ? job.gop_start[job.n_gops] : 0;
         }
         pthread_mutex_unlock(&job.lock);
         if (fin) break;
         gop_emit(&job, out, emitted, buf, sz, &wr_err);
         emitted++;
-        /* Frames written, not frames read: the progress a viewer cares about is
- * output that exists. gop_start[emitted] is the first frame of the next
- * GOP, i.e. the count already written. */
-        progress(job.gop_start && emitted <= job.n_gops ? job.gop_start[emitted] : 0,
-                 job.gops_final ? (long)job.gop_start[job.n_gops] : 0);
+        progress(done, total);
         if (wr_err) {
             pthread_mutex_lock(&job.lock);
             job.abort_ = 1;
@@ -5684,7 +5799,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         gop_trace_proc(&pc, &pi);
         fprintf(stderr, "gop-trace done t %.3f pcpu %.3f pinstr %.0f\n", gop_trace_now(), pc, pi);
     }
-    free(wa); free(wp); free(owner); free(qk); free(qorder);
+    free(wa); free(wp); free(owner); free(qk); free(qorder); free(lag_k);
 
     progress_done();
     n = job.n_read;
@@ -5704,8 +5819,11 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
     tp_free_paths(gop_stats, n_gops, 1);
     free(gop_target);
 
+    int busy = g < n_gops ? g : n_gops;
+    /* early dispatch: the first GOP is an edge and takes the whole budget, up to the cap */
+    int width = g_gop_threads > 0 ? g_gop_threads : early ? (wfcap < nthreads ? wfcap : nthreads) : k;
     LOGF(LOG_INFO, "y264: encoded %d frame(s) in %d GOP(s) on %d GOP-worker(s)"
-            " x %d frame-thread(s)%s, window %d frame(s)\n", n, n_gops, g, k,
+            " x %d frame-thread(s)%s, window %d frame(s)\n", n, n_gops, busy, width,
             uneven ? " (frame-weighted)" :
             queued ? " (longest-first, per-GOP)" :
             early ? " (early dispatch, per-GOP)" :
@@ -6410,6 +6528,7 @@ static int cli_main(int argc, char **argv)
     } while (0)
 
     int b_bias = 0;
+    int lag_threads = 0;
     for (int i = 1; i < argc; i++) {
         argv[i] = (char *)short_alias(argv[i]);
         if (!strcmp(argv[i], "--input-y4m") && i + 1 < argc)
@@ -6849,6 +6968,8 @@ static int cli_main(int argc, char **argv)
             badapt = (int)opt_int("--b-adapt", argv[++i], 0, 2);
         else if (!strcmp(argv[i], "--b-bias") && i + 1 < argc)
             b_bias = (int)opt_int("--b-bias", argv[++i], -100, 100);
+        else if (!strcmp(argv[i], "--lag-threads") && i + 1 < argc)
+            lag_threads = (int)opt_int("--lag-threads", argv[++i], 0, INT_MAX);
         else if (!strcmp(argv[i], "--psy-rd") && i + 1 < argc)
             psy_rd = (float)opt_num("--psy-rd", argv[++i], 0.0, 100.0);
         else if (!strcmp(argv[i], "--psy-trellis") && i + 1 < argc)
@@ -7417,6 +7538,7 @@ static int cli_main(int argc, char **argv)
         param.me_method = me_method;
     param.no_mixed_refs = no_mixed_refs;
     param.b_bias = b_bias;
+    param.lag_threads = lag_threads;
     /* Both override the preset, like every other explicit tool flag. Note that
  * subme is not only an effort dial here: with no --me, the search method
  * follows it (hex below 8, UMH at 8 and above, motion.c:umh_allowed), so
@@ -7912,6 +8034,16 @@ static int cli_main(int argc, char **argv)
     g_threads_auto = nthreads <= 0;
     if (nthreads <= 0) nthreads = g_api->threads_auto();
     if (nthreads < 1) nthreads = 1;
+    /* one-pass ABR and a pass-2 VBV carry follow the GOP-worker count */
+    if (g_threads_auto && nthreads > Y264_AUTO_LAG_REF && param.rc.bitrate > 0 &&
+        (param.rc.method != YAH264_RC_2PASS ||
+         (param.rc.vbv_maxrate > 0 && param.rc.vbv_bufsize > 0)))
+        nthreads = Y264_AUTO_LAG_REF;
+    /* auto writes a Y264_AUTO_LAG_REF budget's bytes; GOP workers get their share */
+    if (g_threads_auto && nthreads > Y264_AUTO_LAG_REF && param.lag_threads == 0) {
+        g_lag_ref = Y264_AUTO_LAG_REF;
+        param.lag_threads = Y264_AUTO_LAG_REF;
+    }
     param.threads = nthreads;   /* let the library see the RESOLVED request --
  * stq keys on threads==1 (worker params inherit
  * this; only frame_threads is per-worker) */
