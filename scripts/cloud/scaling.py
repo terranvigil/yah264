@@ -156,7 +156,7 @@ def cells(n_cpu, smt, l3):
     return out + [("whole", 0, [], []), ("gops", 0, [], [])]
 
 
-def arms(row, n, y264, x264, crf, n_cpu, multi_l3):
+def arms(row, n, y264, x264, crf, n_cpu, multi_l3, base=None):
     y = [y264, "--input-y4m", "-", "--preset", "medium", "--cabac", "--transform-8x8",
          "--crf", str(crf), "--no-progress"]
     x = [x264, "--demuxer", "y4m", "--preset", "medium", "--crf", str(crf), "--quiet", "-"]
@@ -168,6 +168,8 @@ def arms(row, n, y264, x264, crf, n_cpu, multi_l3):
     out = {"y264": (yt, None), "x264": (xt, None)}
     if row not in ("1", "2"):
         out["y264-aa"] = (yt, None)
+    if base and row not in ("2", "4"):
+        out["y264-base"] = ([base] + yt[1:], None)
     if row == "whole" and n_cpu >= 32:
         out["y264-32"] = (y + ["--threads", "32", "--lag-threads", "16"], None)
     if multi_l3 and row in ("16", "8split", "whole", "gops"):
@@ -201,9 +203,9 @@ def run(a):
     ok = bootstrap()
     y264 = a.y264 or os.path.join(ok.get("Y264_BUILD8", ""), "cli/y264")
     x264 = a.x264 or ok.get("X264_ASM", "")
-    for b in (y264, x264):
+    for b in [y264, x264] + ([a.base] if a.base else []):
         if not os.access(b, os.X_OK):
-            sys.exit(f"scaling: no encoder at '{b}'; run bootstrap.sh, or pass --y264 and --x264")
+            sys.exit(f"scaling: no encoder at '{b}'; run bootstrap.sh, or pass --y264, --x264 or --base")
     smt, l3 = groups("topology/thread_siblings_list"), groups("cache/index3/shared_cpu_list")
     n_cpu = sum(map(len, smt))
     if not n_cpu:
@@ -241,7 +243,7 @@ def run(a):
             while f.read(1 << 24) and f.tell() < nbytes:
                 pass
         for row, n, enc, feed in plan:
-            todo = arms(row, n, y264, x264, a.crf, n_cpu, len(l3) > 1)
+            todo = arms(row, n, y264, x264, a.crf, n_cpu, len(l3) > 1, a.base)
             got = {k: [] for k in todo}
             names = list(todo)
             for rep in range(min(a.reps, 3) if row in ("1", "2") else a.reps):
@@ -296,9 +298,9 @@ def table(res):
         for arm, runs in c["runs"].items():
             if arm == "y264-aa":
                 continue
-            kind = "x264" if arm == "x264" else "y264"
-            b = base.get(c["clip"])
-            f = factors(runs, b["runs"][kind], c["n"]) if b and c["row"] != "gops" else {}
+            b = base.get(c["clip"], {"runs": {}})["runs"]
+            one = b.get(arm if arm in ("x264", "y264-base") else "y264")
+            f = factors(runs, one, c["n"]) if one and c["row"] != "gops" else {}
             print(f"{c['clip'][:17]:<18}{c['row']:<8}{arm:<13}{med(runs, 'wall'):>7.2f}{num(f.get('loss'))}"
                   + "".join(num(f.get(k)) for k in FACTORS)
                   + f"{100 * med(runs, 'sys') / med(runs, 'cpu'):>6.1f}"
@@ -383,6 +385,7 @@ def main():
     r.add_argument("--box", default=platform.node().split(".")[0], help="a name for the result")
     r.add_argument("--y264")
     r.add_argument("--x264")
+    r.add_argument("--base", help="a second y264 build, run as arm y264-base at 1 vCPU and from 8 up")
     r.add_argument("--work", default="scaling-work")
     r.add_argument("--out")
     q = s.add_parser("report")
