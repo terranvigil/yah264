@@ -1763,6 +1763,13 @@ static inline int rd_trellis(const y264_frame_t *f)
     return s_rd_trial ? 0 : f->trellis;
 }
 
+/* of the 16x16 B modes, and of the P shapes when intra is screened out, only
+ * SATD's pick is encoded */
+static int satd_pick_on(int subme)
+{
+    return (subme > 0 ? subme : 10) <= 6;
+}
+
 static int trellis_commit_on(int subme, int trellis)
 {
     /* trellis 2 = RDOQ in every mode decision, so the commit-only placement is
@@ -8098,6 +8105,33 @@ static double rd_b_mode(y264_frame_t *f, int mbx, int mby, int bmode, int l0ref,
     return j;
 }
 
+/* RD of B_Direct_16x16 from its built prediction, leaving the recon in rec. */
+static double rd_b_direct(y264_frame_t *f, int mbx, int mby,
+                          pixel pred[256], pixel cpred[2][256],
+                          long lam, struct inter_result *ir, int *trpre)
+{
+    IP_SCOPE_B(IP_RDTRIAL);
+    struct qp_chain qc; qp_save(f, &qc);
+    double j;
+    ir->part = 0;
+    ir->bpart = 0;
+    encode_inter_res_tp(f, mbx, mby, pred, cpred, 1, ir, lam, 0, trpre);
+    if (f->cabac) {
+        j = dist_mb_trial(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, ir, 1) / 256.0);
+        escr(4, f, mbx, mby, dist_mb(f, mbx, mby), j,
+             Y264_LAMJD(lam, est_bits_lb(f, ir) / 256.0));
+    } else {
+        int8_t nz[16 + 32]; save_mb_nnz(f, mbx, mby, nz);
+        y264_bs_t sb; y264_bs_init_count(&sb);        /* pricing only */
+        y264_bs_write_ue(&sb, 0);        /* mb_type B_Direct_16x16 */
+        write_inter_residual(&sb, f, mbx, mby, ir);
+        j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, y264_bs_pos_bits(&sb));
+        load_mb_nnz(f, mbx, mby, nz);
+    }
+    qp_load(f, &qc);
+    return j;
+}
+
 /* Evaluate one B prediction mode (0=L0,1=L1,2=Bi): build prediction, code the
  * residual, return J = SSD + lambda*bits, leaving the reconstruction in rec. */
 static double eval_b_mode(y264_frame_t *f, int mbx, int mby, int bmode, int l0ref,
@@ -8681,7 +8715,8 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
 #define ires (*pires)
 #define tmp (*ptmp)
 #define IRES_TAKE_TMP() do { struct inter_result *t_ = pires; pires = ptmp; ptmp = t_; } while (0)
-    int s4 = trellis_commit_on(f->subme, f->trellis);
+    const int satd_pick = satd_pick_on(f->subme);
+    int s4 = !satd_pick && trellis_commit_on(f->subme, f->trellis);
     s_rd_trial = s4;                /* S4: deadzone quant in the RD trials below */
 
     /* --- direct prediction (shared by B_Skip and B_Direct) --- */
@@ -9053,28 +9088,11 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
 
     /* B_Direct_16x16: direct prediction plus residual. */
     BPCUT(2);
-    struct qp_chain qc; qp_save(f, &qc);
+    struct qp_chain qc;
     double j;
-    if (direct_ok) {
-    idir.part = 0;
-    idir.bpart = 0;
-    IP_BEG(IP_RDTRIAL);
-    encode_inter_res_tp(f, mbx, mby, dp, dcp, 1, &idir, lam, 0, tp);
-    if (f->cabac) {
-        j = dist_mb_trial(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, &idir, 1) / 256.0);
-        escr(4, f, mbx, mby, dist_mb(f, mbx, mby), j,
-             Y264_LAMJD(lam, est_bits_lb(f, &idir) / 256.0));
-    } else {
-        save_mb_nnz(f, mbx, mby, nzbuf);
-        y264_bs_init_count(&sb);        /* pricing only */
-        y264_bs_write_ue(&sb, 0);        /* mb_type B_Direct_16x16 */
-        write_inter_residual(&sb, f, mbx, mby, &idir);
-        j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, y264_bs_pos_bits(&sb));
-        load_mb_nnz(f, mbx, mby, nzbuf);
-    }
-    qp_load(f, &qc);
-    IP_END();
-    if (j < best) { best = j; mode = 1; save_mb_rec(f, mbx, mby, snap_best); }
+    if (direct_ok && !satd_pick) {
+        j = rd_b_direct(f, mbx, mby, dp, dcp, lam, &idir, tp);
+        if (j < best) { best = j; mode = 1; save_mb_rec(f, mbx, mby, snap_best); }
     }
 
     /* B 16x16 (L0/L1/Bi) + two-partition (16x8/8x16) inter modes.
@@ -9102,7 +9120,9 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
  * phase reuses them -- no re-MC. --- */
         struct bpred_cache bpc;
         pixel p16[3][256], c16[3][2][256];
-        int satd16[3], rref = ref_bits(r0, f->nref);
+        int satd16[3], rank16[3];        /* rank16 adds the mode's type bits */
+        int rref = ref_bits(r0, f->nref);
+        int rank16min = 0x7fffffff;
         int satd16min = 0x7fffffff;      /* best 16x16-level SATD (incl mv-rate) */
         int bw16 = 0;                    /* .. and which mode holds it (QGATE) */
         long isi_pure = 0x7fffffff;      /* same winner, DISTORTION only (intra screen) */
@@ -9117,6 +9137,8 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
             int mr = b16_mv_rate(bm, mvL0, mvL1, pL0, pL1, rref, mlam);
             bd_d[bm] = d;
             satd16[bm] = d + mr;
+            rank16[bm] = satd16[bm] + (satd_pick ? mlam * (bm == 2 ? 4 : 2) : 0);
+            if (rank16[bm] < rank16min) rank16min = rank16[bm];
             if (satd16[bm] < satd16min) { satd16min = satd16[bm]; bw16 = bm; }
             if (d < isi_pure) isi_pure = d;
         }
@@ -9167,9 +9189,18 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         if (f->dark_surv > 0 && (!surv_rank || f->dark_surv < surv_rank) &&
             mb_dark_smooth(f, mbx, mby))
             surv_rank = f->dark_surv;
+        if (satd_pick) {
+            surv_rank = 1;
+            thresh16 = INT_MAX;
+            if (direct_ok && dsatd <= rank16min) {
+                j = rd_b_direct(f, mbx, mby, dp, dcp, lam, &idir, tp);
+                if (j < best) { best = j; mode = 1; save_mb_rec(f, mbx, mby, snap_best); }
+                thresh16 = 0;           /* no searched mode is encoded */
+            }
+        }
         if (surv_rank)                           /* ascending screening cost */
             for (int a = 1; a < 3; a++)
-                for (int b = a; b > 0 && satd16[rdord[b]] < satd16[rdord[b - 1]]; b--) {
+                for (int b = a; b > 0 && rank16[rdord[b]] < rank16[rdord[b - 1]]; b--) {
                     int t = rdord[b]; rdord[b] = rdord[b - 1]; rdord[b - 1] = t;
                 }
         /* the 16x16 survivors share one transform decision, taken on the

@@ -496,11 +496,11 @@ suggests moving it from 0.
 | `--no-chroma-me` | | | Accepted and ignored. The motion search here scores luma only. |
 | `--psy-rd` | float | 2.0 | Psychovisual RD strength. 0 disables. |
 | `--psy-trellis` | float | 0.0 | Psy-trellis strength. Around 1.0 suits grain. |
-| `-t`, `--trellis` | 0..2 | 1 | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. |
+| `-t`, `--trellis` | 0..2 | 1 | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. At `--subme` 6 and below, a 16x16 B mode is encoded once, as committed. |
 | `-A`, `--partitions` | list | preset (see below) | Partition shapes the mode decision may try: `p8x8`, `p4x4`, `b8x8`, `i8x8`, `i4x4`, `none`, `all`. See [What `--partitions` gates](#what---partitions-gates). |
 | `--p-part-gate` | lambdas | 400 | Skip the P splits where the 16x16 result costs under this many lambdas in a homogeneous neighborhood. See [the gates](#the-three-low-rate-decision-gates). |
 | `--b-preme-skip` | 0..4 | 0 (off); 2 at medium and faster when the longer side is 1920 or more | End a B macroblock at skip before its motion search when no coded mode could beat it. See [the gates](#the-three-low-rate-decision-gates). |
-| `--rd-surv-rank` | count | 0 (off) | RD at most this many candidates per set in the B tournament, ranked by screening cost. 0 keeps the score threshold alone. |
+| `--rd-surv-rank` | count | 0 (off) | RD at most this many candidates per set in the B tournament, ranked by screening cost. 0 keeps the score threshold alone. No effect at `--subme` 6 and below, which encode one. |
 | `--lr-settle` | SAD/pixel | preset (1 at `faster` and below, 0 from `fast` up; 2 at medium and `fast` when the longer side is 3840 or more) | End the lookahead's lowres block search at its predictor when that leaves under this much SAD per pixel. See [The lookahead's own fixed cost](#the-lookaheads-own-fixed-cost). |
 | `--lr-subgate` | SATD/pixel | 0 (off) | Skip the lowres subpel refine when the whole-pel winner is already under this much SATD per lowres pixel. |
 | `--mbt-depfloor` | 256ths | 0 (off) | Refuse the macroblock tree's deposit where the block's own propagation fraction is under this many 256ths. |
@@ -1293,7 +1293,8 @@ explicit value wins, and for partitions that means any list you give.
 
 subpel 2 is a capped diamond, and -1 an 8-neighbor square iterated to
 convergence. subme 8 and below uses the fast SATD partition path, and 9 and
-above full RD per partition.
+above full RD per partition. subme 6 and below also encodes only SATD's pick
+of the 16x16 B modes, and compares that one encode with skip.
 
 The partition column follows the resolved configuration, and `--log-level
 debug` prints it. The sub-8x8 P shapes come with the full-RD tier at subme 8,

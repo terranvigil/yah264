@@ -471,7 +471,8 @@ typedef struct {
  * (0 = off) */
     int rd_surv_rank;       /* RD at most this many SATD survivors per B
  * candidate set, by rank (0 = off, RD every
- * candidate inside the score threshold) */
+ * candidate inside the score threshold). No effect
+ * at subme 6 and below */
     int lr_settle;          /* end the lowres block search at its predictor
  * when that leaves under this much SAD per lowres
  * pixel (0 = off; see explicit_set) */

@@ -1617,6 +1617,7 @@ static void usage(const char *argv0)
         "  --rd-surv-rank N   RD at most N candidates per set in the B tournament,\n"
         "                     ranked by their screening cost (0 = off, the\n"
         "                     default: RD everything the score threshold admits).\n"
+        "                     No effect at --subme 6 and below.\n"
         "  --subpel N         refinement PATTERN, no x264 equivalent: 0 square,\n"   /* x264-ok */
         "                     1 diamond, 2 capped diamond (default from --preset;\n"
         "                     medium = 2). Set by the preset separately from --subme.\n"

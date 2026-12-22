@@ -14,6 +14,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
   the opening QP during the noise, and spends its rate after it;
 - ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
   superfast the rate-factor ledger;
+- --rd-surv-rank moves subme 7 and not subme 6;
 - with no mb-tree, ABR opens at 8 threads on the QP it opens on at 1;
 - a P's --nal-hrd QP floor lasts to the next P at superfast, or each P is
   coded again and again.
@@ -115,6 +116,12 @@ def main():
             check(same != moves, f"--abr-model rf {'moves' if moves else 'leaves'} {preset}")
 
         src = os.path.join(d, "grain.y4m")
+        grain(src, [16] * 24)
+        for subme, moves in ("6", False), ("7", True):
+            sm = ("--crf", "26", "--subme", subme)
+            same = encode(enc, src, *sm)[0] == encode(enc, src, *sm, "--rd-surv-rank", "1")[0]
+            check(same != moves, f"--rd-surv-rank 1 {'moves' if moves else 'leaves'} --subme {subme}")
+
         grain(src, [4] * 6 + [90] * 40)
         opening = []
         for threads in "1", "8", "8", "8":

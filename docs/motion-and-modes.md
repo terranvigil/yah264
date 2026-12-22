@@ -187,7 +187,7 @@ each row on its own:
 | A 9/8 intra admission margin | no quality gain: it reads neutral against 1.5x (median 0.00%, worst sintel +0.29%). Whether its speed is worth taking is open |
 | Decimate head weight 2 | +1.09% mean, sintel +9.6%: lets an adjacent nonzero pair be dropped |
 | Decimate threshold 4 with the shipped table, or thresholds 6/4 | +0.92% mean at 4, sintel +9.1%. RDOQ already drops marginal coefficients, so 6/4 over-decimates |
-| A top-1 SATD gate between 16x16 Bi and uni | bus loses. Co-clustered modes need to both reach RD |
+| A top-1 SATD gate between 16x16 Bi and uni at medium | bus loses. Co-clustered modes need to both reach RD. `--subme 6` and below take it for speed |
 
 ## Open questions
 
