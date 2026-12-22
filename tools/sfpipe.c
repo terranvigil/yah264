@@ -17,7 +17,7 @@
  * (deblock + border-extend + hpel band) run inline on the same thread
  * between rows, so each row's reconstruction is final as soon as it is coded.
  * - Frame i's ME reads frame i-1's actual recon/hpel, row-gated with the
- * staircase's own publish/consume budget (stair_trailer_task's bounds) and
+ * staircase's own publish/consume budget (stair_trail_rows's bounds) and
  * the fixed vertical MV clamp 16*LAG-24 px via f.stair_clamp0_poc.
  * - The P-slice weighted-prediction estimate uses the staircase's source-DC
  * substitution when pipelined (the reference recon is still streaming).
@@ -208,7 +208,7 @@ static void ext_bottom(pixel *p, int stride, int w, int h, int b)
                p + (size_t)(h - 1) * stride - b, ((size_t)w + 2 * b) * sizeof(pixel));
 }
 
-/* The per-row consumability pipeline: stair_trailer_task's body (minus the
+/* The per-row consumability pipeline: stair_trail_rows's body (minus the
  * colmv commit -- no B frames, no temporal direct), run INLINE on the frame's
  * own thread. Row j requires analysis rows <= j+1 complete (deblock j+1's top
  * edge rewrites the last rows of j). */

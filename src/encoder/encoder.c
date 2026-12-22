@@ -764,7 +764,7 @@ static int stair_wide_rc_ok(const yah264_encoder_t *e)
  * rows <= 16(r+LAG)-6, and a producer at pub >= r+LAG has written final luma
  * rows 16(r+LAG)+13, hpel rows 16(r+LAG)+10 and (4:2:0) final chroma rows
  * 8(r+LAG)-4 vs 8(r+LAG)+6. Both sides are properties of ONE function,
- * stair_trailer_task, parameterised only by a struct stair_prog -- and a
+ * stair_trail_rows, parameterised only by a struct stair_prog -- and a
  * reference B under BDEPTH runs that same function verbatim. So the bound
  * transfers by identity of the producer, not by re-derivation, and the slack
  * (10 rows in the tightest plane) is independent of LAG.
@@ -855,9 +855,8 @@ static int stair_wide_rc_ok(const yah264_encoder_t *e)
  * because the victim's buffer reaches a writer ONLY through the slot handout
  * below, and that handout is exactly what the pool replaces. Where the pool
  * cannot serve -- absent (every non-wide encode) or exhausted -- `!dpbp_recycle`
- * falls through to `stair_slot_readers_wait`, which is a STRICT SUPERSET of the
- * guard on the entry actually handed out: same readset test, and it also syncs
- * the TRAILER, which the guard does not.
+ * falls through to `stair_slot_readers_wait`, which covers the guard on the
+ * entry actually handed out: same readset test, same driver and runner syncs.
  *
  * So the guard is not weakened, it is relocated to the one branch that needs it.
  * The DPB BOOKKEEPING the eviction does (`used = 0`, the slot scan) is untouched
@@ -1084,7 +1083,7 @@ static void pad_input(yah264_encoder_t *e, const yah264_picture_t *pic)
 static void plane_free(pixel *interior, int w, int b, int vmul);
 
 /* The buffers a slot holds right now. Captured by anything that writes a
- * picture's CONTENT later than it took the slot -- the anchor trailer and the
+ * picture's CONTENT later than it took the slot -- the anchor's trailing rows and the
  * reference-B content commit both do -- because a slot recycled again in the
  * meantime points at the NEXT picture's bag, and the deferred write would land
  * in it. With slot-owned buffers the distinction does not exist and a plain
@@ -4281,8 +4280,8 @@ int yah264_frame_thread_cap(int width, int height)
  * that is the wanted reach, converted back into whole LAG rows, floored at
  * Y264_STAIR_LAG and rounded up to a whole unit. MARGIN_PX is 24 px, three macroblock rows, which is
  * already the same "-24" baked into Y264_STAIR_MVY_MAX's 16*LAG-24 -- not a
- * coincidence, both mark the same producer-side trailer margin
- * (stair_trailer_task's fin_l = 16j+13 vs a consumer touching up to 16j-6:
+ * coincidence, both mark the same producer-side trailing margin
+ * (stair_trail_rows's fin_l = 16j+13 vs a consumer touching up to 16j-6:
  * the two constants are the two sides of one inequality).
  *
  * SOUNDNESS: the floor (never returning less than Y264_STAIR_LAG) is the only
@@ -4306,7 +4305,7 @@ static int stair_lag_for(int height_in_mbs, int pool_threads)
 {
     if (height_in_mbs < 1) height_in_mbs = 1;
     if (pool_threads < 1) pool_threads = 1;
-    const long MARGIN_PX = 24;                      /* 3 MB rows of trailer */
+    const long MARGIN_PX = 24;                      /* 3 MB rows of trailing */
     long height_px = (long)height_in_mbs * 16;
     long max_range = (height_px + MARGIN_PX) / pool_threads - MARGIN_PX;
     long want_px = max_range / 2;                   /* half reserved, half free */
@@ -13869,33 +13868,35 @@ struct stair_burst;
  * analysis-row progress its wavefront feeds, the trailing pipeline's state, and
  * the published watermark its consumers gate on. The burst's P anchor always
  * has one; under Y264_STAIR_BDEPTH a burst REFERENCE B gets an identical one
- * (same trailer, same LAG budget), which is what lets the leaves staircase
- * against it instead of waiting for it to complete. */
+ * (same trailing, same LAG budget), but its rows trail only after its whole
+ * analysis. */
 struct stair_prog {
     yah264_encoder_t *enc;
 
-    pthread_mutex_t amx;            /* analysis-row progress (cells -> trailer) */
+    pthread_mutex_t amx;            /* analysis-row progress (cells -> trailing) */
     pthread_cond_t  acv;
     _Atomic int     arow;           /* analysis rows completed */
 
-    pthread_mutex_t pmx;            /* consumable-row publish (trailer -> gates) */
+    pthread_mutex_t pmx;            /* consumable-row publish (trailing -> gates) */
     pthread_cond_t  pcv;
     _Atomic int     pub;            /* highest trailing row done; hmb = fully done */
 
     int       hmb;                  /* gate clamp bound (= full completion) */
 
-    /* trailer inputs, aimed per dispatch at the picture being streamed */
+    /* trailing inputs, aimed per dispatch at the picture being streamed */
     y264_frame_t     *f;            /* its analyze/deblock frame (private grids) */
     struct dpb_entry *slot;         /* the DPB slot it was committed to */
     struct dpb_bag    bag;          /* and the buffers that slot lent it, captured
- * at dispatch: the trailer streams content
+ * at dispatch: trailing streams content
  * for rows on end, and by the last one the
  * slot may be lending a later picture. */
-    int32_t  *hp_scratch;           /* hpel band scratch (single trailing thread) */
+    int32_t  *hp_scratch;           /* hpel band scratch (tbusy's holder) */
     const int *l0poc; int l0n, l1poc0;  /* POC set for the colmv resolve */
     int       ext_done_l, ext_done_c;   /* rows already left/right border-extended */
+    _Atomic int tbusy;              /* a thread is trailing rows */
+    int       tj;                   /* the next row to trail (tbusy's holder) */
     int       hp_done;              /* hpel rows built, in [-B, ph+B) row space */
-    /* Reference-B flavour: the burst whose refb_done watermark this trailer
+    /* Reference-B flavour: the burst whose refb_done watermark its runner
  * fires when its content is fully committed (NULL for the anchor). */
     struct stair_burst *refb_of;
 };
@@ -13903,7 +13904,7 @@ struct stair_prog {
 struct stair_burst {
     yah264_encoder_t *enc;
 
-    struct stair_prog P;            /* the anchor's row progress + trailer */
+    struct stair_prog P;            /* the anchor's row progress + trailing */
     struct stair_gate gate;         /* what THIS anchor's own rows wait on */
     /* v6: the fly's REFERENCE-B watermark, when this launch replaced the wait
  * for that reference B's content with a row gate on it. Decided in the wait
@@ -13913,7 +13914,7 @@ struct stair_burst {
     struct stair_burst *rbgate_of;
     unsigned            rbgate_seq;     /* its seq then: the chain re-checks it */
 
-    ntp_bg_t   *runner, *trailer;   /* anchor analyze+emit / trailing pipeline */
+    ntp_bg_t   *runner;             /* anchor analyze + emit */
 
     /* in-flight anchor state */
     y264_frame_t  f;
@@ -13937,7 +13938,7 @@ struct stair_burst {
 
     long     dauto[2];              /* Y264_DIRECT_AUTO: this burst's frames' counts */
     int      dauto_temporal;        /* ...and the mode its launch decided for them */
-    int      joined;                /* runner+trailer synced; burst is serial now */
+    int      joined;                /* runner synced; burst is serial now */
     _Atomic int live;               /* launched, not yet drained: this slot's
  * readset is part of the eviction union.
  * Raised at the END of stair_launch (so a
@@ -14096,13 +14097,13 @@ struct stair_chain {
     int      serial_done;
 
     /* v5 (Y264_STAIR_BDEPTH): the burst's REFERENCE B streams through a
- * consumability pipeline of its own -- an identical stair_prog + trailer --
- * so the mini-GOP's leaves staircase against it instead of waiting for it
- * to complete. One reference B is in flight per CHAIN (the covered shapes
+ * consumability pipeline of its own -- an identical stair_prog --
+ * so the mini-GOP's leaves wait for its analysis and first rows, not for
+ * its emit. One reference B is in flight per CHAIN (the covered shapes
  * hold exactly one per burst), which is what made one set of machinery
  * serve the whole encoder while one chain ran. */
     struct stair_prog rprog;        /* the in-flight reference B's progress */
-    ntp_bg_t *brunner, *btrailer;   /* its analyze+emit / trailing pipeline */
+    ntp_bg_t *brunner;              /* its analyze + emit */
     struct fpipe_leaf *refb_pipe;   /* the leaf it is running in (NULL = none) */
     struct dpb_entry  *refb_slot;   /* its DPB slot: what a later prep gates on */
     int      bdepth_ok;             /* machinery allocated */
@@ -14232,6 +14233,8 @@ static void stair_prog_reset(struct stair_prog *P, y264_frame_t *f,
                              int l1poc0, struct stair_burst *refb_of)
 {
     atomic_store_explicit(&P->arow, 0, memory_order_relaxed);
+    P->tj = 0;
+    atomic_store_explicit(&P->tbusy, 0, memory_order_relaxed);
     atomic_store_explicit(&P->pub, -1, memory_order_relaxed);
     P->f = f;
     P->slot = slot;
@@ -14247,7 +14250,6 @@ static void stair_burst_free(yah264_encoder_t *e, struct stair_burst *B)
     int pw[3] = { e->padded_w, e->padded_w / e->sub_w, e->padded_w / e->sub_w };
     int pb[3] = { Y264_LUMA_BORDER, Y264_CHROMA_BORDER, Y264_CHROMA_BORDER };
     if (B->runner)  ntp_bg_destroy(B->runner);      /* bursts always join first */
-    if (B->trailer) ntp_bg_destroy(B->trailer);
     struct w2_gen *G = &B->g;
     free(G->nnz[0]); free(G->nnz[1]); free(G->nnz[2]);
     free(G->i4mode); free(G->mbcbp);
@@ -14279,7 +14281,6 @@ static void stair_free(yah264_encoder_t *e)
             continue;
         if (st->chain[k].driver) ntp_bg_sync(st->chain[k].driver);
         if (st->bur[k].runner)   ntp_bg_sync(st->bur[k].runner);
-        if (st->bur[k].trailer)  ntp_bg_sync(st->bur[k].trailer);
         atomic_store_explicit(&st->bur[k].live, 0, memory_order_release);
     }
     st->nlive = 0; st->fly = NULL;
@@ -14288,7 +14289,6 @@ static void stair_free(yah264_encoder_t *e)
         if (C->driver)   ntp_bg_destroy(C->driver);
         if (C->bemit)    ntp_bg_destroy(C->bemit);
         if (C->brunner)  ntp_bg_destroy(C->brunner);
-        if (C->btrailer) ntp_bg_destroy(C->btrailer);
         if (C->bdepth_ok) stair_prog_free(&C->rprog);
     }
     for (int k = 0; k < Y264_STAIR_K; k++)
@@ -14328,7 +14328,6 @@ static int stair_burst_alloc(yah264_encoder_t *e, struct stair_burst *B)
     int pok = stair_prog_init(&B->P, e);
     B->gate.n = 0;
     B->runner = ntp_bg_create_named("y264-anchor");
-    B->trailer = ntp_bg_create_named("y264-trailer");
     /* anchor-private generation (w2_gen shape + mbqp) */
     size_t mvcount = (size_t)e->mv_stride * e->height_in_mbs * 4;
     size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
@@ -14355,7 +14354,7 @@ static int stair_burst_alloc(yah264_encoder_t *e, struct stair_burst *B)
     G->mbtree_off = e->mbtree_off ? malloc(nmb) : NULL;
     G->rbsp = malloc(e->rbsp_cap);
     B->mbqp = e->mbqp ? malloc(nmb) : NULL;
-    return B->runner && B->trailer && pok &&
+    return B->runner && pok &&
            G->nnz[0] && G->nnz[1] && G->nnz[2] && G->i4mode && G->mbcbp &&
            G->mvx && G->mvy && G->mvx1 && G->mvy1 && G->refidx && G->refidx1 &&
            G->mvdx && G->mvdy && G->mvdx1 && G->mvdy1 && G->rbsp &&
@@ -14433,15 +14432,17 @@ static int stair_ready(yah264_encoder_t *e)
     return e->st_state == 1;
 }
 
+static void stair_arow_finish(struct stair_prog *P, int hmb);
 /* Producer hook: fired by the wavefront worker that completes the LAST cell of
- * anchor row mby (rows complete in increasing order). Wakes the trailer. */
+ * anchor row mby (rows complete in increasing order). Only waits for the whole
+ * picture sleep on arow, so only the last row signals. */
 static void stair_row_done(void *ctx, int mby)
 {
     struct stair_prog *P = ctx;
-    pthread_mutex_lock(&P->amx);
-    atomic_store_explicit(&P->arow, mby + 1, memory_order_release);
-    pthread_cond_signal(&P->acv);
-    pthread_mutex_unlock(&P->amx);
+    if (mby + 1 < P->hmb)
+        atomic_store(&P->arow, mby + 1);
+    else
+        stair_arow_finish(P, P->hmb);
 }
 
 static void stair_arow_wait(struct stair_prog *P, int need)
@@ -14468,9 +14469,9 @@ static void stair_arow_finish(struct stair_prog *P, int hmb)
 /* The publish twin of stair_arow_finish: raise the watermark to hmb and wake
  * everyone, for a picture that will never publish the rest itself. A chain that
  * bails between arming a reference-B watermark (its prep) and launching its
- * trailer (its encode) would otherwise leave a row gater waiting on rows nobody
- * is going to write. Monotone raise under pmx, so it is safe even if the
- * trailer is publishing concurrently -- but callers only use it after the join,
+ * runner (its encode) would otherwise leave a row gater waiting on rows nobody
+ * is going to write. Monotone raise under pmx, so it is safe even if rows are
+ * being published concurrently -- but callers only use it after the join,
  * where "no more rows are coming" is what makes the value honest. */
 static void stair_pub_finish(struct stair_prog *P, int hmb)
 {
@@ -14481,8 +14482,7 @@ static void stair_pub_finish(struct stair_prog *P, int hmb)
     pthread_mutex_unlock(&P->pmx);
 }
 
-/* Block until this picture's trailer has published every row (used by an emit
- * that would otherwise race the trailer's reads of the same grids). */
+/* Block until every row of this picture is published. */
 static void stair_pub_wait_all(struct stair_prog *P, int hmb)
 {
     if (atomic_load_explicit(&P->pub, memory_order_acquire) >= hmb)
@@ -14530,17 +14530,21 @@ static void stair_extend_bottom(pixel *p, int stride, int w, int h, int b)
                p + (size_t)(h - 1) * stride - b, ((size_t)w + 2 * b) * sizeof(pixel));
 }
 
-/* The trailing per-row consumability pipeline, on its own background thread.
- * Row j: wait for analysis rows <= j+1 (deblocking row j writes into every
- * pixel row of j near vertical edges, including row 15, which analysis row j+1
- * reads for intra prediction -- so wait until it has read them), deblock row j,
- * extend the newly-FINAL rows' left/right borders, build the hpel band, commit
- * the colmv rows into the DPB slot, publish. Byte-identical to the serial
- * deblock-frame + extend_borders + dpb_store hpel/colmv (same ops, same order
- * within each dependency chain). */
-static void stair_trailer_task(void *arg)
+/* Row j may trail once rows <= j+1 are analyzed: deblocking row j writes into
+ * every pixel row of j near vertical edges, including row 15, which analysis
+ * row j+1 reads for intra prediction. */
+static int stair_trail_ready(struct stair_prog *P, int j)
 {
-    struct stair_prog *P = arg;
+    return j < P->hmb && atomic_load(&P->arow) >= (j + 2 < P->hmb ? j + 2 : P->hmb);
+}
+
+/* The trailing per-row consumability pipeline. Row j: deblock it, extend the
+ * newly-FINAL rows' left/right borders, build the hpel band, commit the colmv
+ * rows into the DPB slot, publish. Byte-identical to the serial deblock-frame
+ * + extend_borders + dpb_store hpel/colmv (same ops, same order within each
+ * dependency chain). */
+static void stair_trail_rows(struct stair_prog *P)
+{
     yah264_encoder_t *e = P->enc;
     y264_frame_t *f = P->f;
     struct dpb_bag *g = &P->bag;      /* the picture's buffers, not the slot's */
@@ -14553,9 +14557,8 @@ static void stair_trailer_task(void *arg)
     const int cmargin = e->cf_idc == 3 ? 3 : 2; /* rows deblock j+1 still touches */
     const size_t mrow = (size_t)e->mv_stride * 4;   /* mv-grid cells per MB row */
 
-    for (int j = 0; j < hmb; j++) {
-        int last = (j == hmb - 1);
-        stair_arow_wait(P, last ? hmb : j + 2);
+    for (; stair_trail_ready(P, P->tj); P->tj++) {
+        const int j = P->tj, last = (j == hmb - 1);
         y264_deblock_rows(f, j, j + 1);
         /* FINAL pixel rows after deblocking row j (deblock j+1's top edge still
  * rewrites the last 3 luma / cmargin chroma rows of row j). */
@@ -14605,6 +14608,30 @@ static void stair_trailer_task(void *arg)
         }
         stair_publish(P, last ? hmb : j);
     }
+}
+
+/* row_tail hook: trail every ready row, unless another thread is at it. That
+ * one looks again after its release, so a row finished meanwhile is not missed
+ * (both sides store, then load the other's flag, seq_cst). */
+static void stair_trail(void *ctx)
+{
+    struct stair_prog *P = ctx;
+    int j;
+    do {
+        if (atomic_exchange(&P->tbusy, 1))
+            return;
+        stair_trail_rows(P);
+        j = P->tj;
+        atomic_store(&P->tbusy, 0);
+    } while (stair_trail_ready(P, j));
+}
+
+/* The runner's end of it, once its analyze returned and no worker is left in
+ * a row: trail what remains (every row after a serial analyze). */
+static void stair_trail_finish(struct stair_prog *P)
+{
+    stair_arow_finish(P, P->hmb);
+    stair_trail(P);
     /* Reference-B flavour: its DPB content (recon + borders + hpel + colmv) is
  * now complete -- release the arrival-side readers the next anchor's launch
  * holds on refb_done. */
@@ -14618,23 +14645,20 @@ static void stair_trailer_task(void *arg)
 }
 
 /* Anchor runner: the wavefront analyze (on pool_a; the per-row hooks feed the
- * trailer) followed by the entropy emit -- which reads only the decision grids,
- * never recon, so it overlaps the B side freely. No TPROF here (the buckets are
- * unsynchronised main-thread accumulators). */
+ * trailing rows) followed by the entropy emit -- which reads only the decision
+ * grids, never recon, so it overlaps the B side freely. No TPROF here (the
+ * buckets are unsynchronised main-thread accumulators). */
 static void stair_runner_task(void *arg)
 {
     struct stair_burst *B = arg;
     y264_frame_t *f = &B->f;
     y264_me_set_hpel((const y264_hpel_ref_t *)f->hpel_ctx, f->hpel_n, f->hpel_stride);
     y264_emit_job_t *job = y264_frame_analyze(f);
-    stair_arow_finish(&B->P, f->hmb);
+    stair_trail_finish(&B->P);
     /* The entropy emit walks the burst's decision grids -- and the CAVLC intra
  * path RE-writes the motion field it authored (set_mb_intra_motion, same
- * values), which would race the trailer's bS reads. Emit only after the
- * trailer has consumed everything; it finishes promptly (analyze is done,
- * the publish above unblocks its last rows), so this costs ~one row's
- * trailing work, not a pipeline stage. */
-    stair_pub_wait_all(&B->P, f->hmb);
+ * values), which would race the trailing deblock's bS reads. Emit only after the
+ * trailing pipeline has consumed everything. */
     emit_picture(f, job, &B->hdr, &B->bs, &B->cb, B->cabac, &B->sm);
     B->size = slice_map_bytes(&B->sm);
 }
@@ -14717,8 +14741,8 @@ static int dpbp_recycle(yah264_encoder_t *e, struct dpb_entry *d, pixel *rec[3])
  * picture's writer and its half-pel triple is rebuilt IN PLACE. Those two have
  * different lifetimes, and that is the trap. The PLANE travels with the picture
  * (the swap below moves it out), but the HPEL belongs to the SLOT -- it is
- * allocated once per slot and every occupant's trailer refills the same three
- * buffers. So a burst still searching that picture is reading half-pel planes
+ * allocated once per slot and every occupant's trailing rows refill the same
+ * three buffers. So a burst still searching that picture is reading half-pel planes
  * the next occupant overwrites, and it does not even have a stale pointer to
  * show for it. Wait for those readers.
  *
@@ -14755,15 +14779,14 @@ static void stair_slot_readers_wait(yah264_encoder_t *e, const struct dpb_entry 
         if (!hit)
             continue;
         ntp_bg_sync(stair_ch(st, F)->driver);   /* its B chain */
-        ntp_bg_sync(F->runner);                 /* its anchor's analyze+emit */
-        ntp_bg_sync(F->trailer);                /* and the trailer that WRITES
- * this slot's hpel */
+        ntp_bg_sync(F->runner);                 /* its anchor's analyze+emit,
+ * which WRITES this slot's hpel */
     }
 }
 
 /* DPB bookkeeping for the in-flight anchor, done UP FRONT so the B preps can
  * resolve their list-1 reference to it; the slot's CONTENT (recon rows, hpel,
- * colmv) streams in via the trailer. Mirrors dpb_store's eviction + slot
+ * colmv) streams in as its rows trail. Mirrors dpb_store's eviction + slot
  * selection EXACTLY (keep in sync). The anchor's write target (captured into
  * st->f.rec at prep, == pre-swap e->rec) becomes the slot's plane; the slot's
  * old buffer becomes the NEXT frame's e->rec, untouched until after the burst. */
@@ -14811,7 +14834,7 @@ static struct dpb_entry *stair_dpb_begin(yah264_encoder_t *e, int poc)
  * this B row's clamped reach (see the LAG budget above -- now
  * P->enc->stair_lag, computed once at open by stair_lag_for, not the fixed
  * Y264_STAIR_LAG constant). Used by the SERIAL fallback analyze (first cell of
- * each row); the trailer always reaches pub == hmb, so no deadlock. On the
+ * each row); trailing always reaches pub == hmb, so no deadlock. On the
  * pool path the non-blocking twin below gates the CLAIM instead, so this
  * check passes instantly there. */
 static void stair_row_gate(void *ctx, int mby)
@@ -14862,7 +14885,7 @@ static void stair_record_replay(struct stair_burst *B, pixel *const pl[3], int d
 
 /* Record the anchor's replay exactly once, in coding order: before the first
  * B's. The first B of a burst always list-1-references the anchor, so its
- * completion implies the trailer published everything (pixels+borders final). */
+ * completion implies every anchor row is published (pixels+borders final). */
 static void stair_record_anchor_out(struct stair_burst *B)
 {
     if (B->anchor_out_rec)
@@ -14913,7 +14936,7 @@ static int stair_stash_picture(struct stair_burst *B, int ref_idc,
     return sm->n ? 0 : -1;
 }
 
-/* Join the in-flight anchor's COMPUTE: wait for runner + trailer (and retire
+/* Join the in-flight anchor's COMPUTE: wait for its runner (and retire
  * the trailing B emit). No output side effects -- the NAL assembly happens at
  * stair_drain. Idempotent; from here the burst is serial (post-join B's code
  * serially into the stash). */
@@ -14927,9 +14950,9 @@ static int stair_join_compute(yah264_encoder_t *e, struct stair_burst *B)
     if (stair_bemit_drain(e, B) < 0)        /* retire the trailing B emit */
         return -1;
     if (B->async) {
-        ntp_bg_sync(B->runner); ntp_bg_sync(B->trailer);
+        ntp_bg_sync(B->runner);
     } else {
-        TPROF(TP_ANALYZE, { ntp_bg_sync(B->runner); ntp_bg_sync(B->trailer); });
+        TPROF(TP_ANALYZE, { ntp_bg_sync(B->runner); });
     }
     B->joined = 1;
     if (B->size == 0)
@@ -15494,7 +15517,7 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
         STPROF(B, TP_DEBLOCK, y264_deblock_frame(f));
     /* Recon replay, coding order (recorded here; FIRED at the drain, on the
  * API thread). The FIRST B of a burst always list-1-references the anchor,
- * so its completion implies the trailer published everything (its last row
+ * so its completion implies every anchor row is published (its last row
  * gated on pub == hmb) -> the anchor's replay is due now. */
     if (stair_refb_join(e, B) < 0)          /* v5: its NAL precedes this leaf's */
         return -1;
@@ -15537,11 +15560,12 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
 }
 
 /* v5 reference-B runner: the anchor runner's shape, on a leaf. Its analyze is a
- * gated job on the shared pool (its own list-1 is the in-flight anchor), the
- * per-row hooks feed its trailer, and the entropy emit waits for that trailer
- * to finish -- the CAVLC intra path rewrites the motion field the trailer's bS
- * and colmv reads walk. Everything it touches is leaf-private plus its DPB
- * slot's content, so it overlaps its own leaves freely. */
+ * gated job on the shared pool (its own list-1 is the in-flight anchor). A B
+ * analyze fires no per-row hooks, so this thread trails every row after it, and
+ * the entropy emit starts after the last one -- the CAVLC intra path rewrites
+ * the motion field the trailing bS and colmv reads walk. Everything it touches
+ * is leaf-private plus its DPB slot's content, so it overlaps its own leaves
+ * freely. */
 static void stair_refb_runner_task(void *arg)
 {
     /* The CHAIN, not the encoder: finding the leaf through e->st->refb_pipe
@@ -15553,33 +15577,29 @@ static void stair_refb_runner_task(void *arg)
     y264_frame_t *f = &L->f;
     y264_me_set_hpel((const y264_hpel_ref_t *)f->hpel_ctx, f->hpel_n, f->hpel_stride);
     y264_emit_job_t *job = y264_frame_analyze(f);
-    stair_arow_finish(&C->rprog, f->hmb);
-    stair_pub_wait_all(&C->rprog, f->hmb);
+    stair_trail_finish(&C->rprog);
     emit_picture(f, job, &L->hdr, &L->bs, &L->cb, L->cabac, &L->sm);
     L->size = slice_map_bytes(&L->sm);
 }
 
-/* Launch the burst's reference B into its own pipeline and RETURN: its rows
- * become consumable one at a time (deblock -> borders -> DPB hpel band ->
- * colmv -> publish), so the leaves that follow in coding order start against
- * its watermark instead of its completion. The DPB bookkeeping already ran at
- * its prep (v4's commit_begin); the trailer streams the content and fires the
- * burst's refb_done when it lands. */
+/* Launch the burst's reference B into its own pipeline and RETURN. Its rows
+ * become consumable (deblock -> borders -> DPB hpel band -> colmv -> publish)
+ * once its whole analysis is done, so the leaves that follow in coding order
+ * wait for that but not for its emit. The DPB bookkeeping already ran at its
+ * prep (v4's commit_begin); the runner commits the content and then fires the
+ * burst's refb_done. */
 static void stair_launch_refb(yah264_encoder_t *e, struct stair_burst *B,
                               struct fpipe_leaf *L)
 {
     struct stair_chain *C = stair_ch(e->st, B);
-    L->f.row_done = stair_row_done;
-    L->f.row_done_ctx = &C->rprog;
     C->refb_pipe = L;
-    ntp_bg_submit(C->btrailer, stair_trailer_task, &C->rprog);
     ntp_bg_submit(C->brunner, stair_refb_runner_task, C);
 }
 
 /* Retire the pipelined reference B, in coding order: it precedes every leaf of
  * its mini-GOP, so its NAL and recon replay are recorded before theirs (the
  * callers below join it just before their own stash). Its content commit and
- * the refb_done fire happened inside the trailer. */
+ * the refb_done fire happened inside the runner. */
 static int stair_refb_join(yah264_encoder_t *e, struct stair_burst *B)
 {
     struct stair_chain *C = stair_ch(e->st, B);
@@ -15590,11 +15610,10 @@ static int stair_refb_join(yah264_encoder_t *e, struct stair_burst *B)
  * picks the task up, which may not have happened yet. */
     STPROF(B, TP_ANALYZE, {
         ntp_bg_sync(C->brunner);
-        ntp_bg_sync(C->btrailer);
     });
     C->refb_pipe = NULL;
     C->refb_slot = NULL;
-    L->commit_slot = NULL;                  /* the trailer committed the content */
+    L->commit_slot = NULL;                  /* the runner committed the content */
     if (L->size == 0)
         { slice_overflow_warn(); return -1; }                          /* CAVLC overflow (mirrors serial) */
     /* The reference B's last row gated on the anchor's full publish, so the
@@ -15840,7 +15859,7 @@ static void stair_chain(yah264_encoder_t *e, struct stair_burst *B)
  * unlike the anchor's own list-0 search that read is neither clamped nor
  * row-gated -- without width, the drain-before-submit makes the predecessor
  * complete by construction. Under width that guarantee is restored
- * explicitly: wait for its trailer to publish everything before the first
+ * explicitly: wait until every row of it is published before the first
  * prep. Costs the chain nothing in steady state (the anchor's own wavefront
  * staircases against the same watermark and finishes later), and it still
  * leaves the predecessor's whole B chain -- the part width exists to overlap
@@ -15853,8 +15872,8 @@ static void stair_chain(yah264_encoder_t *e, struct stair_burst *B)
  * missing piece would be a leaf-side list-0 clamp. A leaf claims row r
  * only when its own gate is open, i.e. some producer P (its burst's
  * anchor, or the burst's pipelined reference B) has pub >= min(r+LAG,
- * hmb). pub >= q implies arow >= q (stair_trailer_task waits arow >=
- * j+2 before publishing j), so analysis row q-1 was CLAIMED, which
+ * hmb). pub >= q implies arow >= q (stair_trail_rows needs arow >=
+ * j+2 to publish j), so analysis row q-1 was CLAIMED, which
  * required the previous anchor's pub >= min(q-1+LAG, hmb). Substituting
  * q = min(r+LAG, hmb) gives previous-anchor pub >= min(r+2*LAG-1, hmb)
  * when r+LAG <= hmb, and == hmb otherwise. Both dominate min(r+LAG,
@@ -16009,9 +16028,9 @@ static void stair_chain(yah264_encoder_t *e, struct stair_burst *B)
         pthread_mutex_unlock(&B->P.pmx);
     }
     /* And any ROW GATER on the reference-B watermark, for the same reason one
- * launch further out: the arm happens at prep, the trailer that drives it to
+ * launch further out: the arm happens at prep, the runner that drives it to
  * hmb in phase 2, and a bail between the two writes no rows at all.
- * stair_join_compute above has already synced that trailer (via
+ * stair_join_compute above has already synced its runner (via
  * stair_refb_join) when there was one, so "no more rows are coming" holds
  * here whether or not it ever ran. */
     if (B->async && B->bdepth)
@@ -16091,15 +16110,14 @@ static int stair_async_ready(yah264_encoder_t *e)
                 }
             }
         }
-        /* v5: each chain's reference-B pipeline -- its own runner/trailer + row
+        /* v5: each chain's reference-B pipeline -- its own runner + row
  * progress. Failure is not fatal (that burst falls back to the
  * run-to-completion reference B), so it never clears `ok`, and it is
  * per chain for the same reason as everything above it. */
         for (int c = 0; ok && stair_bdepth_on() && c < Y264_STAIR_K; c++) {
             struct stair_chain *C = &st->chain[c];
             C->brunner = ntp_bg_create_named("y264-brunner");
-            C->btrailer = ntp_bg_create_named("y264-btrailer");
-            C->bdepth_ok = C->brunner && C->btrailer && stair_prog_init(&C->rprog, e);
+            C->bdepth_ok = C->brunner && stair_prog_init(&C->rprog, e);
         }
         /* hpel_ensure_ws grows e->hpel_scratch_ws with an unlocked realloc, and
  * a leaf's DPB content commit calls hpel_build_ref_on from a chain
@@ -16152,7 +16170,7 @@ static const struct stair_burst *stair_col_src_get(const struct stair_ctx *st,
 
 /* Serial launch of one burst, on the API thread: RC head, the anchor's slice
  * prep into its PRIVATE generation, the B-bank capture, DPB bookkeeping, and
- * the runner/trailer submission. Returns NULL = not engaged (caller runs the
+ * the runner submission. Returns NULL = not engaged (caller runs the
  * serial path; every e-> side effect here is idempotently redone by it). */
 static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3],
                                         int poc, int async, int wide)
@@ -16438,7 +16456,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
     }
     TPROF(TP_PREP, build_slice_prep(e, 1, 0, 1, asrc, B->g.rbsp, e->rbsp_cap, &fw,
                      &B->bs, &B->f, &B->fqp, &deblock, &B->hdr));
-    (void)deblock;                          /* always on; the trailer runs it */
+    (void)deblock;                          /* always on; the trailing rows run it */
     /* Defensive: the anchor's write target must not alias any picture it
  * references (never true -- e->rec is always outside the DPB -- but a
  * violated assumption here would corrupt a reference mid-read). */
@@ -16449,7 +16467,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
             return NULL;
         }
     /* Aim the anchor at its private generation: analyze writes / emit reads /
- * the trailer's colmv commit all use these, so the NEXT anchor's serial
+ * the trailing colmv commit all use these, so the NEXT anchor's serial
  * prep + analyze never touch state this burst still reads. */
     {
         y264_frame_t *f = &B->f;
@@ -16487,6 +16505,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
     B->f.pool = e->pool;        /* the anchor is one job on the shared pool;
  * the B's register alongside it (v2) */
     B->f.row_done = stair_row_done;
+    B->f.row_tail = stair_trail;
     B->f.row_done_ctx = &B->P;
     if (async && st->fly) {
         /* v3: this anchor's list-0 ME staircases against the still-in-flight
@@ -16500,7 +16519,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
         /* v6: and the fly's REFERENCE B, when the wait above handed this launch
  * a gate instead. Same row_gate, same LAG budget, same MVY_MAX -- and
  * soundly so by identity rather than by analogy, because a reference B's
- * rows are published by stair_trailer_task, the same function with the
+ * rows are published by stair_trail_rows, the same function with the
  * same per-row guarantee (final luma 16j+13, hpel 16j+10, chroma 8j+6)
  * that makes the bound hold against an anchor. */
         if (B->rbgate_of)
@@ -16552,7 +16571,6 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
     atomic_store(&B->refb_done, 0);
     atomic_store_explicit(&B->live, 1, memory_order_release);
                                             /* from here its readset pins refs */
-    ntp_bg_submit(B->trailer, stair_trailer_task, &B->P);
     ntp_bg_submit(B->runner, stair_runner_task, B);
     st->cur = slot;
     stair_live_push(st, B);

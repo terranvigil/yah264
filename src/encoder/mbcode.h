@@ -395,9 +395,11 @@ typedef struct {
 
     /* Staircase. Producer side:
  * row_done(ctx, mby) fires on the wavefront worker that completes the LAST
- * cell of each MB row (rows complete in increasing order -- the top-right
- * dependency makes a row's last cell wait for the full row above), feeding
+ * cell of each MB row of a P slice (rows complete in increasing order -- the
+ * top-right dependency makes a row's last cell wait for the full row above), feeding
  * the trailing per-row consumability pipeline (deblock/borders/hpel/colmv).
+ * row_tail(ctx) runs on that worker after the row's last cell is published;
+ * set with row_done.
  * Consumer side: row_gate(ctx, mby) fires before the FIRST cell of each MB
  * row, so a B frame can block until the in-flight anchor has published
  * enough consumable rows. Both NULL by default (no cost beyond one branch).
@@ -405,6 +407,7 @@ typedef struct {
  * staircase bound (a pure function of the env gate + frame structure, never
  * of thread count -- the repo's determinism invariant). */
     void (*row_done)(void *ctx, int mby);
+    void (*row_tail)(void *ctx);
     void  *row_done_ctx;
     void (*row_gate)(void *ctx, int mby);
     void  *row_gate_ctx;

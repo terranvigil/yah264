@@ -10,7 +10,7 @@ The three tiers mean this:
 - instrument: measurement machinery. The [instruments catalog](instruments.md) lists one once it has produced a result.
 - arm: a default-off gate still being priced. A refuted arm is removed. The local refused index records its verdict and the commit that removed it.
 
-## default (65)
+## default (67)
 
 | knob | default | reader |
 |---|---|---|
@@ -57,6 +57,8 @@ The three tiers mean this:
 | `Y264_MBT_PAIR_SCALE` | 1 | src/encoder/encoder.c:8091 |
 | `Y264_ME_AGREE` | 1 | src/encoder/motion.c:242 |
 | `Y264_ME_MINW` | 1920 | src/encoder/motion.c:240 |
+| `Y264_NTP_LEAD` | = the start-lead rule | src/common/threadpool.c:1204 |
+| `Y264_NTP_PAIR` | -1 | src/common/threadpool.c:1301 |
 | `Y264_PART_EARLYTERM` | 4 | src/encoder/mbcode.c:5799 |
 | `Y264_PSY_DARK` | 5.0 | src/encoder/mbcode.c:703 |
 | `Y264_P_INTRA_CABAC` | 1 | src/encoder/mbcode.c:11926 |

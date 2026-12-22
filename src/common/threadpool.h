@@ -74,7 +74,7 @@ void ntp_wavefront(ntp_pool_t *p, int nrows, int ncols,
  * predicate is called under the pool's internal mutex, so it must be cheap,
  * non-blocking and MONOTONIC (once true for a row it must stay true -- e.g.
  * an atomic watermark read). Whoever advances the gate's source must call
- * ntp_pool_kick so idle workers re-evaluate. Used by the staircase: a B
+ * ntp_pool_kick so an idle worker starts the row. Used by the staircase: a B
  * frame's rows gate on the in-flight anchor's published consumable rows.
  */
 void ntp_wavefront_gated(ntp_pool_t *p, int nrows, int ncols,
@@ -83,8 +83,8 @@ void ntp_wavefront_gated(ntp_pool_t *p, int nrows, int ncols,
                          void *ctx,
                          int (*row_ready)(void *gate_ctx, int row), void *gate_ctx);
 
-/* Wake idle workers to re-evaluate gated claims (call after advancing any
- * row_ready gate's source). Cheap; safe from any thread. */
+/* Wake one idle worker if a row can start (call after advancing any row_ready
+ * gate's source). Cheap; safe from any thread. */
 void ntp_pool_kick(ntp_pool_t *p);
 
 /*
@@ -123,6 +123,19 @@ void ntp_prio_hint(void);
  * stay in one L3. Workers elsewhere take it only when nothing else is
  * ready. Scheduling-only. */
 void ntp_home_hint(void);
+/* After each claim of the next job, once its rows are finished and published,
+ * the worker calls fn(ctx) (one-shot; wavefronts only). The job completes only
+ * after every call returned. */
+void ntp_tail_hint(void (*fn)(void *ctx), void *ctx);
+
+/* Let the next wavefront's rows be claimed in pairs (one-shot): one worker
+ * runs row r and, one cell behind it, row r + 1, so every other row handoff
+ * stays on one thread. The pool pairs when its workers lose much of their CPU
+ * time to other threads (Y264_NTP_PAIR=0/1 forces it). The lower row's
+ * thread_init and cells get thread_idx + nthreads: size per-worker state for
+ * 2 * nthreads. Scheduling-only. */
+void ntp_pair_hint(void);
+
 /* Bind the calling thread to the home domain's CPUs (Linux; no-op unless homing is on). */
 void ntp_pool_home_bind(ntp_pool_t *p);
 

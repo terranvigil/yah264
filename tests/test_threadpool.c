@@ -20,9 +20,12 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 
 #define NR 37
 #define NC 53
+
+static void nap_ms(int ms) { nanosleep(&(struct timespec){ 0, ms * 1000000L }, NULL); }
 
 struct grid {
     long v[NR][NC];
@@ -106,6 +109,189 @@ static int test_bg(void)
     return fail;
 }
 
+/* Paired rows: a pool whose rows were runnable but off the CPU hands the next
+ * hinted wavefront out two rows at a time, except where row r + 1's gate is
+ * shut; an unhinted one and a pool without samples stay at one. Sleeping behind
+ * the row above is not off-CPU time. */
+struct pairs {
+    struct grid g;
+    int nt, nap, gated;                 /* nap 1: every cell, 2: once, in unsampled row 3 */
+    _Atomic int idx[NR], init[2 * 8], tails, bad;
+};
+static void pair_init(void *ctx, int t)
+{
+    atomic_store(&((struct pairs *)ctx)->init[t], 1);
+}
+static void pair_cell(void *ctx, int t, int r, int c)
+{
+    struct pairs *w = ctx;
+    if (c == 0) atomic_store(&w->idx[r], t);
+    if (atomic_load(&w->idx[r]) != t || !atomic_load(&w->init[t])) atomic_store(&w->bad, 1);
+    if (w->nap == 1) nanosleep(&(struct timespec){ 0, 300000 }, NULL);
+    if (w->nap == 2 && r == 3 && c == 20) nap_ms(300);
+    cell(&w->g, t, r, c);
+}
+static int pair_gate(void *ctx, int r)
+{
+    struct pairs *w = ctx;              /* opens after the row above: no claim spans it */
+    return !w->gated || r == 0 || atomic_load(&w->g.done[r - 1][NC - 1]);
+}
+static void pair_tail(void *ctx)
+{
+    nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+    atomic_fetch_add(&((struct pairs *)ctx)->tails, 1);
+}
+static int pair_run(ntp_pool_t *p, const char *what, int hint, int nap, int gated, int want)
+{
+    static struct pairs w;
+    memset(&w, 0, sizeof w);
+    w.nt = ntp_pool_nthreads(p); w.nap = nap; w.gated = gated;
+    if (hint) ntp_pair_hint();
+    ntp_tail_hint(pair_tail, &w);
+    ntp_wavefront_gated(p, NR, NC, pair_init, pair_cell, &w, pair_gate, &w);
+    int ok = !atomic_load(&w.bad) && !atomic_load(&w.g.order_fail) &&
+             atomic_load(&w.g.calls) == (long)NR * NC &&
+             atomic_load(&w.tails) == (want ? (NR + 1) / 2 : NR);
+    for (int r = 0; r < NR; r++)
+        if (atomic_load(&w.idx[r]) != (want && (r & 1) ? atomic_load(&w.idx[r - 1]) + w.nt
+                                                       : atomic_load(&w.idx[r]) % w.nt))
+            ok = 0;
+    if (!ok) fprintf(stderr, "paired rows: %s at %d threads\n", what, w.nt);
+    return !ok;
+}
+static int test_pairs(int nthreads)
+{
+    ntp_pool_t *p = ntp_pool_create(nthreads);
+    int fail = pair_run(p, "fresh pool", 1, 2, 0, 0);       /* row 4 sleeps behind row 3 */
+    fail |= pair_run(p, "after a stall", 1, 1, 0, 0);       /* naps: off the CPU */
+    fail |= pair_run(p, "CPUs shared", 1, 0, 0, 1);
+    fail |= pair_run(p, "gate shut", 1, 0, 1, 0);
+    fail |= pair_run(p, "no hint", 0, 0, 0, 0);
+    ntp_pool_destroy(p);
+    return fail;
+}
+
+/* A row opens at the pool's start lead: not one cell sooner, and with the row
+ * above going no further. Expected leads are written out, not computed. */
+struct lead { int want; _Atomic int started, early, stuck; };
+static void lead_cell(void *ctx, int t, int r, int c)
+{
+    struct lead *w = ctx;
+    (void)t;
+    if (r == 1 && c == 0) atomic_store(&w->started, 1);
+    if (r != 0) return;
+    if (c == w->want - 1) {             /* want - 1 cells done: give a worker time to jump in */
+        nanosleep(&(struct timespec){ 0, 2000000 }, NULL);
+        if (atomic_load(&w->started)) atomic_store(&w->early, 1);
+    } else if (c == w->want) {          /* want cells done: row 1 must start now */
+        for (int i = 0; i < 10000 && !atomic_load(&w->started); i++)
+            nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+        if (!atomic_load(&w->started)) atomic_store(&w->stuck, 1);
+    }
+}
+static int test_lead(void)
+{
+    static const struct { int threads, ncols, want; } k[] = {
+        { 2, 120, 16 }, { 4, 120, 15 }, { 8, 120, 7 }, { 16, 120, 3 }, { 24, 120, 2 },
+        { 4, 80, 10 }, { 8, 80, 5 }, { 8, 22, 2 }, { 8, 3, 2 }, { 4, 1, 1 },
+    };
+    int fail = 0;
+    for (size_t i = 0; i < sizeof k / sizeof k[0] && !fail; i++) {
+        ntp_pool_t *p = ntp_pool_create(k[i].threads);
+        for (int rep = 0; rep < 5 && !fail; rep++) {
+            struct lead w = { .want = k[i].want };
+            ntp_wavefront(p, 3, k[i].ncols, NULL, lead_cell, &w);
+            if (atomic_load(&w.early) || atomic_load(&w.stuck)) {
+                fprintf(stderr, "row start at %d threads, %d columns: %s cell %d\n", k[i].threads,
+                        k[i].ncols, atomic_load(&w.early) ? "before" : "not at", k[i].want);
+                fail = 1;
+            }
+        }
+        ntp_pool_destroy(p);
+    }
+    return fail;
+}
+
+/* A kick with the gate shut wakes no worker, and one that opens a row wakes one. A worker that finds the
+ * gate shut keeps the pool mutex until it sleeps, so once every worker has looked,
+ * the kick finds all of them asleep. Row 0 then waits for a second one to show up. */
+struct kick { ntp_pool_t *p; int n; _Atomic int in, looks, open, asleep, up, woke, shut, idle_looks; };
+static _Thread_local int kick_worker, kick_seen;
+static int kick_gate(void *ctx, int r)
+{
+    struct kick *k = ctx;
+    int open = atomic_load(&k->open);
+    atomic_fetch_add(&k->looks, 1);
+    if (kick_worker && atomic_load(&k->shut)) atomic_fetch_add(&k->idle_looks, 1);
+    if (kick_worker && kick_seen <= open) {     /* this worker's first look since open changed */
+        kick_seen = open + 1;
+        atomic_fetch_add(open ? &k->up : &k->asleep, 1);
+    }
+    return r < open;
+}
+static void kick_cell(void *ctx, int t, int r, int c)
+{
+    struct kick *k = ctx;
+    (void)t;
+    if (r || c) return;
+    for (int i = 0; i < 50 && atomic_load(&k->up) < 2; i++) nap_ms(1);
+    atomic_store(&k->woke, atomic_load(&k->up));
+    atomic_store(&k->open, 2);
+    ntp_pool_kick(k->p);
+}
+static void kick_job(void *arg)
+{
+    struct kick *k = arg;
+    ntp_wavefront_gated(k->p, 2, 4, NULL, kick_cell, k, kick_gate, k);
+}
+static void kick_unit(void *ctx, int t, int i)  /* one per worker: each waits for all */
+{
+    struct kick *k = ctx;
+    (void)t; (void)i;
+    kick_worker = 1;
+    kick_seen = 0;
+    atomic_fetch_add(&k->in, 1);
+    while (atomic_load(&k->in) < k->n) nap_ms(1);
+}
+static int test_kick(int nthreads)
+{
+    ntp_pool_t *p = ntp_pool_create(nthreads);
+    ntp_bg_t *b = ntp_bg_create();
+    int fail = 0;
+    for (int rep = 0; rep < 3 && !fail; rep++) {
+        struct kick k = { .p = p, .n = nthreads };
+        ntp_bg_submit(b, kick_job, &k);
+        while (!atomic_load(&k.looks)) nap_ms(1);       /* the gated job is in */
+        ntp_parallel_for(p, nthreads, kick_unit, &k);
+        while (atomic_load(&k.asleep) < nthreads) nap_ms(1);
+        ntp_pool_kick(p);                               /* takes the mutex: all sleep now */
+        atomic_store(&k.shut, 1);
+        ntp_pool_kick(p);
+        nap_ms(20);
+        atomic_store(&k.shut, 0);
+        if (atomic_load(&k.idle_looks)) {
+            fprintf(stderr, "kick: a worker of %d woke for a shut gate\n", nthreads);
+            fail = 1;
+        }
+        atomic_store(&k.open, 1);
+        ntp_pool_kick(p);
+        for (int i = 0; i < 10000 && !atomic_load(&k.up); i++) nap_ms(1);
+        if (!atomic_load(&k.up)) {
+            fprintf(stderr, "kick: no worker of %d woke\n", nthreads);
+            fail = 1;
+            ntp_parallel_for(p, 1, kick_unit, &k);      /* a new job wakes one */
+        }
+        ntp_bg_sync(b);
+        if (!fail && atomic_load(&k.woke) != 1) {
+            fprintf(stderr, "kick: %d workers of %d woke for one row\n", atomic_load(&k.woke), nthreads);
+            fail = 1;
+        }
+    }
+    ntp_bg_destroy(b);
+    ntp_pool_destroy(p);
+    return fail;
+}
+
 /* A home-hinted job must run even when only a worker outside its home is
  * free: worker 0 (the home is the last worker's domain) goes free while all
  * others sit in units that wait for that job. A hang fails. */
@@ -115,7 +301,8 @@ static void hold_unit(void *ctx, int t, int i)
     struct hold *h = ctx;
     (void)i;
     atomic_fetch_add(&h->in, 1);
-    while (!atomic_load(t == 0 ? &h->free0 : &h->go)) {}
+    /* a spin here starves release_unit's store under TSan */
+    while (!atomic_load(t == 0 ? &h->free0 : &h->go)) nap_ms(1);
 }
 static void hold_all(void *arg)
 {
@@ -139,6 +326,7 @@ static int test_home_live(int nthreads)
         ntp_bg_submit(b, hold_all, &h);
         while (atomic_load(&h.in) < h.n) {}
         atomic_store(&h.free0, 1);
+        if (k & 1) nap_ms(3);       /* worker 0 sleeps: the job has to wake it */
         ntp_home_hint();
         ntp_parallel_for(p, 1, release_unit, &h);
         ntp_bg_sync(b);
@@ -210,6 +398,9 @@ int main(void)
     ntp_pool_destroy(p);
 
     fail |= test_bg();
+    fail |= test_lead();
+    fail |= test_kick(2) | test_kick(8);
+    fail |= test_pairs(2) | test_pairs(3) | test_pairs(8);
     if (ncpu >= 2)
         fail |= test_home_live(ncpu < most ? ncpu : most);
 

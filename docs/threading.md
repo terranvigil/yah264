@@ -93,6 +93,31 @@ lowres data and hand the wavefront finished per-macroblock maps. Rate control
 updates once per frame in coding order. Nothing reads a peer's in-flight
 size estimate.
 
+We start a row only when the row above is several macroblocks ahead. The
+start lead is the row's width in macroblocks divided by twice the pool's
+threads, between 2 and 16. At 1080p that's 15 with 4 threads, 7 with 8 and 3
+with 16. With the minimum of 2, a row would stall whenever the row above ran a
+little slower. The leads of all the workers' rows add up to at most half the
+picture width, unless the minimum applies.
+
+When the workers lose much of their CPU time to other threads, they claim rows
+in pairs. The worker that claims row r also runs row r+1, one macroblock
+behind. Half of the handoffs between rows then stay on one thread. A worker
+takes row r alone when row r+1 is still held back by a reference frame.
+
+The pool decides this for each frame. Workers time every claim that starts at a
+fourth row: a quarter of the rows when they're claimed singly, up to half when
+they're paired. They add up how long they were ready to run but had no CPU. When
+that passes 10% of the row time, the next frame's rows are paired.
+
+The other threads don't have to belong to another process. The encoder runs a
+few threads beside the pool, and on few CPUs those count too. In our veryfast
+runs an encode alone on 2 CPUs had a median of 9% to 11%, so about half of its
+readings were over the limit. Alone on 4 CPUs the median was 7%, and on 8 it
+stayed under 10% nearly all the time. Two 8-thread encodes on the same 8 CPUs
+were usually over it. The timing only decides which worker runs a row. It never
+changes the output.
+
 The pool is `ntp_` in `src/common/threadpool.c`. It sees geometry, counters and
 opaque tasks, never codec state. It has no progress getters, because a task
 that could read how far a racing row has got would depend on scheduling. A
@@ -137,7 +162,13 @@ domain only decides which worker runs a row.
 
 The reference staircase is always on. It lets a frame start before its
 reference finishes, with its rows held at least 4 macroblock rows behind
-(`Y264_STAIR_LAG`). Vertical motion vectors into that reference are clamped
+(`Y264_STAIR_LAG`). When a worker finishes a row of a P frame, it also deblocks
+the rows that are now ready for it, extends their borders, builds their
+half-pel planes and publishes them. Only one worker does this at a time, in row
+order. If another worker is already doing it, that worker picks up the new row
+as well. Publishing a row wakes one idle worker, and only if a row is ready to
+start. That worker wakes the next one if more rows are ready. Vertical motion
+vectors into that reference are clamped
 to published rows, +40 pixels at the floor lag. Taller frames at narrower
 pools widen the lag and the clamp with it (`stair_lag_for`).
 
@@ -352,6 +383,10 @@ compensation.
 | per-frame input retirement | Fewer page faults. | Holds 17 frames against 300 for whole-GOP retirement, on 300 frames at 18 threads. About 3% faster |
 | seek reader for files | The store is bounded by construction. The in-order reader let a starving worker drag it far ahead. | 0.6 GiB of store on a ten-minute title against 6.6 GiB for the in-order reader |
 | workers bound to their L3 domain, rows kept in the domain of the row above | Row r reads what row r-1 just wrote. | On the EPYC at 16 threads: 3.4% less wall on pedestrian and 2.7% on riverbed, 3% to 5% less CPU. At 8 threads over two domains: 6.6% and 6.0% less wall. Binding alone was within noise at 16 threads. Machines with one L3 don't change |
+| a row starts several cells behind the row above | It stalls less often behind a slightly slower row above. | 2.1% to 2.4% less wall with 4 threads at veryfast, and 0.5% to 1.4% less with 8 at veryfast and medium. No gain with 16 |
+| the worker that finishes a row deblocks and publishes it | A separate thread for that had to be woken for every row, on CPUs the workers already fill. | 0.7% to 1.5% less wall with 8 threads at veryfast, and 1.6% to 3.2% less with 16. No gain with 4 |
+| a published row wakes one worker | Waking every idle worker for one ready row sends the rest back to sleep, on CPUs the running rows need. | At veryfast on the EPYC and Graviton4, 4% less wall with 16 threads and 6% to 9% less with 24. No gain with 8, or on the Xeon with 16 |
+| rows claimed in pairs when workers lose CPU time to other threads | A preempted worker stalls every row below it, and pairs halve the handoffs between threads. | Two 8-thread encodes on the same 8 CPUs: 1.2% to 2.1% less wall. One beside a process on half of its 8 CPUs: 3.7% to 4.7% less |
 
 ## What didn't work
 
@@ -373,6 +408,10 @@ compensation.
 | thread priorities, or pinning each worker to one CPU | Neither helped on the EPYC. |
 | the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
 | moving the serial driver work onto the pool, to close the x86 ratio gap to x264 | The driver takes the same share on both architectures, so both would gain alike. It stays a speed item for 16 vCPUs and up. |
+| a fixed start lead of 8 macroblocks | 3% to 7% more wall at 16 threads, where eight macroblocks per row no longer fit the picture. |
+| deblocking and publishing inside a row's last macroblock | The row below waits for that macroblock. At veryfast with 16 threads it took 8% more wall than doing the work after it. |
+| paired rows on every frame | An encode alone on its CPUs took 1% to 3% more wall at medium with 8 threads, and up to 6% on riverbed. It gained nothing at veryfast. |
+| pairing only while no worker is idle, or only the top of the frame | Up to 4% more wall and 7% more CPU than pairing every row, likely because a single row below a pair keeps catching up with it. |
 
 ## Open questions
 
@@ -410,6 +449,9 @@ compensation.
   with one L3 run the code. `Y264_NTP_PROF=1` prints how many row claims
   follow a row from another domain, and how many home-job claims ran
   outside the home.
+- **`Y264_NTP_LEAD=N` fixes the start lead** in dev_knobs builds. 2 is the
+  earliest start. `Y264_NTP_PAIR` is 0 for single rows and 1 for pairs on every
+  frame.
 - Daytime speed work is judged by instruction counts and CPU-seconds
   (`scripts/instr-ratio.sh`). `scripts/stress_threads.py` and
   `scripts/tsan_catch.sh` are the hang and race gates.

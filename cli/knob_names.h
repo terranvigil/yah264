@@ -93,6 +93,8 @@ static const char *const y264_knob_names[] = {
     "Y264_ME_MINW",
     "Y264_NR_INTER",
     "Y264_NR_INTRA",
+    "Y264_NTP_LEAD",
+    "Y264_NTP_PAIR",
     "Y264_NTP_PROF",
     "Y264_PART_EARLYTERM",
     "Y264_PROBE_TRELLIS",
