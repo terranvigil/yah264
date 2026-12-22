@@ -35,6 +35,7 @@ struct yah264_rc_shared {
 double abr_qcomp_env(void);
 double abr_vbvov_frac(void);
 int frame_qp(const yah264_encoder_t *e, int type, int is_ref);
+void la_th_wait_window(yah264_encoder_t *e);
 int qp_bound(const yah264_encoder_t *e, int q);
 double tp_bits_at(const yah264_encoder_t *e, int i, double q);
 double tp_plan_qscale(yah264_encoder_t *e, int idx, double spent, double pend, const double pend_lo[3]);

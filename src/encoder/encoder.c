@@ -179,6 +179,7 @@ static _Thread_local int s_la_chain_tls;    /* set for the la thread only */
  * further back in the ring and are never read by this walk, which is
  * what lets the chain run ahead of it):
  * the capped chain, not the full one when Y264_LA_BUF > 0;
+ * - the ABR opening fit and the HRD key search: the same capped wait;
  * - flush / close: full drain, then the tail finalizes run consumer-side
  * with the chain idle (identical order).
  * Every value is computed from identical inputs in identical order -- only
@@ -261,7 +262,6 @@ struct mbt_pre {
 };
 static void mbt_pre_main(void *arg);
 static void la_th_wait_step(yah264_encoder_t *e, long need);
-static void la_th_wait_mbtree(yah264_encoder_t *e);
 
 /* Y264_MBT_BREF: reference B frames as propagation TARGETS with their own
  * offset field, and mb-tree offsets applied to them. Without it no B frame
@@ -3799,6 +3799,7 @@ static void hrd_profile(yah264_encoder_t *e)
     double kic = 0.0, cic = 0.0;
     if (!RCR_PLAY(e)) {
         int at;
+        la_th_wait_window(e);
         d = hrd_next_key(e, &at);
         /* a key already popped keeps its scaled price: the pictures it
          * releases are the last chance to leave it room */
@@ -10172,14 +10173,14 @@ static void mbt_warm_window(yah264_encoder_t *e, int head, int navail,
  * ring capacity Y264_LA_BUF adds. Warming only what the walk can already
  * see finds every memo valid and computes NOTHING.
  *
- * Past the cap there is no la_th_wait_mbtree to lean on, so the legality
+ * Past the cap there is no la_th_wait_window to lean on, so the legality
  * of reading `typed` has to be established here: entry at offset k is
  * typed once chain step pop_seq+k+2 completes (the same numbering
- * la_th_wait_mbtree derives its bound from), so an acquire load of the
+ * la_th_wait_window derives its bound from), so an acquire load of the
  * chain's progress bounds the scan. No waiting -- a chain that has not got
  * there yet just means a shorter warm this pass. */
     /* THE BOUND, and why it carries a margin. Entry at offset o is typed by
- * chain step pop_seq+o+2 (la_th_wait_mbtree derives its own bound from the
+ * chain step pop_seq+o+2 (la_th_wait_window derives its own bound from the
  * same numbering), so done >= D makes offsets up to D-pop_seq-2 typed. The
  * driver may read exactly that far because it reads only the struct's type
  * fields. This warm holds ENTRY POINTERS across a parallel_for that runs
@@ -10194,7 +10195,7 @@ static void mbt_warm_window(yah264_encoder_t *e, int head, int navail,
     /* WAIT, DO NOT BOUND. Reading the chain's progress counter and scanning as
  * far as that allows is sound on paper -- entry at
  * offset o is typed by step pop_seq+o+2, the same numbering
- * la_th_wait_mbtree derives its bound from -- and TSan still catches it on
+ * la_th_wait_window derives its bound from -- and TSan still catches it on
  * sintel 300f, twice, on la_finalize's write of is_anchor/typed against
  * this thread's read of them. Reading a progress counter and then reading
  * what it licenses is a different thing from waiting for the step: the
@@ -10439,7 +10440,7 @@ static void mbt_pre_main(void *arg)
  * key worker-agnostic; a residual collision needs two anchors with
  * identical poc AND byte-identical lowres planes, and the mandatory
  * identity gate is the backstop for that.
- * - a replay MISS must take the untouched path: full la_th_wait_mbtree,
+ * - a replay MISS must take the untouched path: full la_th_wait_window,
  * then compute. Skipping the wait in play mode unconditionally lets a
  * miss walk possibly-untyped entries.
  * - a replay HIT must reproduce compute_mbtree's side effect: the
@@ -12376,9 +12377,11 @@ static void la_th_wait_all(yah264_encoder_t *e)
         la_th_wait(e, e->la_th->pushed);
 }
 
-/* The exact wait the mb-tree window walk needs -- NOT the whole chain.
+/* The exact wait a reader of the window needs -- NOT the whole chain.
  *
- * Both walks (compute_mbtree_wholebuf and la_chain_prop) are capped at la_depth-2
+ * The ABR opening fit reads the lowres costs of la_depth-1 entries past the
+ * popped one, and the HRD key search the types of la_depth-2. Both mb-tree
+ * walks (compute_mbtree_wholebuf and la_chain_prop) are capped at la_depth-2
  * entries past the popped anchor and break at the first `!typed`, so the last
  * entry either can read is k+la_depth-2 for the anchor k just popped. Step
  * numbering is 1-based (la_th_enqueue writes q[pushed+1] then bumps), so entry
@@ -12399,7 +12402,7 @@ static void la_th_wait_all(yah264_encoder_t *e)
  * anchor, so buffering buys negative lead. With the cap, BUF=k lets the
  * chain lag the driver by k steps, which is the lead --sync-lookahead
  * exists to give. */
-static void la_th_wait_mbtree(yah264_encoder_t *e)
+void la_th_wait_window(yah264_encoder_t *e)
 {
     if (e->la_th)
         la_th_wait(e, e->la_th->pop_seq + e->la_depth - 1);
@@ -17422,7 +17425,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * untouched wait-then-compute path. */
             if (!RCR_PLAY(e)) {
                 if (!mbt_oracle_prepare(e))
-                    TPROF(TP_MBTWAIT, la_th_wait_mbtree(e));
+                    TPROF(TP_MBTWAIT, la_th_wait_window(e));
                 TPROF(TP_MBTREE, mbt_resolve(e, src_planes));          /* lower QP where dependents lean on it */
                 mbt_warm_launch(e);   /* the next anchor's Phase A, during this burst */
             }
@@ -17525,7 +17528,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
     if (e->mbtree_on && !e->mbtree_skip && (e->nbuf > 0 || e->la_depth > 0)) {
         if (!RCR_PLAY(e)) {
             if (!mbt_oracle_prepare(e))  /* replay hit: the wait is not the driver's */
-                TPROF(TP_MBTWAIT, la_th_wait_mbtree(e));
+                TPROF(TP_MBTWAIT, la_th_wait_window(e));
             TPROF(TP_MBTREE, mbt_resolve(e, src_planes));
             mbt_warm_launch(e);
         }

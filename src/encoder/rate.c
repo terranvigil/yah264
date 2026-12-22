@@ -2327,6 +2327,7 @@ static double rf2_open_qp(yah264_encoder_t *e, int *flat)
  * Index 0 is the oldest BUFFERED frame -- the frame being decided was
  * already popped -- so it is a live sample. */
     int n = 0;
+    la_th_wait_window(e);
     double cme = RCR_VAL(e->rcr, RCR_RF2CME, rf2_open_cme(e, &n));
     e->rf2_cme = cme;
     if (cme < 0.0) return 0.0;

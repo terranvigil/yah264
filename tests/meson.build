@@ -148,7 +148,7 @@ if rc_python.found()
     timeout : 300)
 endif
 
-# which of --mbtree and --no-mbtree wins, and the settings SEI's report
+# --mbtree and --no-mbtree, and the ABR opening without mb-tree
 if rc_python.found()
   test('preset', rc_python,
     args : [files('preset_check.py'), yah264_cli_exe],
