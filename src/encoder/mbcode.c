@@ -12953,6 +12953,7 @@ static int p_wf_run(y264_frame_t *f, struct p_mb *recs, int mlam, long lam, int 
     int ok = w.fc && w.snap_skip && w.snap_inter && w.nzbuf  && w.rowqc;
     if (ok) {
         ntp_prof_tag("analyze_P");
+        if (f->row_done) ntp_tail_hint(f->row_tail, f->row_done_ctx);
         ntp_wavefront_gated(pool, f->hmb, f->wmb, p_wf_init,
                             p_wf_cell, &w, f->row_ready, f->row_gate_ctx);
     }
@@ -13116,6 +13117,7 @@ static int pcb_wf_run(y264_frame_t *f, struct p_mb *recs, int mlam, long lam,
              w.rowqc;
     if (ok) {
         ntp_prof_tag("analyze_Pcb");
+        if (f->row_done) ntp_tail_hint(f->row_tail, f->row_done_ctx);
         ntp_wavefront_gated(pool, f->hmb, f->wmb, pcb_wf_init,
                             pcb_wf_cell, &w, f->row_ready, f->row_gate_ctx);
     }

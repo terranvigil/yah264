@@ -123,6 +123,11 @@ void ntp_prio_hint(void);
  * stay in one L3. Workers elsewhere take it only when nothing else is
  * ready. Scheduling-only. */
 void ntp_home_hint(void);
+/* After each claim of the next job, once its rows are finished and published,
+ * the worker calls fn(ctx) (one-shot; wavefronts only). The job completes only
+ * after every call returned. */
+void ntp_tail_hint(void (*fn)(void *ctx), void *ctx);
+
 /* Bind the calling thread to the home domain's CPUs (Linux; no-op unless homing is on). */
 void ntp_pool_home_bind(ntp_pool_t *p);
 

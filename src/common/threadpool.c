@@ -162,6 +162,16 @@ void ntp_prio_hint(void) { ntp_tls_prio = 1; }
 static _Thread_local int ntp_tls_home;
 void ntp_home_hint(void) { ntp_tls_prio = 1; ntp_tls_home = 1; }
 
+static _Thread_local void (*ntp_tls_tail)(void *);
+static _Thread_local void *ntp_tls_tail_ctx;
+void ntp_tail_hint(void (*fn)(void *), void *ctx) { ntp_tls_tail = fn; ntp_tls_tail_ctx = ctx; }
+
+static void hints_clear(void)
+{
+    ntp_tls_prio = ntp_tls_home = 0;
+    ntp_tls_tail = NULL;
+}
+
 /* ntp_bg wait accounting (global across all bg threads; printed with the pool
  * dump, labeled process-wide). */
 static _Atomic uint64_t st_bg_wait_ns;
@@ -245,22 +255,19 @@ static _Atomic long     st_bg_syncs;
 
 /* Per-submitting-thread scratch lanes (see ntp_pool_slot). One lane per thread
  * that carves per-frame scratch, and lanes are claimed for the pool's lifetime.
- * The count is three fixed threads (encoder main, lookahead, fpipe bg) plus TWO
- * PER BURST SLOT (runner + trailer) plus FOUR PER CHAIN (driver, bemit, and
- * BDEPTH's brunner + btrailer) -- the last group is what the per-chain
- * decomposition multiplies:
+ * The count is three fixed threads (encoder main, lookahead, fpipe bg) plus ONE
+ * PER BURST SLOT (runner) plus THREE PER CHAIN (driver, bemit, and BDEPTH's
+ * brunner) -- the last group is what the per-chain decomposition multiplies:
  *
- * K=3, BDEPTH off 3 + 6 + 6 = 15
- * K=3, BDEPTH on 3 + 6 + 12 = 21 (over 16)
- * K=4, BDEPTH on 3 + 8 + 16 = 27
+ * K=3, BDEPTH off 3 + 3 + 6 = 12
+ * K=3, BDEPTH on 3 + 3 + 9 = 15
+ * K=4, BDEPTH on 3 + 4 + 12 = 19
  *
  * That ceiling is not what a run claims in practice: a thread takes a lane only
  * when it actually carves scratch, and while the chains are serialized only
- * one chain's four threads ever do. Instrumented, the high-water mark is 10
- * with BDEPTH off and 13 with it on -- which is the ceiling with the 4K term
- * collapsed to 4, exactly as serialization predicts. So the table is sized for
- * the arithmetic, not for the measurement: the measurement rises to meet it the
- * moment chains run concurrently.
+ * one chain's three threads ever do. So the table is sized for the arithmetic,
+ * not for a measurement: that rises to meet it the moment chains run
+ * concurrently.
  *
  * Running out returns NULL and drops a caller onto its serial path SILENTLY --
  * a scheduling cliff, not a wrong bitstream -- so this leads the decomposition
@@ -289,6 +296,8 @@ struct ntp_job {
     void  *gate_ctx;
     int    prio;                /* latency-critical (ntp_prio_hint) */
     int    home;                /* L3 domain preferred for every unit (ntp_home_hint), -1 = none */
+    void (*tail)(void *);       /* runs after each claim's rows (ntp_tail_hint) */
+    void  *tail_ctx;
     int      tag_idx;           /* prof: tag-table slot, -1 = untagged */
     uint64_t t_reg;             /* prof: registration timestamp */
     _Atomic int next_row;       /* next unclaimed row (kind 0; kind!=0 claims
@@ -808,6 +817,14 @@ satisfied:
     }
 }
 
+/* Run a claimed row, then the job's tail. The claim is still uncounted, so
+ * the job and its contexts are alive. */
+static void run_claim(struct ntp_pool *p, struct ntp_job *j, int idx, int r)
+{
+    run_row(p, j, idx, r);
+    if (j->tail)
+        j->tail(j->tail_ctx);
+}
 
 /* Name the calling thread so a profile attributes by role (E4: unnamed
  * threads made the per-thread counter split useless). Best effort, no
@@ -958,7 +975,7 @@ static void *worker_main(void *arg)
                     p->wprof[idx].init_n++;
                 }
             }
-            run_row(p, j, idx, r);
+            run_claim(p, j, idx, r);
             /* Row fast path: after a wavefront row completes, claim the SAME job's next
  * row lock-free when it is already runnable (its row above is far enough
  * along and the external row gate passes), no worker is idle (so no cascade
@@ -1020,7 +1037,7 @@ static void *worker_main(void *arg)
                 note_home(p, j->home, idx, w.dom);
                 r = r2;
                 NTP_CHECK(p, j, run_seq, "dispatch-fast", idx, r, 0);
-                run_row(p, j, idx, r);
+                run_claim(p, j, idx, r);
             }
         } else {
             /* Parallel-for units: run, then complete AND claim the next unit
@@ -1526,7 +1543,7 @@ double ntp_pool_empty_ms(const ntp_pool_t *p)
 }
 
 /* External-progress kick: re-evaluate every gated claim. Called by a producer
- * outside the pool (e.g. the staircase trailer after publishing a consumable
+ * outside the pool (e.g. the staircase after publishing a consumable
  * anchor row) so idle workers re-check row_ready gates. Broadcast is fine
  * here: kicks are per-published-row (~one per MB row per frame), not per cell. */
 void ntp_pool_kick(ntp_pool_t *p)
@@ -1567,7 +1584,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
             break;
         if (nonblock) {
             if (full) *full = 1;
-            ntp_tls_prio = ntp_tls_home = 0; /* one-shot, consumed either way */
+            hints_clear();                   /* one-shot, consumed either way */
             pthread_mutex_unlock(&p->mtx);
             return NULL;
         }
@@ -1588,7 +1605,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
             if (ct) j->counted = ct;
             if (cd) j->cdom = cd;
             if (!np || !ct || !cd) { /* leave old buffers; caller must retry serial */
-                ntp_tls_prio = ntp_tls_home = 0;
+                hints_clear();
                 pthread_mutex_unlock(&p->mtx);
                 return NULL;
             }
@@ -1603,7 +1620,9 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
     __atomic_store_n(&j->prio, ntp_tls_prio, __ATOMIC_RELAXED);   /* E3 peeks unlocked */
     __atomic_store_n(&j->home, p->l3_home && ntp_tls_home ? p->home_dom : -1,
                      __ATOMIC_RELAXED);
-    ntp_tls_prio = ntp_tls_home = 0;         /* one-shot */
+    j->tail = ntp_tls_tail;
+    j->tail_ctx = ntp_tls_tail_ctx;
+    hints_clear();
     j->tag_idx = -1;
     if (p->prof) {
         uint64_t now = prof_now();
@@ -1776,7 +1795,7 @@ void ntp_wavefront_batch(ntp_pool_t *p, int n, const ntp_wf_spec_t *spec)
         n -= i;
     }
     ntp_tls_tag = NULL;
-    ntp_tls_prio = ntp_tls_home = 0;
+    hints_clear();
 }
 
 void ntp_parallel_for(ntp_pool_t *p, int n,

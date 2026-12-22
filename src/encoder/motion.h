@@ -84,7 +84,7 @@ void y264_me_set_list(int l);  /* reference list of the next search (the half-pe
  * the standard device for bounding an inter-thread MV range -- and never allowed below
  * this floor. The soundness argument for ANY lag >= this floor is a closed
  * form, not a re-measurement: the row-gate's producer-side publish bound
- * (16(r+LAG)+13 luma / +10 hpel / 8(r+LAG)+6 chroma, stair_trailer_task) and
+ * (16(r+LAG)+13 luma / +10 hpel / 8(r+LAG)+6 chroma, stair_trail_rows) and
  * this macro's reader-side touch bound both scale by exactly 16 per unit of
  * LAG, so the slack between them (19/16/10 rows) is a LAG-independent
  * constant -- raising the runtime value can never erode it. Lowering the

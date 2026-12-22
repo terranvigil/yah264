@@ -144,7 +144,11 @@ domain only decides which worker runs a row.
 
 The reference staircase is always on. It lets a frame start before its
 reference finishes, with its rows held at least 4 macroblock rows behind
-(`Y264_STAIR_LAG`). Vertical motion vectors into that reference are clamped
+(`Y264_STAIR_LAG`). When a worker finishes a row of a P frame, it also deblocks
+the rows that are now ready for it, extends their borders, builds their
+half-pel planes and publishes them. Only one worker does this at a time, in row
+order. If another worker is already doing it, that worker picks up the new row
+as well. Vertical motion vectors into that reference are clamped
 to published rows, +40 pixels at the floor lag. Taller frames at narrower
 pools widen the lag and the clamp with it (`stair_lag_for`).
 
@@ -360,6 +364,7 @@ compensation.
 | seek reader for files | The store is bounded by construction. The in-order reader let a starving worker drag it far ahead. | 0.6 GiB of store on a ten-minute title against 6.6 GiB for the in-order reader |
 | workers bound to their L3 domain, rows kept in the domain of the row above | Row r reads what row r-1 just wrote. | On the EPYC at 16 threads: 3.4% less wall on pedestrian and 2.7% on riverbed, 3% to 5% less CPU. At 8 threads over two domains: 6.6% and 6.0% less wall. Binding alone was within noise at 16 threads. Machines with one L3 don't change |
 | a row starts several cells behind the row above | It stalls less often behind a slightly slower row above. | 2.1% to 2.4% less wall with 4 threads at veryfast, and 0.5% to 1.4% less with 8 at veryfast and medium. No gain with 16 |
+| the worker that finishes a row deblocks and publishes it | A separate thread for that had to be woken for every row, on CPUs the workers already fill. | 0.7% to 1.5% less wall with 8 threads at veryfast, and 1.6% to 3.2% less with 16. No gain with 4 |
 
 ## What didn't work
 
@@ -382,6 +387,7 @@ compensation.
 | the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
 | moving the serial driver work onto the pool, to close the x86 ratio gap to x264 | The driver takes the same share on both architectures, so both would gain alike. It stays a speed item for 16 vCPUs and up. |
 | a fixed start lead of 8 macroblocks | 3% to 7% more wall at 16 threads, where eight macroblocks per row no longer fit the picture. |
+| deblocking and publishing inside a row's last macroblock | The row below waits for that macroblock. At veryfast with 16 threads it took 8% more wall than doing the work after it. |
 
 ## Open questions
 
