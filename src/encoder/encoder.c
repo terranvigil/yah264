@@ -14461,7 +14461,7 @@ static void stair_arow_finish(struct stair_prog *P, int hmb)
 {
     pthread_mutex_lock(&P->amx);
     if (atomic_load_explicit(&P->arow, memory_order_relaxed) < hmb)
-        atomic_store_explicit(&P->arow, hmb, memory_order_release);
+        atomic_store(&P->arow, hmb);        /* seq_cst: pairs with stair_trail */
     pthread_cond_broadcast(&P->acv);
     pthread_mutex_unlock(&P->amx);
 }
@@ -14480,6 +14480,7 @@ static void stair_pub_finish(struct stair_prog *P, int hmb)
         atomic_store_explicit(&P->pub, hmb, memory_order_release);
     pthread_cond_broadcast(&P->pcv);
     pthread_mutex_unlock(&P->pmx);
+    ntp_pool_kick(P->enc->st->pool);        /* idle workers sleep on the gate too */
 }
 
 /* Block until every row of this picture is published. */
