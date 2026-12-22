@@ -496,7 +496,7 @@ suggests moving it from 0.
 | `--no-chroma-me` | | | Accepted and ignored. The motion search here scores luma only. |
 | `--psy-rd` | float | 2.0 | Psychovisual RD strength. 0 disables. |
 | `--psy-trellis` | float | 0.0 | Psy-trellis strength. Around 1.0 suits grain. |
-| `-t`, `--trellis` | 0..2 | 1 | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. At `--subme` 6 and below, a 16x16 B mode is encoded once, as committed. |
+| `-t`, `--trellis` | 0..2 | 1 | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. At `--subme` 6 and below, a 16x16 B mode, or a P macroblock whose intra is screened out, is encoded once, as committed. A P macroblock that weighs intra still gets its trials and a second encode. |
 | `-A`, `--partitions` | list | preset (see below) | Partition shapes the mode decision may try: `p8x8`, `p4x4`, `b8x8`, `i8x8`, `i4x4`, `none`, `all`. See [What `--partitions` gates](#what---partitions-gates). |
 | `--p-part-gate` | lambdas | 400 | Skip the P splits where the 16x16 result costs under this many lambdas in a homogeneous neighborhood. See [the gates](#the-three-low-rate-decision-gates). |
 | `--b-preme-skip` | 0..4 | 0 (off); 2 at medium and faster when the longer side is 1920 or more | End a B macroblock at skip before its motion search when no coded mode could beat it. See [the gates](#the-three-low-rate-decision-gates). |
@@ -1294,7 +1294,8 @@ explicit value wins, and for partitions that means any list you give.
 subpel 2 is a capped diamond, and -1 an 8-neighbor square iterated to
 convergence. subme 8 and below uses the fast SATD partition path, and 9 and
 above full RD per partition. subme 6 and below also encodes only SATD's pick
-of the 16x16 B modes, and compares that one encode with skip.
+of the 16x16 B modes, and of the P shapes when intra is screened out, and
+compares that one encode with skip.
 
 The partition column follows the resolved configuration, and `--log-level
 debug` prints it. The sub-8x8 P shapes come with the full-RD tier at subme 8,

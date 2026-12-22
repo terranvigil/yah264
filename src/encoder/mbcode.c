@@ -12363,7 +12363,9 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
     struct intra_mb intra;
     long j_inter;
     long best_satd = -1;                         /* inter SATD (subme<=8), for intra early-out */
+    int admit = -1;                 /* intra's admission, -1 = not asked yet */
     int mode, early;
+    int in_rec = 0;                 /* rec holds the coded inter pick */
     PPCUT(1);
     if (skip_ok && f->subme <= 8 && fast_pskip_on()) { STG_BEG(STG_PROBE); early = probe_pskip(f, mbx, mby, smvx, smvy, f->bskip_screen ? &pstat : NULL); STG_END(); }
     else early = 0;
@@ -12475,6 +12477,18 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         tl_ref16 = -1;
         tl_mixref_only = -1;
         PPCUT(3);
+        /* no intra to weigh: encode the inter pick once, against skip alone */
+        if (satd_pick_on(f->subme) && irz != 1) {
+            admit = intra_admit(f, mbx, mby, best_satd);
+            if (!admit) {
+                s_rd_trial = s4 = 0;        /* this trial is the commit */
+                j_inter = inter_rd_score(f, mbx, mby, ires.part, ires.mvx, ires.mvy,
+                                         ires.pmvx, ires.pmvy, ires.ref, ires.sub, &ires, lam, 0);
+                mode = j_skip <= j_inter ? 0 : 1;
+                in_rec = 1;
+                goto decided;
+            }
+        }
         j_inter = inter_rd_score(f, mbx, mby, ires.part, ires.mvx, ires.mvy,
                                  ires.pmvx, ires.pmvy, ires.ref, ires.sub, &ires, lam, 0);
         j_inter = qpel_rd_nudge(f, mbx, mby, ires.part, ires.mvx, ires.mvy,
@@ -12505,7 +12519,8 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
     y264_bs_t sb;
     long j_intra = -1;
     PPCUT(4);
-    if (intra_admit(f, mbx, mby, best_satd)) {
+    if (admit < 0) admit = intra_admit(f, mbx, mby, best_satd);
+    if (admit) {
         STG_BEG(STG_INTRA);
         NLED_SITE(Y264_LED_SITE_PINTRA);
         analyze_intra_g(f, mbx, mby, &intra, best_satd);
@@ -12562,7 +12577,7 @@ decided:
     NLED(mb_p_skip, mode == 0);
     if (y264_skor_mode() == 1) y264_skor_put(f->skor_key, 0, mbx, mby, f->wmb, mode == 0);
     if (mode == 0) { if (!p_unsaved) load_mb_rec(f, mbx, mby, snap_skip); }
-    else if (mode == 1) load_mb_rec(f, mbx, mby, snap_inter);
+    else if (mode == 1 && !in_rec) load_mb_rec(f, mbx, mby, snap_inter);
     /* mode 2: the intra reconstruction is already in f->rec */
 
     /* no coded residual: 4:4:4 keeps it in cbp444 (Cb/Cr coded like luma),

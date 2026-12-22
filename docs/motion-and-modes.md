@@ -95,7 +95,10 @@ At `--subme 8` and below, a P macroblock goes through these steps:
    keeps its rectangles. Blocks mb-tree marks important always keep them.
 6. **SATD picks the shape.** RD scores the SATD winner and, as insurance
    against over-splitting at low rates, the 16x16. That's one or two RD
-   encodes instead of four.
+   encodes instead of four. At `--subme 6` and below (fast and faster
+   presets) the intra screen comes first. When it refuses intra, the SATD
+   winner is encoded once, with RDOQ, and its RD cost is compared with skip's.
+   The 16x16 isn't tried.
 7. **Intra screen.** I_16x16 modes are scored by SATD without a transform.
    Intra gets an RD trial only under 1.5x the inter winner's SATD (1x at
    `--subme 6` and below), or 0.75x on B macroblocks.
