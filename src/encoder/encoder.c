@@ -2289,10 +2289,13 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     if (e->fld_pic) { fld_mvn /= 2; fld_mv0 = (size_t)e->fld_parity * fld_mvn; }
     int fqp = frame_qp(e, type, is_ref);
     int fcqp = y264_chroma_qp(fqp, e->param.chroma_qp_index_offset);
-    if (!(e->fld_pic && e->fld_second) &&
-        e->fstats_count < (int)(sizeof e->fstats / sizeof e->fstats[0])) {
-        yah264_frame_stats_t *st = &e->fstats[e->fstats_count++];
-        st->disp = e->cur_disp; st->type = type; st->is_idr = is_idr; st->is_ref = is_ref; st->qp = fqp;
+    if (!(e->fld_pic && e->fld_second)) {
+        pthread_mutex_lock(&e->fstats_mx);
+        if (e->fstats_count < (int)(sizeof e->fstats / sizeof e->fstats[0])) {
+            yah264_frame_stats_t *st = &e->fstats[e->fstats_count++];
+            st->disp = e->cur_disp; st->type = type; st->is_idr = is_idr; st->is_ref = is_ref; st->qp = fqp;
+        }
+        pthread_mutex_unlock(&e->fstats_mx);
     }
     /* num_ref_idx_l0_active for this slice (list 1 stays single-ref for B). */
     const pixel *l0p[16][3];
@@ -5038,6 +5041,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     yah264_encoder_t *e = calloc(1, sizeof(*e));
     if (!e)
         return NULL;
+    pthread_mutex_init(&e->fstats_mx, NULL);
     e->param = *param;
     deblock_auto_resolve(&e->param);
     /* Resolve the budget into the copy the encoder reads from, so every
@@ -16820,10 +16824,12 @@ int yah264_encoder_frame_stats(yah264_encoder_t *e, yah264_frame_stats_t *out, i
 {
     if (!e || !out || max < 0) return -1;
     if (e->hw) return 0;
+    pthread_mutex_lock(&e->fstats_mx);
     int n = e->fstats_count < max ? e->fstats_count : max;
     for (int i = 0; i < n; i++) out[i] = e->fstats[i];
     e->fstats_count -= n;
     for (int i = 0; i < e->fstats_count; i++) e->fstats[i] = e->fstats[n + i];
+    pthread_mutex_unlock(&e->fstats_mx);
     return n;
 }
 
@@ -17930,6 +17936,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
     }
     free(e->hpel_scratch);
     nr_close(e);
+    pthread_mutex_destroy(&e->fstats_mx);
     y264_mcstf_close(e->mcstf);
     for (int w = 0; w < e->hpel_ws_n; w++) free(e->hpel_scratch_ws[w]);
     for (int i = 0; i < e->la_cap; i++) {

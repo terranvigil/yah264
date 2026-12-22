@@ -831,6 +831,7 @@ struct yah264_encoder {
     int      emit_count;
     yah264_frame_stats_t fstats[128];       /* yah264_encoder_frame_stats FIFO (build_slice_prep fills) */
     int      fstats_count;
+    pthread_mutex_t fstats_mx;              /* frame threads fill it while the caller drains */
     yah264_zone_t *zones;                   /* yah264_encoder_set_zones, sorted by first; NULL = none */
     int      nzones;
     yah264_frame_force_t *forces;           /* yah264_encoder_set_frame_forces, sorted by disp; NULL = none */

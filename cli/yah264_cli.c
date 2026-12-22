@@ -1327,6 +1327,8 @@ static void frame_stats_emit(FILE *out, yah264_encoder_t *e, struct fst_carry *c
         if (got < 128) break;
     }
     int n = c->ndone < c->nq ? c->ndone : c->nq;
+    if (n == 0)
+        return;
     for (int j = 0; j < n; j++) {
         const struct fst_frame *f = &c->done[j];
         int d = c->dq[j];
