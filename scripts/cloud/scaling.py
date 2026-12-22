@@ -327,29 +327,38 @@ def table(res):
     print()
 
 
-def compare(a, b):
-    print(f"## {a['box']} over {b['box']}, yah264, geometric mean over clips")
-    print("time = wall ratio; the factors say how much more each one grew from one vCPU on the first box")
+def aa_noise(cells):
+    """the largest A/A wall difference over some cells"""
+    d = [abs(med(c["runs"]["y264-aa"], "wall") / med(c["runs"]["y264"], "wall") - 1)
+         for c in cells if "y264-aa" in c["runs"]]
+    return max(d) if d else None
+
+
+def compare(a, b, arm):
+    print(f"## {a['box']} over {b['box']}, {arm}, geometric mean over clips")
+    print("time = wall ratio; the factors say how much more each one grew from one vCPU on the first box;"
+          " A/A = the largest yah264 A/A difference on either box")
     index = {(c["clip"], c["row"]): c for c in b["cells"]}
-    print(f"{'row':<8}{'clips':>6}{'time':>7}{'growth':>8}" + "".join(f"{f:>7}" for f in FACTORS))
-    base = [{c["clip"]: c["runs"]["y264"] for c in r["cells"] if c["row"] == "1"} for r in (a, b)]
+    print(f"{'row':<8}{'clips':>6}{'time':>7}{'growth':>8}" + "".join(f"{f:>7}" for f in FACTORS) + f"{'A/A':>7}")
+    base = [{c["clip"]: c["runs"][arm] for c in r["cells"] if c["row"] == "1"} for r in (a, b)]
     for row in dict.fromkeys(c["row"] for c in a["cells"]):
-        t, g = [], {k: [] for k in ("loss",) + FACTORS}
+        t, used, g = [], [], {k: [] for k in ("loss",) + FACTORS}
         for c in (c for c in a["cells"] if c["row"] == row):
             d = index.get((c["clip"], row))
             if not d or c["frames"] != d["frames"]:
                 continue
-            t.append(med(c["runs"]["y264"], "wall") / med(d["runs"]["y264"], "wall"))
+            used += [c, d]
+            t.append(med(c["runs"][arm], "wall") / med(d["runs"][arm], "wall"))
             if row != "gops" and c["clip"] in base[0] and c["clip"] in base[1]:
-                fa = factors(c["runs"]["y264"], base[0][c["clip"]], c["n"])
-                fb = factors(d["runs"]["y264"], base[1][c["clip"]], d["n"])
+                fa = factors(c["runs"][arm], base[0][c["clip"]], c["n"])
+                fb = factors(d["runs"][arm], base[1][c["clip"]], d["n"])
                 for k in g:
                     if k in fa and k in fb:
                         g[k].append(fa[k] / fb[k])
         if t:
             gm = {k: st.geometric_mean(v) if v else None for k, v in g.items()}
             print(f"{row:<8}{len(t):>6}{st.geometric_mean(t):>7.3f}{num(gm['loss'], '8.3f')}"
-                  + "".join(num(gm[k], "7.3f") for k in FACTORS))
+                  + "".join(num(gm[k], "7.3f") for k in FACTORS) + num(aa_noise(used), "7.3f"))
     print()
 
 
@@ -357,7 +366,8 @@ def report(files):
     for r in files:
         table(r)
     for r in files[1:]:
-        compare(files[0], r)
+        for arm in ("y264", "x264"):
+            compare(files[0], r, arm)
 
 
 def main():
