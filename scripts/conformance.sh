@@ -1954,6 +1954,8 @@ for pre in fast superfast; do
 done
 add "fast presets" check_clip fast_444  "$S/syn_444.y4m"     "--preset fast --bframes 3" "26"
 add "fast presets" check_clip fast_p10  "$S/syn_p10_420.y4m" "--preset fast --bframes 3" "26"
+add "fast presets" check_clip superfast_444 "$S/syn_444.y4m"     "--preset superfast" "26 38"
+add "fast presets" check_clip superfast_p10 "$S/syn_p10_420.y4m" "--preset superfast" "26 38"
 add "fast presets" check_clip fast_t2   "$S/syn_motion.y4m"  "--preset fast --trellis 2"
 add "fast presets" check_clip ultrafast "$S/syn_motion.y4m"  "--preset ultrafast"
 # no RDOQ: its own skip probe and trial rates
