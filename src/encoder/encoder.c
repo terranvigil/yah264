@@ -17068,7 +17068,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * so it is deterministic at any width. Uncompensated is
  * the point: MV magnitude reads flat clips as fast (sintel) and clean
  * pans as slow (mobile), and both misclassify. */
-    if (e->sc_have_prev) {
+    if (e->sc_have_prev && psy_flat_log()) {
         size_t n = (size_t)e->lr_w * e->lr_h;
         long sd = 0;
         for (size_t i = 0; i < n; i++) {
