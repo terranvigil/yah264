@@ -201,10 +201,11 @@ struct y264_hw *y264_hw_open(const yah264_param_t *p, char *why, size_t whylen)
         FAIL("VideoToolbox will not say whether the session is hardware; refused");
 
     /* the option map (docs/hardware-mode.md), the part that maps */
-    /* --tune zerolatency arrives as bframes 0 + no lookahead: the hardware's
-     * real-time mode, which emits each frame as it is encoded. The frame
-     * delay count is read-only on this hardware, so that is the whole map. */
-    int low_latency = p->bframes == 0 && p->rc.lookahead == 0;
+    /* --tune zerolatency arrives as bframes 0 + no lookahead, and ultrafast as
+     * bframes 0 + a window of 1: the hardware's real-time mode, which emits
+     * each frame as it is encoded. The frame delay count is read-only on this
+     * hardware, so that is the whole map. */
+    int low_latency = p->bframes == 0 && p->rc.lookahead <= 1;
     VTSessionSetProperty(h->sess, kVTCompressionPropertyKey_RealTime, low_latency ? kCFBooleanTrue : kCFBooleanFalse);
     VTSessionSetProperty(h->sess, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
     VTSessionSetProperty(h->sess, kVTCompressionPropertyKey_H264EntropyMode,

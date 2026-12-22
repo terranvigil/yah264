@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, the yah264 authors
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""preset_check.py - --mbtree and --no-mbtree, and rate control without mb-tree.
+"""preset_check.py - what the fast presets turn off, and what they must not lose.
 
     python3 tests/preset_check.py path/to/cli/y264
 
@@ -9,7 +9,14 @@ On synthetic clips, no corpus and no ffmpeg needed:
 
 - the last of --mbtree and --no-mbtree wins, and the settings SEI reports
   whether mb-tree ran;
-- with no mb-tree, ABR opens at 8 threads on the QP it opens on at 1.
+- superfast runs without mb-tree until --mbtree;
+- one-pass ABR on an expensive noise opening before cheap content comes off
+  the opening QP during the noise, and spends its rate after it;
+- ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
+  superfast the rate-factor ledger;
+- with no mb-tree, ABR opens at 8 threads on the QP it opens on at 1;
+- a P's --nal-hrd QP floor lasts to the next P at superfast, or each P is
+  coded again and again.
 """
 import json, os, random, re, shlex, subprocess, sys, tempfile
 
@@ -40,6 +47,16 @@ def grain(path, amps):
         for amp in amps:
             noise = rng.randbytes(W * H).translate(bytes(v % amp for v in range(256)))
             f.write(b"FRAME\n" + (ramp + int.from_bytes(noise, "little")).to_bytes(W * H, "little") + chroma)
+
+
+def cpu(enc, src, *args):
+    """user seconds of a one-thread encode, the best of 3"""
+    best = float("inf")
+    for _ in range(3):
+        t0 = os.times().children_user
+        encode(enc, src, *args)
+        best = min(best, os.times().children_user - t0)
+    return best
 
 
 def encode(enc, src, *args):
@@ -75,7 +92,29 @@ def main():
         switch(encode(enc, src, *la0), encode(enc, src, *la0, "--no-mbtree"), "B frames without a window")
         check(encode(enc, src, "--qp", "30")[1] == 0, "constant QP's SEI says mbtree=0")
 
-        src, stats = os.path.join(d, "grain.y4m"), os.path.join(d, "s.json")
+        sf = ("--preset", "superfast", "--crf", "26")
+        switch(encode(enc, src, *sf, "--mbtree"), encode(enc, src, *sf), "superfast")
+
+        src, stats = os.path.join(d, "noise.y4m"), os.path.join(d, "s.json")
+        clip(src, 75, 200)
+        rate = 1000
+        for window in "1", "2":      # both too short for the lowres opening fit
+            encode(enc, src, "--preset", "superfast", "--rc-lookahead", window, "--bitrate", str(rate),
+                   "--frame-stats", stats)
+            by = {r["frame"]: r["bytes"] for r in map(json.loads, open(stats))}
+            kbps = lambda a, z: sum(by[k] for k in range(a, z)) * 8 * 25 / (z - a) / 1000
+            noise, last = kbps(0, 75), kbps(175, 275)
+            print(f"     window {window}, {rate} kbit/s asked: {noise:.0f} in the noise, {last:.0f} in the last 4 s")
+            check(noise < 2 * rate, f"window {window}: the noise opening is paid down")
+            check(last > 0.5 * rate, f"window {window}: the content after it gets its rate back")
+
+        src = os.path.join(d, "pan.y4m")
+        for preset, moves in ("ultrafast", True), ("superfast", False):
+            abr = ("--preset", preset, "--bitrate", "300")
+            same = encode(enc, src, *abr)[0] == encode(enc, src, *abr, "--abr-model", "rf")[0]
+            check(same != moves, f"--abr-model rf {'moves' if moves else 'leaves'} {preset}")
+
+        src = os.path.join(d, "grain.y4m")
         grain(src, [4] * 6 + [90] * 40)
         opening = []
         for threads in "1", "8", "8", "8":
@@ -84,6 +123,13 @@ def main():
             opening.append(json.loads(open(stats).readline())["qp"])
         check(len(set(opening)) == 1, f"the opening QP at 1 thread, then 3 times at 8: {opening}")
 
+        grain(src, [64] * 100)
+        for window in "1", "3":      # both end before the next P
+            sf = ("--preset", "superfast", "--rc-lookahead", window, "--b-adapt", "0")
+            hrd = cpu(enc, src, *sf, "--bitrate", "200", "--vbv-maxrate", "200", "--vbv-bufsize", "25",
+                      "--nal-hrd", "cbr")
+            plain = cpu(enc, src, *sf, "--qp", "40")
+            check(hrd < 2.2 * plain, f"window {window}: --nal-hrd takes {hrd / plain:.2f}x the CPU of --qp 40")
     sys.exit(bad > 0)
 
 

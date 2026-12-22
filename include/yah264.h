@@ -380,7 +380,8 @@ typedef struct {
  * 0 = auto: 0 unless the frame wavefront pool is wide
  * enough to run a lookahead chain against, then
  * bframes+1 (its own magnitude), or with a window under
- * bframes+3 the least that keeps the thread ahead.
+ * bframes+3 the least that keeps the thread ahead (1 at
+ * superfast, 2 at ultrafast).
  * OFF = YAH264_SYNC_LOOKAHEAD_OFF (any negative):
  * zero added latency, chain inline. NOT 0 -- this
  * is inverted against it in BOTH directions; see
@@ -890,7 +891,8 @@ typedef struct {
     int lag_threads;
 
     /* 1 = no mb-tree propagation. 0 = the default, mb-tree on except at
- * constant QP */
+ * constant QP. superfast and ultrafast set it, and a deeper rc.lookahead set
+ * after either preset runs without mb-tree until this is cleared. */
     int no_mbtree;
 } yah264_param_t;
 

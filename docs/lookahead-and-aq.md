@@ -15,19 +15,20 @@ between CRF, capped CRF, ABR and two-pass. This page covers the mechanisms.
 
 ## How it works
 
-**The lookahead window.** `--rc-lookahead` sets the depth: 40 frames at
-medium, capped at 64. The preset table in [the options reference](options.md)
-gives the other presets' depths. Superfast and ultrafast run no window. After
-each frame is downscaled 2x2, every 8x8 lowres block (one macroblock) gets an
-intra estimate and a motion-searched inter estimate against its neighbors in
-the window. The lowres search builds its half-pel phases from the source
-instead of interpolating the lowres plane. Because it starts from its
-neighbors' exact subpel vector and prices motion-vector rate, coherent motion
-stays cheap. The intra estimate scores four modes, plus the six directional
-8x8 modes on blocks where motion leaves inter close to intra. When there's a
-thread pool, the window runs on its own thread `bframes+1` frames ahead of the
-encode. That's `--sync-lookahead`, which costs latency and never changes a
-bit, as [threading](threading.md) explains.
+**The lookahead window.** `--rc-lookahead` sets the depth: 40 frames at medium,
+capped at 64. The preset table in [the options reference](options.md) gives the
+other presets' depths. Superfast and ultrafast look one frame ahead and run
+without mb-tree. After each frame is downscaled 2x2, every 8x8 lowres block
+(one macroblock) gets an intra estimate and a motion-searched inter estimate
+against its neighbors in the window. The lowres search builds its half-pel
+phases from the source instead of interpolating the lowres plane. Because it
+starts from its neighbors' exact subpel vector and prices motion-vector rate,
+coherent motion stays cheap. The intra estimate scores four modes, plus the six
+directional 8x8 modes on blocks where motion leaves inter close to intra. When
+there's a thread pool, the window runs on its own thread ahead of the encode,
+by `bframes+1` frames, or by 1 at superfast and 2 at ultrafast. That's
+`--sync-lookahead`, which costs latency and never changes a bit, as
+[threading](threading.md) explains.
 
 **mb-tree.** The walk starts at the end of the window and works back. Each
 block passes the share of its cost that prediction saves, `1 - inter/intra`,
@@ -43,8 +44,9 @@ AC gain of 1.7 then widens the boost around its frame mean. That spreads the
 allocation without moving the anchor-versus-B balance. The AQ offset is folded
 into the same per-macroblock value. Under CRF and ABR the boost isn't centered
 on zero. mb-tree runs whenever `--bframes` is above 0, or at `--bframes 0` when
-the lookahead window is on. Because constant QP turns it off along with AQ,
-`--qp N` means one QP for every macroblock.
+the lookahead window is on. Superfast and ultrafast turn it off. Because
+constant QP turns it off along with AQ, `--qp N` means one QP for every
+macroblock.
 
 **Variance AQ.** Each macroblock's energy is `l = log2(variance + floor)` on
 luma. The variance is on the 8-bit scale at every depth. The offset is
@@ -125,8 +127,7 @@ lookahead counts a frame as fading when the picture's mean luma has moved the
 same way, by at least 0.2 levels, on each of its last six frames. Since it
 looks back only over frames the same encoder has seen, a GOP coded on its own
 starts fresh. A step of more than 16 levels is a cut and breaks the run.
-Without a lookahead window (superfast and ultrafast) no frame counts as
-fading.
+Without a lookahead window (`--rc-lookahead 0`) no frame counts as fading.
 
 The grain count and the bar test read a block's variance the way the picture's
 8-bit copy would, 8-bit rounding included. Because a 10-bit master has only a
@@ -168,16 +169,17 @@ less than 1.2 inside the Viterbi trellis. Because the gate reads only the
 source frame, it's deterministic at any thread count. On the corpus it fires
 on sintel and nothing else.
 
-**Scene cuts.** A frame is a cut candidate when its lowres
-`min(intra, inter)` cost against the previous frame reaches
-`(1 - bias) * intra`. The bias rises from a quarter of `--scenecut / 100`
-(default 40) toward the full value as the GOP ages. The frame's ratio then has
-to be at least 0.90, unless its intra cost more than doubled, which is a scene
-rising out of black. The ratio also has to jump by 0.10 over the largest of
-the three frames before it, or halve their remaining headroom. Last, a flash
-test clears the cut if the next frame predicts well from the frame before the
-cut. A cut inside `--min-keyint` (auto: `keyint/10`) still becomes an I frame,
-only not an IDR.
+**Scene cuts.** A frame is a cut candidate when its lowres `min(intra, inter)`
+cost against the previous frame reaches `(1 - bias) * intra`. The bias rises
+from a quarter of `--scenecut / 100` (default 40) toward the full value as the
+GOP ages. The frame's ratio then has to be at least 0.90, unless its intra cost
+more than doubled, which is a scene rising out of black. The ratio also has to
+jump by 0.10 over the largest of the three frames before it, or halve their
+remaining headroom. Last, with B frames on, a flash test clears the cut if the
+next frame predicts well from the frame before the cut. A cut inside
+`--min-keyint` (auto: `keyint/10`) still becomes an I frame, only not an IDR.
+The jump test misses a cut out of noise, whose frames already read as intra.
+Without a window (`--rc-lookahead 0`) only the first test runs.
 
 **B placement.** `--b-adapt 1` demotes a B candidate to an anchor once its
 lowres cost reaches 0.77 of its intra cost. For each block that cost takes the

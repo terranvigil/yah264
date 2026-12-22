@@ -52,9 +52,9 @@ can't deliver to a rate with it because integer QP can't get closer than about
 
 ### CRF
 
-CRF is open loop: no coded bit ever feeds back into the QP. With mb-tree on (the
-default whenever there are B frames or a lookahead), `rc_set_qp_crf` gives every
-anchor the same base:
+CRF is open loop: no coded bit ever feeds back into the QP. With mb-tree on,
+and with B frames whether it's on or not, `rc_set_qp_crf` gives every anchor
+the same base:
 
     qp = crf + level + 2.9 * log2(fps / 30) + frame_dc
 
@@ -75,9 +75,9 @@ matters where it crosses a rounding boundary. Reachable rates come in steps of
 one QP, roughly 12-13% apart, and CRF can't be solved to an arbitrary bitrate.
 Search on a grid of 1.0 because a 0.1 grid oscillates between plateaus.
 
-Without mb-tree (`--bframes 0 --rc-lookahead 0`), CRF falls back to a
-complexity equation on the ME-compensated lowres cost, `CRF_BASE_CPLX` and a
-capped downward adjustment.
+With neither mb-tree nor B frames (`--preset ultrafast`, or `--bframes 0
+--rc-lookahead 0`), CRF falls back to a complexity equation on the
+ME-compensated lowres cost, `CRF_BASE_CPLX` and a capped downward adjustment.
 
 ### Capped CRF
 
@@ -98,8 +98,8 @@ is then allowed to under-run. That's the trade the flag asks for.
 
 ### One-pass ABR
 
-With mb-tree on, ABR is the RF2 model: CRF's flat base plus a slowly adapted
-rate factor. Two terms move the anchor base QP.
+With mb-tree or B frames, ABR is the RF2 model: CRF's flat base plus a slowly
+adapted rate factor. Two terms move the anchor base QP.
 
 - **The ledger.** Each coded frame adds bits x qscale(its QP) to a work sum and
   one frame of target to an owed sum. The ratio is the qscale at which the
@@ -153,18 +153,19 @@ cost. The ledger rises at 0.35 there, or at the normal 0.25 when the opening I
 was set under the fit's level. On any opening route a dark opening I never
 codes under QP 15 with its frame DC included.
 
-With no lookahead (`--rc-lookahead 0`, B frames on) two more rules apply to
-an encoder with its own ledger, outside CBR and two-pass. In the first 2
-seconds after an intra-fit opening that isn't dark, once 4 frames have been
-coded after the opening I, a ledger whose coded frames alone read more than
-12 QP over the slew reference is followed whole instead of at the opening's
-slew (0.35 of a step, or 0.25 when the opening I was set under the fit's
-level): on noise every frame costs what an I does, so the rise isn't the I's.
-And past the first 4 seconds, when the ledger reads more than 4 QP over what
-the last second of frames would read on their own, its history is scaled down
-to sit 4 QP over them. Nothing else tells a ledger with no lookahead that the
-content changed, and after an expensive run (noise before a static scene) it
-would otherwise hold that run's QP for the rest of the encode.
+When the lookahead window is under 3 frames (`--preset superfast`), the lowres
+fit has too few frames to read, and two more rules apply to an encoder with its
+own ledger, outside CBR and two-pass. In the first 2 seconds after an intra-fit
+opening that isn't dark, once 4 frames have been coded after the opening I, a
+ledger whose coded frames alone read more than 12 QP over the slew reference is
+followed whole instead of at the opening's slew (0.35 of a step, or 0.25 when
+the opening I was set under the fit's level): on noise every frame costs what
+an I does, so the rise isn't the I's. And past the first 4 seconds, when the
+ledger reads more than 4 QP over what the last second of frames would read on
+their own, its history is scaled down to sit 4 QP over them. Nothing else tells
+that ledger that the content changed, and after an expensive run (noise before
+a static scene) it would otherwise hold that run's QP for the rest of the
+encode.
 
 The history set aside is kept, with the ledger's QP before the first cut. The
 restore needs an earlier cut and happens at most once: when the last second
@@ -191,11 +192,11 @@ frames take the anchor's base plus the cascade, as under CRF. Frames whose
 decide complexity per MB is below 4, such as a black opening, stay out of the
 ledger but still count in the feedback.
 
-With no B frames and no lookahead (`--bframes 0 --rc-lookahead 0`), ABR uses a
-per-frame model: QP from
-`bits ~ scale x C^(1-qcomp) / qscale` with per-type scales, `Y264_ABR_QCOMP`
-0.6. `--abr-model rf` swaps in a per-frame rate-factor variant there. Anywhere
-else it has no effect, `--no-mbtree` included.
+With neither B frames nor mb-tree (`--preset ultrafast`, or `--bframes 0
+--rc-lookahead 0`), ABR uses a per-frame model: QP from `bits ~ scale x
+C^(1-qcomp) / qscale` with per-type scales, `Y264_ABR_QCOMP` 0.6. `--abr-model
+rf` swaps in a per-frame rate-factor variant there. Anywhere else it has no
+effect.
 
 ### CBR and capped VBR
 
@@ -253,7 +254,8 @@ field coding). Under field coding the reserve also covers
 the second field of an intra first field. Because the rate control never sees
 these raises, a frame raised by `--qpstep` or more makes the next frame of its
 type start from the raised QP. A frame with room to spare lowers that start. A
-key, a cut or a lookahead window without use drops it.
+key, a cut, or a lookahead window without use drops it; a window no longer than
+the B run counts as 40 frames here.
 
 The encoder counts a key still late at QP 51, or an inter picture still late
 once skipped, and ends with one warning naming the count. The reserve is an
@@ -543,15 +545,16 @@ half is there for a future TPL-style consumer.
 ### Sync-lookahead
 
 `--sync-lookahead N` lets the lookahead thread run ahead of the encode. It grows
-the lookahead ring's capacity to `rc-lookahead + N`. Because every mb-tree and
+the lookahead ring by N frames. Because every mb-tree and
 scene-cut walk stays capped at the original window, it changes no bits. The
 only visible effect is N more `encode` calls returning nothing before the first
 frame comes out. `yah264_lookahead_delay` reports it.
 
 Auto resolves to `bframes + 1` when the frame-thread pool reaches 2 threads,
-or the least that keeps the thread ahead when the window is under `bframes
-+ 3`, and to 0 otherwise. `--sync-lookahead 0` and `--tune zerolatency` turn it
-off. The lookahead thread exists only when there's a lead. The ring's array holds 80 entries (`Y264_LA_CAP_MAX`).
+or the least that keeps the thread ahead when the window is under `bframes + 3`
+(1 at superfast, 2 at ultrafast), and to 0 otherwise. `--sync-lookahead 0` and
+`--tune zerolatency` turn it off. The lookahead thread exists only when there's
+a lead. The ring's array holds 80 entries (`Y264_LA_CAP_MAX`).
 
 With a lead of 4 at 18 threads, samsung_720p ran 15.2% faster, sintel_720p
 12.3% and foreman_cif 4.2%. park_joy_720p was the one clip where the lead

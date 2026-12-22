@@ -6282,11 +6282,13 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         e->mbtree_on = (e->param.bframes > 0) || e->la_depth > 0;
         { const char *v = y264_env("Y264_MBTREE_OFF");
           e->mbtree_skip = v ? atoi(v) != 0 : e->param.no_mbtree != 0; }
+        /* fitted for mb-tree, and kept without it when there are B frames */
+        e->mbtree_rate = e->param.bframes > 0 || (e->mbtree_on && !e->mbtree_skip);
         e->abr_rf2 = 0;
         if (e->abr_on) {
-            if (!e->mbtree_on) {
+            if (!e->mbtree_rate) {
                 if (!e->tp_pass)    /* a VBV pass 1 runs as ABR, not by request */
-                    fprintf(stderr, "yah264: the rate-factor ABR model needs mb-tree (bframes > 0); using the per-frame model\n");
+                    fprintf(stderr, "yah264: the rate-factor ABR model needs mb-tree or B frames; using the per-frame model\n");
             } else {
                 e->abr_rf2 = 1;          /* the ledger opens at the first decide */
             }
@@ -12733,7 +12735,8 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
     int bound = vbv_bounded_now(e) && forced_qp(e) < 0;
     int floored = bound && e->hrd_on;
     if (floored) {
-        long age = e->la_depth > 0 ? e->la_depth : 40;
+        /* a shorter window ends before the next P, so every P floor would expire */
+        long age = e->la_depth > e->bframes ? e->la_depth : 40;
         for (int t = 0; t < 3; t++)
             if (type == 0 || is_idr || e->cur_open_key || e->cur_disp - e->hrd_qfloor_at[t] > age)
                 e->hrd_qfloor[t] = -1;

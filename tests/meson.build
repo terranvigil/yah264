@@ -148,7 +148,7 @@ if rc_python.found()
     timeout : 300)
 endif
 
-# --mbtree and --no-mbtree, and the ABR opening without mb-tree
+# what the fast presets turn off, and their ABR and HRD rate control
 if rc_python.found()
   test('preset', rc_python,
     args : [files('preset_check.py'), yah264_cli_exe],

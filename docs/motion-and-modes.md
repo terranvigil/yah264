@@ -20,8 +20,8 @@ thread unless noted.
 Each search scores a batch of seeds and starts from the best: zero, the
 median predictor, the spatial neighbors' vectors and, for hex, the
 lookahead's lowres motion field when the lookahead runs. Hex is the search at
-medium and faster, or with `--me hex`. superfast, ultrafast and
-`--rc-lookahead 0` run no lookahead, so hex there starts without that field.
+medium and faster, or with `--me hex`. `--rc-lookahead 0` runs no
+lookahead, so hex there starts without that field.
 
 Below `--subme 8`, hex iterates to convergence and a terminal 8-point square
 catches minima diagonally off a vertex. The hex-parity features are on exactly

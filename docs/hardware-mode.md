@@ -54,7 +54,7 @@ table, so text and behavior can't drift apart.
 | `--crf` | the hardware's 0-to-1 quality key, through a fixed rate-matched table (below) | approximated |
 | `--qp` | minimum and maximum frame QP both set to N. The hardware may still move QP inside a frame | approximated |
 | `--bframes` | frame reordering on or off. The hardware picks the count | approximated |
-| `--tune zerolatency` | the hardware's real-time mode (it arrives as no B frames and no lookahead) | approximated |
+| `--tune zerolatency` | the hardware's real-time mode (any encode with no B frames and at most one frame of lookahead gets it) | approximated |
 | `--scenecut`, `--no-scenecut` | our scene-cut forcing the hardware's keyframes | ours |
 | `--no-sei` | the hardware writes none of our SEI anyway | maps |
 | profile | always High, level chosen by the hardware | fixed |

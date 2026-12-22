@@ -330,6 +330,22 @@ int main(void)
         }
     }
 
+    /* 2d. below veryfast a one-frame window and no mb-tree, and the next preset
+     * puts mb-tree back */
+    {
+        static const struct { const char *preset; int no_mbtree, lookahead, lead; } L[] = {
+            {"ultrafast", 1, 1, 2}, {"superfast", 1, 1, 1}, {"veryfast", 0, 10, 4},
+        };
+        yah264_param_t s;
+        yah264_param_default(&s);
+        s.width = 1280; s.height = 720; s.threads = 8;
+        for (size_t i = 0; i < sizeof L / sizeof L[0]; i++) {
+            CHECK(yah264_param_apply_preset(&s, L[i].preset) == 0);
+            CHECK(s.no_mbtree == L[i].no_mbtree && s.rc.lookahead == L[i].lookahead);
+            CHECK(yah264_lookahead_delay(&s) == L[i].lead);
+        }
+    }
+
     /* 3. an unknown preset is refused, the params untouched */
     yah264_param_t q = p;
     CHECK(yah264_param_apply_preset(&q, "no-such-preset") != 0);

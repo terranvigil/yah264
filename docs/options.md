@@ -198,9 +198,9 @@ The [rate control guide](rate-control.md) covers how to choose. The flags:
 | `--stats` | path | `yah264.stats` | Two-pass statistics file. See [Output and scratch files](#output-and-scratch-files). |
 | `--aq-strength` | float | 0.25 rate-controlled, 0.0 at CQP | Variance adaptive quantization strength. 0 disables it. |
 | `--aq-mode` | 1 or 2 | 2 | The AQ form: 1 is plain log2-variance and 2 is adaptive. `0` is refused, and AQ off is `--aq-strength 0`. |
-| `--abr-model` | `default`, `rf` | `default` | ABR bit allocation without mb-tree (`--bframes 0 --rc-lookahead 0`). See [below](#--abr-model-rf-matters-only-without-mb-tree). |
+| `--abr-model` | `default`, `rf` | `default` | ABR bit allocation with neither mb-tree nor B frames (`--preset ultrafast`, or `--bframes 0 --rc-lookahead 0`). See [below](#--abr-model-rf). |
 | `--rc-lookahead` | frames | preset (40 at medium) | mb-tree propagation window, at most 64 frames. 0 turns the window off. |
-| `--mbtree` / `--no-mbtree` | | mb-tree on | Run or skip mb-tree propagation. Constant QP already skips it, as x264 does. |
+| `--mbtree` / `--no-mbtree` | | preset (off at superfast and ultrafast) | Run or skip mb-tree propagation. Constant QP already skips it, as x264 does. |
 | `--ipratio`, `--pbratio` | float | 1.4, 1.3 | Two-pass only: the offline allocator's I-to-P and P-to-B qscale factors, with x264's names, numbers and defaults. The single-pass modes anchor I and B their own way and never read them. |
 | `--cplxblur` | float | 20 | Two-pass only: the width of the planner's complexity blur, a gaussian over neighboring frames' costs with sigma `--cplxblur`/2 frames. 0 turns it off. |
 
@@ -251,19 +251,18 @@ The ceiling applies to the coded QP after the frame-type offsets, as `--qpmax`
 does. A ceiling on the base QP would let every B frame step over it: on foreman
 at `--crf-max 34` that puts P frames at 34 and B frames at 37.
 
-### `--abr-model rf` matters only without mb-tree
+### `--abr-model rf`
 
-With mb-tree, which runs whenever there are B frames or a lookahead, ABR always
-uses the rate-factor ledger: P frames get a self-normalizing rate factor. I and
-B frames anchor to the running non-B QP track. `--abr-model` doesn't change
-that. A one-thread foreman encode at 500 kbit/s is byte-identical under
-`default` and `rf`, with or without `--no-mbtree`, which skips propagation but
-keeps the ledger.
+With mb-tree or B frames, ABR always uses the rate-factor ledger: P frames get a
+self-normalizing rate factor. I and B frames anchor to the running non-B QP
+track. `--abr-model` doesn't change that. A one-thread foreman encode at 500
+kbit/s is byte-identical under `default` and `rf`, with or without
+`--no-mbtree`, which skips propagation but keeps the ledger.
 
-At `--bframes 0 --rc-lookahead 0` there's no mb-tree. There `default` uses the
-per-frame model and `rf` keeps a rate factor on the blurred complexity. No
-current measurement compares them. `rf` is also accepted under its older
-spelling, `x264`.
+With neither (`--preset ultrafast`, or `--bframes 0` with `--no-mbtree` or
+`--rc-lookahead 0`), `default` uses the per-frame model and `rf` keeps a rate
+factor on the blurred complexity. No current measurement compares them. `rf` is
+also accepted under its older spelling, `x264`.
 
 ### When the command line names two rate-control modes
 
@@ -302,11 +301,11 @@ Two-pass CRF isn't implemented. A `--crf` beside it is dropped with a warning.
 `--bframes 2` or more turns on the B-pyramid, which changes
 `max_num_ref_frames` and so the auto-selected level.
 
-`--bframes 0` also turns mb-tree off unless the lookahead window is on. mb-tree
-runs when there are B frames, or when `--rc-lookahead` is above 0 and the IPPP
-path is enabled, as it is by default. So `--bframes 0 --rc-lookahead 0` changes
-more than the frame types. It's a different rate-control workload from the
-default.
+`--bframes 0` also turns mb-tree off unless the lookahead window is on. Where
+the preset or `--no-mbtree` hasn't turned it off, mb-tree runs when there are B
+frames or when `--rc-lookahead` is above 0. So `--bframes 0 --rc-lookahead 0`
+changes more than the frame types. It's a different rate-control workload from
+the default.
 
 #### `--open-gop`
 
@@ -759,7 +758,7 @@ because a reference picture's errors travel:
 | --- | --- |
 | 0 | off |
 | 1 | non-reference B slices |
-| 2 | also the reference B slices a propagation guard admits |
+| 2 | also the reference B slices a propagation guard admits (none without mb-tree, so there it acts as 1) |
 | 3, 4 | modes 1 and 2 with the bound read as an absolute distortion instead of in lambdas |
 
 It's off below a longer side of 1920, at subme 8 and under CQP, and inert at
@@ -822,8 +821,8 @@ At medium six of twelve clips are ahead or level, although the worst, a 1080p
 animation clip, is beyond anything the control does. That keeps it off there
 and at `fast`. At `faster` and `veryfast` the control alone reaches about +0.7%
 to +0.8% on single clips. The band can't resolve a 0.5% bar there. The setting
-stays on until a tighter null can read it. `superfast` and `ultrafast` run no
-lookahead window. At medium and `fast`, a picture 3840 or more on its longer
+stays on until a tighter null can read it. `superfast` and `ultrafast` haven't
+been read on this band. At medium and `fast`, a picture 3840 or more on its longer
 side gets 2 unless the option is given.
 
 A cheaper lowres search doesn't pay: the plain from-zero diamond costs 9.4%
@@ -1248,12 +1247,12 @@ cost on threaded encodes.
 bits, since every lookahead decision reads only the `--rc-lookahead` window.
 Auto resolves to 0 until the frame-thread pool is wide enough to run a
 lookahead chain against, and then to `bframes+1`. A window under `bframes+3`
-gets the least that lets the thread run ahead instead. With B frames and a
-window shorter than `bframes+2`, even a lead of 0 buffers `bframes+2` frames,
-at most 9, so that each B gets its anchor's motion. At 1080p with
-`--rc-lookahead 1` that's about 21 MB at one thread. The CLI prints the
-resolved lead and its latency in milliseconds. `--tune zerolatency` turns it
-off.
+gets the least that lets the thread run ahead instead: 1 at `superfast` and 2
+at `ultrafast`. With B frames and a window shorter than `bframes+2`, even a
+lead of 0 buffers `bframes+2` frames, at most 9, so that each B gets its
+anchor's motion. At 1080p with `--rc-lookahead 1` that's about 21 MB at one
+thread. The CLI prints the resolved lead and its latency in milliseconds.
+`--tune zerolatency` turns it off.
 
 There's no `--frame-threads` flag. The wavefront share comes from `--threads`.
 
@@ -1263,8 +1262,8 @@ The ladder sets the columns below. Everything else is preset-independent.
 
 | Preset | subme | subpel | ref | rc-lookahead | cabac | 8x8 | bframes | lr-settle | partitions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ultrafast | 1 | 2 | 1 | 0 | off | off | 0 | 1 (inert) | p8x8,b8x8,i4x4 |
-| superfast | 1 | 2 | 1 | 0 | on | on | 3 | 1 (inert) | p8x8,b8x8,i8x8,i4x4 |
+| ultrafast | 1 | 2 | 1 | 1 | off | off | 0 | 1 | p8x8,b8x8,i4x4 |
+| superfast | 1 | 2 | 1 | 1 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
 | veryfast | 2 | 2 | 1 | 10 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
 | faster | 4 | 2 | 2 | 20 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
 | fast | 6 | 2 | 2 | 30 | on | on | 3 | 0 | p8x8,b8x8,i8x8,i4x4 |
@@ -1276,9 +1275,15 @@ The ladder sets the columns below. Everything else is preset-independent.
 
 Every column but lr-settle buys quality with time. lr-settle gives a little
 back for speed. It has to be argued against a bar: +0.2% per clip at medium and
-above, +0.5% below. `superfast` and `ultrafast` run no lookahead window, so
-their value changes no byte. It's written so the column never turns back on
-down the ladder.
+above, +0.5% below.
+
+`superfast` and `ultrafast` look one frame ahead and run without mb-tree. That
+one frame gives the hex search its lowres motion field, which it needs to
+follow a scroll or a pan. mb-tree would have almost no window to propagate
+over. With `--rc-lookahead 10` or more, add `--mbtree` to turn it back on. At
+the same `--crf`, superfast's files are usually 1 to 5% smaller than with
+`--mbtree`. The window holds a few frames back before the first one is coded,
+and `--tune zerolatency` turns it off.
 
 Medium and faster (subme 7 and below, under rate control) have four more
 defaults that follow the picture's longer side. From 1920, auto partitions drop
@@ -1818,10 +1823,10 @@ The rest need `-Ddev_knobs=true`.
 | `Y264_FAST_PSKIP` | 1 (on) | The cheap P_Skip pre-test at `--subme` 8 and below. Promoted to `--no-fast-pskip`, and still overrides it. |
 | `Y264_DCTDEC` | 1 (on) | Coefficient decimation. Promoted to `--no-dct-decimate`, and still overrides it. |
 | `Y264_2PASS_MT` | on | 0 forces two-pass onto the serial path, reproducing the serial output exactly. |
-| `Y264_MBTREE_OFF` | 0 | 1 skips mb-tree entirely and 0 runs it. Changes bits. Overrides `--no-mbtree` and `--mbtree`, in a `-Ddev_knobs=true` build only. |
+| `Y264_MBTREE_OFF` | preset (1 at superfast and ultrafast, else 0) | 1 skips mb-tree entirely and 0 runs it. Changes bits. Overrides `--no-mbtree` and `--mbtree`, in a `-Ddev_knobs=true` build only. |
 | `Y264_MAX_INPUT_MB` | 50% of physical RAM | MiB the input window may take before the encode refuses instead of being OOM-killed. |
 | `Y264_STREAM_WINDOW` | `(--threads + 1) x --keyint` | Input frames held on the in-order reader (a pipe), at least `2 x --keyint` so a whole GOP is always dispatchable. Scheduling only. |
-| `Y264_LA_BUF` | auto = `bframes+1` (4 at medium) | Overrides `--sync-lookahead` either way. `=1` and `=0` cost 1-6% of wall and change no bits. |
+| `Y264_LA_BUF` | auto (4 at medium, 1 at superfast, 2 at ultrafast) | Overrides `--sync-lookahead` either way. `=1` and `=0` cost 1-6% of wall and change no bits. |
 | `Y264_CRF_CPLX` | 1 (on) | CRF content adaptation, which narrows the equal-CRF spread against x264 from 100 points to 41 (9 of 11 clips better at the tuned anchor, worst +1.54%). 0 turns it off. |
 | `Y264_CRF_LEVEL` | 2.3 | The level in the CRF base under mb-tree, `crf + level + 2.9 * log2(fps / 30)`, fitted against the reference CLI's bytes at equal `--crf`. |
 

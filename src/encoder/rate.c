@@ -253,24 +253,31 @@ static double rfm_slew_qp(const yah264_encoder_t *e, double qp, double ref, doub
     return qp;
 }
 
+/* frames of the lookahead window the lowres opening fit reads, 0 when they
+ * are too few for a median */
+static int rf2_window(const yah264_encoder_t *e)
+{
+    return e->la_depth > 2 ? e->la_depth - 1 : 0;
+}
+
 /* pictures a second: under field coding the ledger counts fields */
 static double rfm_pic_rate(const yah264_encoder_t *e)
 {
     return (e->abr_fps > 0 ? e->abr_fps : 25.0) * (e->pvmul > 1 ? e->pvmul : 1);
 }
 
-/* with no lookahead the opening comes from the intra fit, which can't see
- * motion, and the opening slew reads a rising ledger as the opening i's own
- * cost. when the pictures coded after that i read far above the slew, every
- * picture costs what an i does (noise) and the ledger is followed whole.
- * the 12 qp margin sits clear of a cheap i refined by its first p; noise
- * reads about 19 over. */
+/* with no window for the lowres fit the opening comes from the intra fit,
+ * which can't see motion, and the opening slew reads a rising ledger as the
+ * opening i's own cost. when the pictures coded after that i read far above
+ * the slew, every picture costs what an i does (noise) and the ledger is
+ * followed whole. the 12 qp margin sits clear of a cheap i refined by its
+ * first p; noise reads about 19 over. */
 static int rf2_dark(const yah264_encoder_t *e);
 #define RFM_MISS_N  4.0
 #define RFM_MISS_QP 12.0
 static int rfm_open_miss(const yah264_encoder_t *e, double work, double owed, int shared)
 {
-    if (!e->rfm_open_fb || shared || e->vbv_cbr || e->tp_pass || e->la_depth > 0
+    if (!e->rfm_open_fb || shared || e->vbv_cbr || e->tp_pass || rf2_window(e) > 0
         || rf2_dark(e) || e->rfm_open_owed < 0.0 || e->slew_ref[1] < 0.0)
         return 0;
     double bps = e->abr_target_bpf * rfm_pic_rate(e);
@@ -284,7 +291,7 @@ static int rfm_open_miss(const yah264_encoder_t *e, double work, double owed, in
     return 12.0 + 6.0 * log2(xw / xo) > e->slew_ref[1] + RFM_MISS_QP;
 }
 
-/* the ledger never forgets, and with no lookahead nothing tells it the
+/* the ledger never forgets, and without that window nothing tells it the
  * content changed, so after a costly run it keeps that run's qp over what
  * follows. past the opening, a ledger more than RFM_REC_QP over the last
  * second's reading is scaled down to sit that far over it; a smaller margin
@@ -305,7 +312,7 @@ static int rfm_open_miss(const yah264_encoder_t *e, double work, double owed, in
 static double rfm_recent(yah264_encoder_t *e, double work, double owed, int shared)
 {
     double bps = e->abr_target_bpf * rfm_pic_rate(e);
-    if (shared || e->vbv_cbr || e->tp_pass || e->la_depth > 0 || bps <= 0.0
+    if (shared || e->vbv_cbr || e->tp_pass || rf2_window(e) > 0 || bps <= 0.0
         || owed <= 0.0 || work <= 0.0 || e->rfm_rec_work <= 0.0 || e->rfm_rec_state == 2
         || e->rfm_rec_owed < 0.5 * bps || (owed + e->rfm_drop) / bps < 2.0 * e->rck.rfm_fb_t)
         return work;
@@ -601,9 +608,9 @@ void rc_knobs_resolve(yah264_encoder_t *e)
  *     Swept 0 / 4.8 / 8 on a 150-frame 2160p window of an open animated
  *     title at 2 and 5 Mbit/s: 8 is the only value both closer to the
  *     target and higher in PSNR-Y than the old opening at both rates. With
- *     no lookahead at all (--rc-lookahead 0 and B frames) the intra fit
+ *     no window for the lowres fit (rf2_window) the intra fit
  *     opens unmodified: margins -3..4.8 there each cost some band clip more.
- *   With no lookahead at all (--rc-lookahead 0 and B frames) the opening
+ *   With no window for the lowres fit (rf2_window) the opening
  *   comes from the intra fit, which cannot see motion, and two corrections
  *   act over the first rfm_fb_t (2) seconds:
  *   open_tex_t 6500 / open_tex_g 10 / open_tex_m 6: the opening I goes
@@ -834,7 +841,7 @@ static void rc_set_qp_crf(yah264_encoder_t *e, double C, int type)
     double qp;
     if (!e->crf_cblur_init) {
         qp = e->crf;                            /* leading I: no P track yet */
-    } else if (e->crf_on && e->mbtree_on) {
+    } else if (e->crf_on && e->mbtree_rate) {
         /* Under mb-tree the per-MB field carries each frame's importance, and
  * the frame-level content term is the AQ DC (crf_dc), so the base is flat.
  * A term on the blurred lowres cost against the clip's own running
@@ -869,7 +876,7 @@ static void rc_set_qp_crf(yah264_encoder_t *e, double C, int type)
  * that encoder's output at equal --crf codes higher-rate material at a
  * higher QP. The form is a constant rather than a function of qcomp because
  * the CRF path runs at a fixed qcomp. Y264_CRF_LEVEL overrides the level. */
-    if (e->crf_on && e->mbtree_on) {
+    if (e->crf_on && e->mbtree_rate) {
         double fps = (e->param.timebase.fps_num > 0 && e->param.timebase.fps_den > 0)
                    ? (double)e->param.timebase.fps_num / e->param.timebase.fps_den : 30.0;
         if (fps < 1.0) fps = 1.0;
@@ -2276,7 +2283,7 @@ void rcp_note_first_build(yah264_encoder_t *e, double bits)
 static double rf2_open_cme(const yah264_encoder_t *e, int *nusable)
 {
     double v[32]; int n = 0;
-    int nwin = e->la_depth - 1;         /* what a ring of just the window holds */
+    int nwin = rf2_window(e);
     for (int i = 0; i < e->la_n && i < nwin && n < (int)(sizeof v / sizeof v[0]); i++) {
         const struct la_entry *en = &e->la[(e->la_head + i) % e->la_cap];
         if (en->sum_cost[LR_LEG_PREV] > 0) v[n++] = (double)en->sum_cost[LR_LEG_PREV];
@@ -2294,7 +2301,7 @@ static double rf2_open_cme(const yah264_encoder_t *e, int *nusable)
 static double rf2_open_iratio(const yah264_encoder_t *e)
 {
     double v[32]; int n = 0;
-    int nwin = e->la_depth - 1;
+    int nwin = rf2_window(e);
     for (int i = 0; i < e->la_n && i < nwin && n < 32; i++) {
         const struct la_entry *en = &e->la[(e->la_head + i) % e->la_cap];
         if (en->sum_cost[LR_LEG_PREV] > 0 && en->sum_icost > 0)
@@ -3716,7 +3723,7 @@ double abr_vbvov_frac(void)
 double abr_pbrate_scale(const yah264_encoder_t *e)
 {
     const double lo = 0.10, hi = 0.40;   /* bits per pixel per frame */
-    if (!e->abr_rf2 || !e->mbtree_on || e->width <= 0 || e->height <= 0) return 1.0;
+    if (!e->abr_rf2 || !e->mbtree_rate || e->width <= 0 || e->height <= 0) return 1.0;
     double bpp = e->abr_target_bpf / ((double)e->width * e->height);
     if (bpp <= lo) return 1.0;
     if (bpp >= hi || hi <= lo) return 0.0;

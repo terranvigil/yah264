@@ -181,31 +181,23 @@ int yah264_param_apply_preset(yah264_param_t *param, const char *preset)
  * ultrafast tool-strip (CAVLC, no B frames, no 8x8 transform). superfast+ keep
  * the full tools (it strips only at ultrafast). An explicit CLI flag (--cabac/--cavlc/
  * --transform-8x8/--no-transform-8x8/--bframes) overrides the preset in the CLI. */
-    /* The last column is the LOW-RATE ARM the ladder carries, and it is the only
- * one here that is a quality trade rather than an effort level. medium and
- * above run 0: medium is the preset the parity claim is read on, it keeps the
- * +0.2%-per-clip bar, and every arm of the stage-2 and stage-3 rounds failed
- * that bar. The presets below it are allowed +0.5% per clip, because a small
- * per-clip cost is what a fast preset IS. Of the five arms read against that
- * bar on the HD band, one holds it: the lowres settle exit at 1. It is inert
- * where the lookahead window is off (superfast, ultrafast) and the column
- * still names it there, so an arm that ships at one tier ships at every
- * faster one. local/records/lowrate-presets-2026-09-20.md. */
+    /* lr_settle trades quality for speed: up to +0.5% BD-rate per clip is
+     * accepted at faster and below, +0.2% at medium. */
     static const struct {
         const char *name; int subme, subpel, ref, lookahead, cabac, tr8, bframes,
-                           lr_settle;
+                           lr_settle, no_mbtree;
     } P[] = {
-        {"ultrafast", 1,  2,  1,  0, 0, 0, 0, 1},  /* stripped: CAVLC, no-8x8, no-B */
-        {"superfast", 1,  2,  1,  0, 1, 1, 3, 1},
-        {"veryfast",  2,  2,  1, 10, 1, 1, 3, 1},
-        {"faster",    4,  2,  2, 20, 1, 1, 3, 1},
-        {"fast",      6,  2,  2, 30, 1, 1, 3, 0},
-        {"medium",    7,  2,  3, 40, 1, 1, 3, 0},
-        {"slow",      8, -1,  5, 50, 1, 1, 3, 0},
-        {"slower",    9, -1,  8, 60, 1, 1, 3, 0},
-        {"veryslow", 10, -1, 16, 60, 1, 1, 3, 0},
-        {"placebo",  11, -1, 16, 60, 1, 1, 3, 0},
-        {NULL, 0, 0, 0, 0, 0, 0, 0, 0}
+        {"ultrafast", 1,  2,  1,  1, 0, 0, 0, 1, 1},  /* stripped: CAVLC, no-8x8, no-B */
+        {"superfast", 1,  2,  1,  1, 1, 1, 3, 1, 1},
+        {"veryfast",  2,  2,  1, 10, 1, 1, 3, 1, 0},
+        {"faster",    4,  2,  2, 20, 1, 1, 3, 1, 0},
+        {"fast",      6,  2,  2, 30, 1, 1, 3, 0, 0},
+        {"medium",    7,  2,  3, 40, 1, 1, 3, 0, 0},
+        {"slow",      8, -1,  5, 50, 1, 1, 3, 0, 0},
+        {"slower",    9, -1,  8, 60, 1, 1, 3, 0, 0},
+        {"veryslow", 10, -1, 16, 60, 1, 1, 3, 0, 0},
+        {"placebo",  11, -1, 16, 60, 1, 1, 3, 0, 0},
+        {NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0}
     };
     if (!param || !preset)
         return -1;
@@ -219,6 +211,7 @@ int yah264_param_apply_preset(yah264_param_t *param, const char *preset)
             param->transform8x8 = P[i].tr8;
             param->bframes = P[i].bframes;
             param->lr_settle = P[i].lr_settle;
+            param->no_mbtree = P[i].no_mbtree;
             return 0;
         }
     return -1;
