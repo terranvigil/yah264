@@ -472,10 +472,10 @@ A two-pass pass 2 instead assumes the level its GOP split
 planned (see [Two-pass](#two-pass)). That's what chunked delivery needs: each segment
 decodes legally on its own.
 
-**Capped ABR and CRF join segments explicitly.** Under a bitrate, a GOP coded
-right after its predecessor by the same worker (every GOP at `--threads 1`)
-continues that buffer at its exact final occupancy. A one-worker encode is
-therefore one buffer end to end. Otherwise a GOP followed by another's is held to an
+**Capped ABR and CRF join segments explicitly.** A GOP coded right after its
+predecessor by the same worker (every GOP at `--threads 1`) continues that
+buffer at its exact final occupancy. A one-worker encode is therefore one
+buffer end to end. With more workers, a GOP followed by another's is held to an
 exit corridor (`yah264_encoder_vbv_handoff`) that narrows over its last frames
 until the final one leaves the buffer at the handoff level. Under CRF the end
 limit does most of that work. It aims three frames of arrival above three

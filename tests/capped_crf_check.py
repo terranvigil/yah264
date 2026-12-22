@@ -193,7 +193,8 @@ def main():
             qps = [f["qp"] for f in fr if f["idr"]]
             want(len(keys) == 4 and len(qps) == 4, f"keys t{t}: 4 keys")
             want(min(keys) >= 0.6 * keys[0], f"keys t{t}: later keys near the first in size, {keys} kbit")
-            want(max(qps) <= free + 5, f"keys t{t}: key QPs {qps} against {free} without the cap")
+            # one thread carries the buffer and the costs from key to key
+            want(max(qps) <= free + (5 if t > 1 else 0), f"keys t{t}: key QPs {qps} against {free} without the cap")
             want(held, f"keys t{t}: {buf}")
 
             fr, aus, held, buf = encode(cli, pan, out, gop45 + th, 100, 40)
@@ -263,6 +264,10 @@ def main():
                 ("texture in GOPs", hard, gops(24), 1000, 1000, 43, 11),
                 ("long GOPs", hard, gops(45, "--preset", "veryfast"), 800, 800, 47, 16),
                 ("texture, long B runs", hard, gops(45, "--preset", "superfast", "--bframes", "6"), 1300, 1300, 36, 8),
+                ("texture, buffer carried", hard, ["--threads", "1", "--keyint", "24", "--min-keyint", "24",
+                                                    "--preset", "superfast", "--bframes", "6"], 1300, 1300, 36, 8),
+                ("bursts, one buffer", flick, ["--threads", "1", "--keyint", "30", "--scenecut", "40",
+                                               "--preset", "superfast", "--bframes", "6"], 60, 60, 51, 0),
                 ("strokes, short buffer", thin, single + ["1", "--keyint", "250"], 300, 150, 47, 6),
                 ("strokes, no lookahead", thin, gops(24, "--preset", "superfast"), 200, 400, 50, 0),
                 ("bursts in GOPs", flick, gops(24, "--preset", "superfast"), 1000, 500, 51, 0)):

@@ -4105,6 +4105,14 @@ YAH264_EXPORT int yah264_encoder_rc_import(yah264_encoder_t *e, const yah264_rc_
     if (!e || !c || !c->valid) return -1;
     size_t csz = rc_state_size(c->size);
     if (!csz) return -1;
+    if (vbv_seg_on(e)) {
+        if (c->target_bpf > 0.0 || e->rcp_n > 0 || e->frame_count > 0 || frames_ahead > 0) return -1;
+        vbv_import_fill(e, c, csz, 0);
+        e->vseg.num = c->st_cplx_total; e->vseg.den = c->st_cplx_weight;
+        e->vseg.run_num = c->cum_actual; e->vseg.run_den = c->cum_target;
+        e->vseg.bound = c->last_anchor_type;
+        return 0;
+    }
     if (!e->abr_on && tp_vbv_join(e)) {
         /* a two-pass pass 2 plans its own budget: only the buffer carries */
         if (e->rcp_n > 0 || e->frame_count > 0) return -1;
@@ -4237,6 +4245,16 @@ YAH264_EXPORT int yah264_encoder_rc_state(const yah264_encoder_t *e, yah264_rc_s
         out->valid = 1;
         out->cum_target = e->tp_target;
         out->cum_actual = e->tp_actual + e->tp_framing;
+        out->vbv_fill = e->vbv.fill;
+        out->vbv_have = 1;
+        memcpy(dst, out, dsz);
+        return 0;
+    }
+    if (e && !e->hw && vbv_seg_on(e)) {
+        out->valid = 1;
+        out->st_cplx_total = e->vseg.num; out->st_cplx_weight = e->vseg.den;
+        out->cum_actual = e->vseg.run_num; out->cum_target = e->vseg.run_den;
+        out->last_anchor_type = e->vseg.bound;
         out->vbv_fill = e->vbv.fill;
         out->vbv_have = 1;
         memcpy(dst, out, dsz);
