@@ -148,11 +148,11 @@ if rc_python.found()
     timeout : 300)
 endif
 
-# what the fast presets turn off, their ABR and HRD rate control, and the subme
-# that --rd-surv-rank starts at
+# what the fast presets turn off, their ABR and HRD rate control, the subme
+# that --rd-surv-rank starts at, and the no-RDOQ decisions
 if rc_python.found()
   test('preset', rc_python,
-    args : [files('preset_check.py'), yah264_cli_exe],
+    args : [files('preset_check.py'), yah264_cli_exe] + (get_option('dev_knobs') ? ['--dev-knobs'] : []),
     timeout : 300)
 endif
 

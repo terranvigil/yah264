@@ -39,9 +39,11 @@ At `--subme 8` and below, a B macroblock goes through these steps:
    derives a vector pair. A macroblock that temporal refuses has no direct
    mode.
 2. **Early B_Skip.** If the direct residual quantizes to nothing under a
-   strict round-to-nearest probe (the P probe uses a deadzone), the
-   macroblock skips before any search. An exact SSD screen
-   (`Y264_BSKIP_SCREEN`) settles most answers without transforms.
+   strict round-to-nearest probe, the macroblock skips before any search. An
+   exact SSD screen (`Y264_BSKIP_SCREEN`) settles most answers without
+   transforms. At `--trellis 0` and `--subme 6` or below, B uses [the same
+   probe as P](motion-and-modes.md#p-macroblock-decision), and the screen covers
+   both.
 3. **Searches.** List 0 searches all active references, counting reference
    bits. List 1 searches one. Bi reuses the list-0 winner's. Seeds are the
    spatial neighbors' vectors, the lowres pair vectors and, when derived, the
@@ -78,7 +80,7 @@ to spatial.
 
 Auto picks each slice's mode by vote. On a diagonal sample of one macroblock
 in eight, the encoder derives both modes and counts how many macroblocks each
-would make skippable under the strict probe. The counts fold into a running
+would make skippable under the B skip probe in use. The counts fold into a running
 score in coding order, decaying by 9/10 whenever the total passes the sampled
 count. Each new B slice takes the higher score, deterministically at any thread
 count.

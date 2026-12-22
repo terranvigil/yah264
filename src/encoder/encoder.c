@@ -5152,8 +5152,8 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * refuted in August and removed on 2026-10-04 (local refused index). */
     {
         const char *v;
-        /* Y264_BSKIP_SCREEN: an exact screen in front of the strict B skip
- * probe. It proves the probe's answer from the skip candidate's SSD, which
+        /* Y264_BSKIP_SCREEN: an exact screen in front of the skip
+ * probes. It proves the probe's answer from the skip candidate's SSD, which
  * the RD cost has already paid for, and runs the transforms only where the
  * proof fails, so the output cannot move. Default ON; 0 is the escape and
  * reproduces the unscreened path, 2 = cross-check mode. */

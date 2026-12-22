@@ -62,8 +62,30 @@ and up, B list 0 refines only the winning reference at quarter-pel.
 At `--subme 8` and below, a P macroblock goes through these steps:
 
 1. **Fast P-skip probe.** If the skip residual quantizes to nothing under the
-   seed quantizer, the macroblock commits skip before any search.
+   seed quantizer, the macroblock commits skip before any search. The seed
+   rounds to nearest, so the probe keeps what RDOQ might.
    `--no-fast-pskip` turns it off.
+
+   At `--trellis 0` and `--subme 6` or below, P and B share a probe with the
+   coder's own deadzone and decimation. Since a residual just under the
+   deadzone can still show, the probe also limits the energy of the luma
+   residual, in squared quantizer steps:
+
+   | luma block | most energy |
+   |---|--:|
+   | 8x8 in a reference picture | 1.5 to QP 34, down to 0.75 at QP 39 |
+   | 8x8 in any other picture | 2 to QP 30, down to 1 at QP 35 |
+   | 4x4 in a drawn macroblock | 0.35 |
+
+   A macroblock is drawn when half its horizontal neighbors are equal and its
+   range is 16 codes or more, which text and graphics are. Without these limits
+   scrolling text smears. The 8x8 limits tighten at high QP, where a skip on a
+   blurred direct prediction shows and its neighbors inherit the vectors.
+
+   The probe also refuses an 8x8 whose luma residual sums to more than 6.7
+   steps, the most that the deadzone of the 8x8 transform drops. Without that
+   a smooth moving gradient drifts. No limit covers chroma. In 4:4:4 it rounds
+   to nearest instead of taking the deadzone.
 
    With `--weightp 1` or `2`, the probe refuses skip on a flat macroblock
    whose residual keeps an Intra16x16 DC level, once the picture's mean has

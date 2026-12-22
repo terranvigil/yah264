@@ -156,10 +156,12 @@ the build-time twin.
   macroblock count. Run once per `--direct` mode and diff. **The signal is
   weak** (better prediction can code worse), so treat it as a bound, never a
   selector. t1, md5-identical.
-- `Y264_BSKIP_SCREEN=2`: checks the exact B skip screen against the full
-  strict probe and aborts on any disagreement, printing probes, accept rate,
-  4x4 blocks and chroma planes proven, and 4x4 transforms before and after the
-  screen. Any thread count, output identical to `=0`/`=1`.
+- `Y264_BSKIP_SCREEN=2`: checks the exact skip screen against the full probe
+  and aborts on any disagreement, printing probes, accept rate, and 4x4 blocks
+  and chroma planes proven. It covers the strict B probe, whose 4x4 transforms
+  before and after the screen it prints too, and at `--trellis 0` with
+  `--subme 6` or below the probe P and B share. Any thread count, output
+  identical to `=0`/`=1`.
 
 ### The RD-trial rate estimator
 
