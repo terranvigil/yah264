@@ -1531,7 +1531,8 @@ static void rcp_account(yah264_encoder_t *e, const struct rcp_pend *p)
                 if (f < 0.0) { e->tp_unfit++; f = 0.0; }
                 e->tp_shadow = f;
             }
-            e->vbv.fill = rcbuf_step(&e->vbv, e->vbv.fill, p->bits + p->framing, &empty);
+            e->vbv.fill = rcbuf_step(&e->vbv, e->vbv.fill,
+                                     p->bits + p->framing + (vbv_seg_on(e) ? p->emu : 0.0), &empty);
             if (vbv_seg_on(e))
                 vbv_seg_note(e, p);
             if (e->vbv_joined && e->vbv.fill > e->vbv_jpk) e->vbv_jpk = e->vbv.fill;

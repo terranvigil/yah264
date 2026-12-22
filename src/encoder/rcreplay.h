@@ -52,7 +52,7 @@ enum {
     RCR_RF2IR,          /* the opening window's median lowres inter/intra cost */
     RCR_RF2LUMA,        /* an ABR anchor's mean luma over coded black */
     RCR_HRDEMU,         /* --nal-hrd: a coded picture's emulation-prevention bytes */
-    RCR_NALEMU,         /* --nal-hrd: one slice NAL's escaped size over its RBSP */
+    RCR_NALEMU,         /* --nal-hrd, capped CRF: one slice NAL's escaped size over its RBSP */
     RCR_NSLICE,         /* a coded picture's slice count */
     RCR_HRDKEY,         /* --nal-hrd: pictures to the next key, as the reserve reads it */
     RCR_HRDLA,          /* --nal-hrd: lowres intra costs of the next key and this picture */

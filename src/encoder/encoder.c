@@ -3940,12 +3940,12 @@ static int append_slice_nal(yah264_encoder_t *e, size_t *off, int ref_idc, int t
 }
 
 /* a NAL's size on the wire, n as written. a slice's emulation bytes follow
- * its payload, which a rate-control replay doesn't produce, so under
- * --nal-hrd (whose buffer charges them) a slice's escape overhead goes
+ * its payload, which a rate-control replay doesn't produce, so where the
+ * buffer charges them (--nal-hrd, capped CRF) a slice's escape overhead goes
  * through the recorder. */
 static size_t nal_wire_size(yah264_encoder_t *e, int type, size_t rbsp_size, size_t n)
 {
-    if (!e->rcr || !e->hrd_on || (type != YAH264_NAL_SLICE && type != YAH264_NAL_SLICE_IDR))
+    if (!e->rcr || !(e->hrd_on || vbv_seg_on(e)) || (type != YAH264_NAL_SLICE && type != YAH264_NAL_SLICE_IDR))
         return n;
     return rbsp_size + (size_t)RCR_VAL(e->rcr, RCR_NALEMU, (double)(n - rbsp_size));
 }
@@ -3989,9 +3989,8 @@ static int append_nal_raw(yah264_encoder_t *e, size_t *off, int ref_idc, int typ
     /* A slice NAL's payload is what the rate ledger fills with; everything
  * else that reaches the stream is framing, which the two-pass ledger
  * charges separately (rcp_fill). A slice's own framing is counted as its
- * start code and header only: its emulation-prevention bytes depend on
- * the payload's content, which a rate-control replay does not have, and
- * they are a few bytes a clip on CABAC streams. */
+ * start code and header only: its emulation-prevention bytes are kept
+ * apart, because only --nal-hrd and capped CRF charge them. */
     /* Filler (type 12, --nal-hrd cbr) is left out: it pads an access unit
  * up to bytes the buffer would otherwise discard at its rim, so charging
  * it moves no ledger, and its size follows the slices' emulation
@@ -12696,7 +12695,7 @@ static double bound_over(yah264_encoder_t *e, const struct slice_map *sm, int ty
 {
     if (late)
         *late = 0.0;
-    double bits = sm_wire_bits(sm);     /* what the buffer is charged */
+    double bits = sm_wire_bits(sm);     /* what the buffer is charged, less emulation bytes */
     /* a pass 2 also charges what its access unit carries ahead of the
      * slices, the parameter sets and SEI of a key */
     if (e->tp_pass >= 2)

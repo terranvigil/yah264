@@ -279,7 +279,10 @@ below `--bitrate`. On top of the ABR decide:
 
 The buffer is charged each picture's slice payload plus its NAL framing. The
 payload alone undercounts by about 60 bits a picture. Over a few hundred CBR
-pictures that drifted to 30 kbit of phantom occupancy.
+pictures that drifted to 30 kbit of phantom occupancy. Capped CRF also charges
+the emulation-prevention bytes, so the occupancy it exports is exactly what the
+stream leaves (`tests/test_api.c`). They count after the frame is coded. The
+measured-size check doesn't see them.
 
 `--nal-hrd vbr|cbr` writes the buffer model into the stream: `hrd_parameters`
 in the SPS, a `buffering_period` SEI at every IDR, `pic_timing` on every
