@@ -414,7 +414,7 @@ static void encode_frame(int i)
     f->wmb = g_wmb;
     f->hmb = g_hmb;
     f->cf_idc = 1; f->sub_w = 2; f->sub_h = 2; f->cbw = 2; f->cbh = 2;
-    f->subme = g_subme;
+    f->subme = g_subme; f->me_method = YAH264_ME_AUTO; f->subpel = g_subpel;
     f->qp = fqp;
     f->chroma_qp = fcqp;
     f->cur_qp = fqp;
@@ -592,9 +592,6 @@ int main(int argc, char **argv)
     y264_cabac_warm();
     y264_cavlc_warm();
     y264_mb_warm_statics();
-    y264_me_set_subme(g_subme);
-    y264_me_set_method(YAH264_ME_AUTO);   /* not 0 -- 0 is _DIA since the enum renumbering */
-    y264_me_set_subpel(g_subpel);
 
     if (g_threads < 1) g_threads = 1;
     g_nslots = g_threads + 2;

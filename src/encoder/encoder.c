@@ -2924,6 +2924,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.cbw = 4 / e->sub_w;
     f.cbh = 4 / e->sub_h;
     f.subme = e->param.subme > 0 ? e->param.subme : 10;
+    f.me_method = e->param.me_method; f.subpel = e->param.subpel;
     f.lev_max = e->lev_max;
     f.partitions = yah264_partitions_resolved(&e->param);
     f.slice_is_ref = is_ref;
@@ -3004,7 +3005,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
  * a v3 driver-side B prep runs concurrent with the API thread's pops,
  * which rewrite it (stash_lr_seed). */
     if (type == 1 && !e->fld_pic && e->lr_seed_valid &&
-        (e->param.subme <= 8 || y264_me_hex_features())) {
+        (e->param.subme <= 8 || y264_me_hex_features(e->param.subme, e->param.me_method))) {
         f.lr_seed_mvx = (int16_t *)fw->lr_seed_mvx;
         f.lr_seed_mvy = (int16_t *)fw->lr_seed_mvy;
         f.lr_seed_cost = (int32_t *)fw->lr_seed_cost;
@@ -3021,7 +3022,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.lr_bseed_mvx1 = f.lr_bseed_mvy1 = NULL;
     if (type == 2 && e->cur_bseed >= 0 && e->cur_bseed < 8 &&
         fw->bseed_valid[e->cur_bseed] && fw->bseed_cur[0] &&
-        (e->param.subme <= 8 || y264_me_hex_features())) {
+        (e->param.subme <= 8 || y264_me_hex_features(e->param.subme, e->param.me_method))) {
         int b = e->cur_bseed;
         int nmb = e->width_in_mbs * e->height_in_mbs;
         int den0 = e->poc - fw->bseed_poc0[b], num0 = e->poc - e->ref0_poc;
@@ -5238,9 +5239,6 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
 
     e->cpu = y264_cpu_detect();
     y264_dsp_init();                                /* auto-select SIMD kernels */
-    y264_me_set_subme(param->subme);                /* ME effort (hex vs UMH) */
-    y264_me_set_method(param->me_method);           /* --me override (0 = follow subme) */
-    y264_me_set_subpel(param->subpel);              /* subpel pattern (preset-scaled) */
 
     /* --weightp. Zero in the struct is UNSET and resolves to 1, the level
  * every encode before the flag ran at; off is the negative value. */
@@ -8519,7 +8517,7 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
                         int predx, int predy, const int (*cand)[2], int ncand,
                         int stage, int settle, int subgate, int psub,
                         int *outmvx, int *outmvy, long *outsatd);
-static int lr_me_stage(void);
+static int lr_me_stage(const yah264_encoder_t *e);
 /* The Phase A hexagon (changes bits): a Phase A leg with nothing to
  * reuse or seed from (a frontier leaf, or a source the threaded walk reached
  * before its legs settled) is searched with the lookahead's own block search
@@ -8551,7 +8549,7 @@ static long mbt_pa_hex_leg(yah264_encoder_t *e, const pixel *sb, const pixel *re
     int cand[2][2] = { { ax, ay }, { 0, 0 } };
     int mvx, mvy; long satd;
     lr_me_block(sb, lw, ref, lw, subpel, lw, lh, mx * 8, my * 8, pmvx, pmvy,
-                (const int (*)[2])cand, 2, lr_me_stage(), e->lr_settle, e->lr_subgate,
+                (const int (*)[2])cand, 2, lr_me_stage(e), e->lr_settle, e->lr_subgate,
                 1, &mvx, &mvy, &satd);
     *outmvx = mvx; *outmvy = mvy;
     return satd + coh_rate(coh_tab(mvlambda), mvlambda,
@@ -10931,9 +10929,9 @@ static void copy_planes(const yah264_encoder_t *e, pixel *dst[3],
  * nothing from this field, so it keeps the legacy compute (byte-identical AND
  * wall-clock-identical; the richer field costs ~2.5% single-thread CIF and the
  * lookahead is serial under the wavefront). */
-static int lr_me_stage(void)
+static int lr_me_stage(const yah264_encoder_t *e)
 {
-    return y264_me_hex_features() ? 3 : 0;
+    return y264_me_hex_features(e->param.subme, e->param.me_method) ? 3 : 0;
 }
 
 /* Resolve every env-gated lowres/mb-tree lazy static ONCE on the main thread.
@@ -10947,7 +10945,7 @@ static void warm_lr_statics(void)
 {
     y264_cabac_warm();          /* the RDOQ bit table and the trace's env gate */
     (void)gpq_consume_on();
-    (void)lr_me_stage(); (void)adme_log();
+    (void)adme_log();
     (void)psy_flat_log();
     (void)wp_fine_on();
     
@@ -11486,7 +11484,7 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
 {
     *fc = (struct lr_fme_ctx){ e, cur, d_intra, ref, subpel, colx, coly,
                                colsf256, colsub, mvlambda, price, leg,
-                               lr_me_stage(), e->lr_settle, e->lr_subgate, 1 };
+                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1 };
     /* a B pair field settles early and stays whole-pel */
     if (!price && lr_quick(&e->param)) {
         fc->settle = LR_QUICK_SETTLE;
@@ -11666,7 +11664,7 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
     int64_t num = (int64_t)sc * scale - (int64_t)sr * w;
     int o = (int)((num + (num >= 0 ? N * scale / 2 : -(N * scale / 2))) / (N * scale));
     const y264_lr_blk *leg = en->leg[LR_LEG_ANCHOR];
-    int stage = lr_me_stage();
+    int stage = lr_me_stage(e);
     long sp = 0, sw = 0;
     for (int my = 0; my < hmb; my++)
         for (int mx = (my & 1); mx < wmb; mx += 2) {
@@ -11697,7 +11695,7 @@ static void lowres_anchor_me(yah264_encoder_t *e, struct la_entry *en)
     NLED(leg_anchor, 1);
     int wmb = e->width_in_mbs, hmb = e->height_in_mbs, nmb = wmb * hmb;
     int lw = e->lr_w, lh = e->lr_h;
-    int stage = lr_me_stage();
+    int stage = lr_me_stage(e);
     double mvlambda = MBTREE_MVLAMBDA;
     const int price = 1;            /* the MV rate is priced into the chain */
     y264_lr_blk *leg = en->leg[LR_LEG_ANCHOR];
@@ -11778,7 +11776,7 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
                            int prev_poc)
 {
     NLED_SITE(Y264_LED_SITE_LOWRES);
-    int stage = lr_me_stage();
+    int stage = lr_me_stage(e);
     if (nb <= 0 || stage < 2 || !e->la_anchor_mv_have) return;
     int lw = e->lr_w, lh = e->lr_h;
     int eidx = (int)(en - e->la);

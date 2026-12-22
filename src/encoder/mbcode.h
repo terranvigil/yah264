@@ -209,6 +209,7 @@ typedef struct {
     int cf_idc, sub_w, sub_h;
     int cbw, cbh;               /* chroma 4x4 blocks per MB, per axis */
     int subme;                  /* analysis level; <=8 = fast paths */
+    int me_method, subpel;      /* --me and the subpel pattern, as the encoder was opened */
     int lev_max;                /* the encoder's CAVLC level cap (0 = none) */
     int partitions;             /* YAH264_PART_* mask, resolved at encoder_open:
  * which partition shapes this picture's mode decision
