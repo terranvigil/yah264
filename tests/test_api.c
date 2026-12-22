@@ -315,6 +315,21 @@ int main(void)
         }
     }
 
+    /* 2c. the auto lead: bframes+1, or the least that runs a short window's
+     * thread ahead */
+    {
+        static const struct { int bframes, lookahead, lead; } L[] = {
+            {3, 40, 4}, {3, 6, 4}, {3, 5, 1}, {3, 1, 1}, {0, 3, 1}, {0, 1, 2}, {3, 0, 0},
+        };
+        for (size_t i = 0; i < sizeof L / sizeof L[0]; i++) {
+            yah264_param_t s;
+            yah264_param_default(&s);
+            s.width = 1280; s.height = 720; s.threads = 8;
+            s.bframes = L[i].bframes; s.rc.lookahead = L[i].lookahead;
+            CHECK(yah264_lookahead_delay(&s) == L[i].lead);
+        }
+    }
+
     /* 3. an unknown preset is refused, the params untouched */
     yah264_param_t q = p;
     CHECK(yah264_param_apply_preset(&q, "no-such-preset") != 0);

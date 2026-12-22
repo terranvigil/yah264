@@ -204,8 +204,8 @@ typedef struct {
  *   scenecut        0 here = the default 40, its own aggressiveness. Its
  *                   --scenecut 0 = off. Off here: YAH264_SCENECUT_OFF.
  *
- *   sync_lookahead  inverted in BOTH directions. 0 here = auto (a lead of
- *                   bframes+1); its 0 = off. Negative here = off; its -1,
+ *   sync_lookahead  inverted in BOTH directions. 0 here = auto (see the
+ *                   field); its 0 = off. Negative here = off; its -1,
  *                   which is its auto value, = auto. Porting either value
  *                   gets you the other behaviour. Off here:
  *                   YAH264_SYNC_LOOKAHEAD_OFF.
@@ -377,9 +377,10 @@ typedef struct {
  * its own thread. Costs exactly that many frames of
  * latency (encode returns no NAL for the first
  * sync_lookahead calls) and never changes a bit.
- * 0 = auto: bframes+1 (its own magnitude) once the
- * frame wavefront pool is wide enough to run a
- * lookahead chain against, else 0.
+ * 0 = auto: 0 unless the frame wavefront pool is wide
+ * enough to run a lookahead chain against, then
+ * bframes+1 (its own magnitude), or with a window under
+ * bframes+3 the least that keeps the thread ahead.
  * OFF = YAH264_SYNC_LOOKAHEAD_OFF (any negative):
  * zero added latency, chain inline. NOT 0 -- this
  * is inverted against it in BOTH directions; see

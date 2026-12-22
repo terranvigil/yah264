@@ -1246,12 +1246,14 @@ cost on threaded encodes.
 
 `--sync-lookahead` costs exactly that many frames of latency and changes no
 bits, since every lookahead decision reads only the `--rc-lookahead` window.
-Auto resolves to `bframes+1` once the frame-thread pool is wide enough to run a
-lookahead chain against, and to 0 otherwise. With B frames and a window shorter
-than `bframes+2`, even a lead of 0 buffers `bframes+2` frames, at most 9, so
-that each B gets its anchor's motion. At 1080p with `--rc-lookahead 1` that's
-about 21 MB at one thread and 47 MB at four. The CLI prints the resolved lead
-and its latency in milliseconds. `--tune zerolatency` turns it off.
+Auto resolves to 0 until the frame-thread pool is wide enough to run a
+lookahead chain against, and then to `bframes+1`. A window under `bframes+3`
+gets the least that lets the thread run ahead instead. With B frames and a
+window shorter than `bframes+2`, even a lead of 0 buffers `bframes+2` frames,
+at most 9, so that each B gets its anchor's motion. At 1080p with
+`--rc-lookahead 1` that's about 21 MB at one thread. The CLI prints the
+resolved lead and its latency in milliseconds. `--tune zerolatency` turns it
+off.
 
 There's no `--frame-threads` flag. The wavefront share comes from `--threads`.
 
@@ -1684,7 +1686,7 @@ x264 spells as zero:
 | Field | x264 spells off as | Zero here means | Off here is |
 | --- | --- | --- | --- |
 | `scenecut` | `--scenecut 0` | the default, **40**, which is x264's own aggressiveness | `YAH264_SCENECUT_OFF` |
-| `sync_lookahead` | `--sync-lookahead 0` | auto, a lead of `bframes+1` | `YAH264_SYNC_LOOKAHEAD_OFF` |
+| `sync_lookahead` | `--sync-lookahead 0` | [auto](#threading), usually a lead of `bframes+1` | `YAH264_SYNC_LOOKAHEAD_OFF` |
 | `filler` | n/a (x264 has no off switch) | follow `nal_hrd`: CBR pads, nothing else does | `YAH264_FILLER_OFF` |
 
 `filler` follows `nal_hrd` because a caller that memsets the struct and sets

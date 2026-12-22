@@ -170,9 +170,9 @@ static _Thread_local int s_la_chain_tls;    /* set for the la thread only */
  * - slot reuse at pad: step s-la_cap (the recycled slot's own analysis
  * is the only chain read of en->plane; la_cap is the ring's rotation
  * period, la_ring + Y264_LA_BUF's extra capacity);
- * - pop (flags, stash_lr_seed, the lr-reuse copy): step pop+bframes+2,
+ * - pop (flags, stash_lr_seed, the lr-reuse copy): step pop+bframes+1,
  * the popped entry's last chain writer (its future anchor's finalize
- * fills the B pair legs at most bframes+1 pushes after it, +1 margin);
+ * fills the B pair legs at most bframes+1 pushes after it);
  * - compute_mbtree's window walk (reads typed/legs up to the newest push
  * the WINDOW is capped to -- la_depth-2 entries past the anchor, exactly
  * as the serial order does; Y264_LA_BUF's extra buffered entries sit
@@ -4377,8 +4377,29 @@ static int la_depth_for(const yah264_param_t *param)
     return d;
 }
 
+static int brun(int bframes);
+
+/* the ring at a lead of 0: the window, or a whole B run, its anchor and one
+ * more when that is longer, so every B's legs exist before it is popped and
+ * no lead decides whether it gets them */
+static int la_ring_for(const yah264_param_t *param, int la_depth)
+{
+    if (la_depth <= 0)
+        return 0;
+    int bf = brun(param->bframes);
+    return bf > 0 && la_depth < bf + 2 ? bf + 2 : la_depth;
+}
+
+/* the chain step, counted from a popped entry's own, after which nothing
+ * writes it: its anchor's finalize fills the B pair legs */
+static int la_tail_for(const yah264_param_t *param)
+{
+    return brun(param->bframes) + 1;
+}
+
 /* How many frames of lead the decoupled lookahead gets: param.sync_lookahead
- * resolved (auto = bframes+1, forced to 0 where a lookahead thread cannot pay).
+ * resolved (auto = bframes+1, or what a short window needs, forced to 0 where a
+ * lookahead thread cannot pay).
  *
  * Our "cannot pay" test is just "there is no pool to run a chain against".
  * It was very nearly the wavefront's knee instead -- the theory being that
@@ -4424,23 +4445,12 @@ static int la_lead_for(const yah264_param_t *param, int la_depth)
         return param->sync_lookahead;
     if (wf_width_for(param) < LA_POOL_MIN)      /* auto: no pool, no thread to feed */
         return 0;
-    int bf = param->bframes;                    /* as open will clamp it */
-    if (bf < 0) bf = 0;
-    if (bf > 7) bf = 7;
-    return bf + 1;                              /* one mini-GOP plus one */
-}
-
-/* the ring at a lead of 0: the window, or a whole B run, its anchor and one
- * more when that is longer, so every B's legs exist before it is popped and
- * no lead decides whether it gets them */
-static int la_ring_for(const yah264_param_t *param, int la_depth)
-{
-    if (la_depth <= 0)
-        return 0;
-    int bf = param->bframes;                    /* as open will clamp it */
-    if (bf < 0) bf = 0;
-    if (bf > 7) bf = 7;
-    return bf > 0 && la_depth < bf + 2 ? bf + 2 : la_depth;
+    int bf = brun(param->bframes);
+    if (la_depth >= bf + 3)
+        return bf + 1;                          /* one mini-GOP plus one */
+    /* a short window: one step past what the thread needs */
+    int lead = la_tail_for(param) + 2 - la_ring_for(param, la_depth);
+    return lead > 1 ? lead : 1;
 }
 
 /* Public: the frames of input latency these parameters add, i.e. the resolved
@@ -6691,12 +6701,11 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * (e->la_buf > 0, so --sync-lookahead 0 runs threadless, and a chain with
  * zero lead measured a wash here from the day it landed); a pool of >=
  * LA_POOL_MIN workers (below that there is no pool for the wavefront
- * either, so nothing to run ahead of); and
- * la_depth >= bframes+3 so every
+ * either, so nothing to run ahead of); and a ring long enough that every
  * popped entry's chain writers are strictly older than the newest push. On
  * any failure fall back silently to the in-line chain (byte-identical
  * either way). */
-    if (e->la_buf > 0 && e->la_depth >= e->bframes + 3 &&
+    if (e->la_buf > 0 && e->la_cap > la_tail_for(&e->param) + 1 &&
         e->pool && ntp_pool_nthreads(e->pool) >= LA_POOL_MIN) {
         struct la_thread *lt = calloc(1, sizeof *lt);
         if (lt) {
@@ -6752,7 +6761,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * returns at its first line when there is no la thread, so without one the
  * thread would only be a cond-var round trip per anchor -- which is the
  * whole cost the warm would otherwise add at --threads 1. */
-    if (e->la_th_on && e->la_depth > 1 && e->mbtree_on) {
+    if (e->la_th_on && e->la_depth >= e->bframes + 3 && e->mbtree_on && !e->mbtree_skip) {
         struct mbt_pre *mp = calloc(1, sizeof *mp);
         if (mp) {
             pthread_mutex_init(&mp->mx, NULL);
@@ -17040,15 +17049,11 @@ static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t 
         struct la_entry *en = &e->la[e->la_head];
         e->la_head = (e->la_head + 1) % e->la_cap;
         e->la_n--;
-        /* The popped entry's last chain writer is its future anchor's
- * finalize (B pair legs), at most bframes+1 pushes after its own
- * (+1 margin); its typed/is_cut/is_anchor landed even earlier. The
- * engage gate (la_depth >= bframes+3) makes this strictly older than
- * the newest push, so B arrivals never block on the chain's head;
- * la_cap >= la_depth keeps that true with Y264_LA_BUF engaged too. */
+        /* The engage gate makes this step strictly older than the newest
+ * push, so B arrivals never block on the chain's head. */
         if (e->la_th) {
             e->la_th->pop_seq++;
-            TPROF(TP_LAWAIT, la_th_wait(e, e->la_th->pop_seq + e->bframes + 2));
+            TPROF(TP_LAWAIT, la_th_wait(e, e->la_th->pop_seq + la_tail_for(&e->param)));
         }
         if (!en->typed)
             la_finalize(e, en, NULL);

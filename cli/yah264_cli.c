@@ -4134,9 +4134,10 @@ static uint64_t y264_mem_budget(void)
 }
 
 /* What one GOP worker's encoder holds at its peak, as a fixed part plus a
- * number of frame-sized buffers: the lookahead ring (--rc-lookahead frames),
- * the reference and half-pel planes, mb-tree's per-block arrays and the
- * per-frame decision records. Fitted to peak footprint less the input store,
+ * number of frame-sized buffers: the lookahead ring (--rc-lookahead frames, or
+ * a B run and its anchors when a window is on and shorter), the reference and
+ * half-pel planes, mb-tree's per-block arrays and the per-frame decision
+ * records. Fitted to peak footprint less the input store,
  * release build: sixteen 1920x818 workers at one frame thread hold 0.50 GiB
  * each and twelve 2160p ones 1.43; one worker with four or more frame threads
  * holds 0.86 GiB at 1080p and 2.96 at 2160p (the wavefront keeps more frames
@@ -5538,10 +5539,13 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
     }
 
     int wfcap = g_api->frame_thread_cap(W, H);
+    int brun = param->bframes > 7 ? 7 : param->bframes;     /* the encoder's clamp */
     gop_plan_in_t pin = {
         .n_gops = n_gops, .n = n, .gstart_known = gstart_known, .wfcap = wfcap,
         .early = early, .store_cap = store_cap, .seek_rd = job.seek_rd, .keyint = keyint,
-        .la = param->rc.lookahead, .gstart = gstart, .per_frame = per_frame,
+        .la = brun > 0 && param->rc.lookahead > 0 && param->rc.lookahead < brun + 2
+                  ? brun + 2 : param->rc.lookahead,
+        .gstart = gstart, .per_frame = per_frame,
         .mem_budget = y264_mem_budget(),
     };
     gop_plan_t pl;

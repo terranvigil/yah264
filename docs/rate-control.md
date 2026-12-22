@@ -548,10 +548,10 @@ scene-cut walk stays capped at the original window, it changes no bits. The
 only visible effect is N more `encode` calls returning nothing before the first
 frame comes out. `yah264_lookahead_delay` reports it.
 
-Auto resolves to `bframes + 1` when the frame-thread pool reaches 2 threads and
-0 otherwise. `--sync-lookahead 0` and `--tune zerolatency` turn it off. The
-lookahead thread exists only when there's a lead. The ring's array holds 80
-entries (`Y264_LA_CAP_MAX`).
+Auto resolves to `bframes + 1` when the frame-thread pool reaches 2 threads,
+or the least that keeps the thread ahead when the window is under `bframes
++ 3`, and to 0 otherwise. `--sync-lookahead 0` and `--tune zerolatency` turn it
+off. The lookahead thread exists only when there's a lead. The ring's array holds 80 entries (`Y264_LA_CAP_MAX`).
 
 With a lead of 4 at 18 threads, samsung_720p ran 15.2% faster, sintel_720p
 12.3% and foreman_cif 4.2%. park_joy_720p was the one clip where the lead
