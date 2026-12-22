@@ -1776,6 +1776,16 @@ static int plain_quant(const y264_frame_t *f)
     return f->trellis == 0 && satd_pick_on(f->subme);
 }
 
+/* subme 1 without RDOQ: a P macroblock the skip probe refuses is encoded once,
+ * in the mode SATD picks. Above this QP headers are most of the rate, and
+ * pricing the skip pays. */
+#define ONE_ENCODE_QP 44
+static int fast_pskip_on(void);
+static int one_encode(const y264_frame_t *f)
+{
+    return f->subme == 1 && plain_quant(f) && f->cur_qp <= ONE_ENCODE_QP && fast_pskip_on();
+}
+
 /* The P intra screen's margin under plain_quant, in sixteenths of the inter
  * SATD: at 16 the deadzone refuses intra that would win. */
 #define PLAIN_INTRA_M16 18
@@ -12648,6 +12658,7 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         mode = 0;
         goto decided;
     }
+    if (one_encode(f)) p_unsaved = 0;       /* j_skip stays out of reach */
     if (p_unsaved) p_skip_cost();   /* the probe said no */
 
     /* --- inter candidates. subme>=9, or Y264_P_PART_RD=1: full RD on every
@@ -12738,10 +12749,16 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
             admit = intra_admit(f, mbx, mby, best_satd);
             if (!admit) {
                 s_rd_trial = s4 = 0;        /* this trial is the commit */
+                mode = 1;
+                in_rec = 1;
+                if (one_encode(f)) {
+                    inter_commit(f, mbx, mby, ires.part, ires.mvx, ires.mvy,
+                                 ires.pmvx, ires.pmvy, ires.ref, ires.sub, &ires, lam);
+                    goto decided;
+                }
                 j_inter = inter_rd_score(f, mbx, mby, ires.part, ires.mvx, ires.mvy,
                                          ires.pmvx, ires.pmvy, ires.ref, ires.sub, &ires, lam, 0);
-                mode = j_skip <= j_inter ? 0 : 1;
-                in_rec = 1;
+                if (j_skip <= j_inter) mode = 0;
                 goto decided;
             }
         }
