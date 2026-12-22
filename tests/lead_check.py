@@ -31,6 +31,7 @@ CASES = [
     ("--preset veryfast --crf 22 --b-adapt 0 --vbv-maxrate 600 --vbv-bufsize 1200", 1),
     ("--preset fast --crf 26 --open-gop --keyint 30", 0),
     ("--preset superfast --crf 26", 0),
+    ("--preset superfast --crf 26 --trellis 1", 0),
 ]
 
 

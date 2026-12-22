@@ -479,7 +479,8 @@ typedef struct {
  * when that leaves under this much SAD per lowres
  * pixel (0 = off; see explicit_set). At subme 4 and
  * below, B frames' anchor searches ignore this and
- * lr_subgate */
+ * lr_subgate, and at subme 1 without mb-tree every
+ * search does */
     int lr_subgate;         /* skip the lowres subpel refine when the
  * whole-pel winner is under this much SATD per
  * lowres pixel (0 = off) */
