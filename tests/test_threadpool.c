@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 
 #define NR 37
 #define NC 53
@@ -103,6 +104,47 @@ static int test_bg(void)
     ntp_bg_destroy(b);
     /* a create/destroy with no task submitted must not hang */
     ntp_bg_t *b2 = ntp_bg_create(); ntp_bg_destroy(b2);
+    return fail;
+}
+
+/* A row opens at the pool's start lead: not one cell sooner, and with the row
+ * above going no further. Expected leads are written out, not computed. */
+struct lead { int want; _Atomic int started, early, stuck; };
+static void lead_cell(void *ctx, int t, int r, int c)
+{
+    struct lead *w = ctx;
+    (void)t;
+    if (r == 1 && c == 0) atomic_store(&w->started, 1);
+    if (r != 0) return;
+    if (c == w->want - 1) {             /* want - 1 cells done: give a worker time to jump in */
+        nanosleep(&(struct timespec){ 0, 2000000 }, NULL);
+        if (atomic_load(&w->started)) atomic_store(&w->early, 1);
+    } else if (c == w->want) {          /* want cells done: row 1 must start now */
+        for (int i = 0; i < 10000 && !atomic_load(&w->started); i++)
+            nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+        if (!atomic_load(&w->started)) atomic_store(&w->stuck, 1);
+    }
+}
+static int test_lead(void)
+{
+    static const struct { int threads, ncols, want; } k[] = {
+        { 2, 120, 16 }, { 4, 120, 15 }, { 8, 120, 7 }, { 16, 120, 3 }, { 24, 120, 2 },
+        { 4, 80, 10 }, { 8, 80, 5 }, { 8, 22, 2 }, { 8, 3, 2 }, { 4, 1, 1 },
+    };
+    int fail = 0;
+    for (size_t i = 0; i < sizeof k / sizeof k[0] && !fail; i++) {
+        ntp_pool_t *p = ntp_pool_create(k[i].threads);
+        for (int rep = 0; rep < 5 && !fail; rep++) {
+            struct lead w = { .want = k[i].want };
+            ntp_wavefront(p, 3, k[i].ncols, NULL, lead_cell, &w);
+            if (atomic_load(&w.early) || atomic_load(&w.stuck)) {
+                fprintf(stderr, "row start at %d threads, %d columns: %s cell %d\n", k[i].threads,
+                        k[i].ncols, atomic_load(&w.early) ? "before" : "not at", k[i].want);
+                fail = 1;
+            }
+        }
+        ntp_pool_destroy(p);
+    }
     return fail;
 }
 
@@ -210,6 +252,7 @@ int main(void)
     ntp_pool_destroy(p);
 
     fail |= test_bg();
+    fail |= test_lead();
     if (ncpu >= 2)
         fail |= test_home_live(ncpu < most ? ncpu : most);
 

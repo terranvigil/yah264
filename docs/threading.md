@@ -93,6 +93,13 @@ lowres data and hand the wavefront finished per-macroblock maps. Rate control
 updates once per frame in coding order. Nothing reads a peer's in-flight
 size estimate.
 
+We start a row only when the row above is several macroblocks ahead. The
+start lead is the row's width in macroblocks divided by twice the pool's
+threads, between 2 and 16. At 1080p that's 15 with 4 threads, 7 with 8 and 3
+with 16. With the minimum of 2, a row would stall whenever the row above ran a
+little slower. The leads of all the workers' rows add up to at most half the
+picture width, unless the minimum applies.
+
 The pool is `ntp_` in `src/common/threadpool.c`. It sees geometry, counters and
 opaque tasks, never codec state. It has no progress getters, because a task
 that could read how far a racing row has got would depend on scheduling. A
@@ -352,6 +359,7 @@ compensation.
 | per-frame input retirement | Fewer page faults. | Holds 17 frames against 300 for whole-GOP retirement, on 300 frames at 18 threads. About 3% faster |
 | seek reader for files | The store is bounded by construction. The in-order reader let a starving worker drag it far ahead. | 0.6 GiB of store on a ten-minute title against 6.6 GiB for the in-order reader |
 | workers bound to their L3 domain, rows kept in the domain of the row above | Row r reads what row r-1 just wrote. | On the EPYC at 16 threads: 3.4% less wall on pedestrian and 2.7% on riverbed, 3% to 5% less CPU. At 8 threads over two domains: 6.6% and 6.0% less wall. Binding alone was within noise at 16 threads. Machines with one L3 don't change |
+| a row starts several cells behind the row above | It stalls less often behind a slightly slower row above. | 2.1% to 2.4% less wall with 4 threads at veryfast, and 0.5% to 1.4% less with 8 at veryfast and medium. No gain with 16 |
 
 ## What didn't work
 
@@ -373,6 +381,7 @@ compensation.
 | thread priorities, or pinning each worker to one CPU | Neither helped on the EPYC. |
 | the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
 | moving the serial driver work onto the pool, to close the x86 ratio gap to x264 | The driver takes the same share on both architectures, so both would gain alike. It stays a speed item for 16 vCPUs and up. |
+| a fixed start lead of 8 macroblocks | 3% to 7% more wall at 16 threads, where eight macroblocks per row no longer fit the picture. |
 
 ## Open questions
 
@@ -410,6 +419,8 @@ compensation.
   with one L3 run the code. `Y264_NTP_PROF=1` prints how many row claims
   follow a row from another domain, and how many home-job claims ran
   outside the home.
+- **`Y264_NTP_LEAD=N` fixes the start lead** in dev_knobs builds. 2 is the
+  earliest start.
 - Daytime speed work is judged by instruction counts and CPU-seconds
   (`scripts/instr-ratio.sh`). `scripts/stress_threads.py` and
   `scripts/tsan_catch.sh` are the hang and race gates.

@@ -10,8 +10,8 @@
  * (`row_ready`, e.g. the staircase's published-anchor-rows watermark). An idle
  * worker claims the next READY row from the OLDEST job that has one, after the
  * affinity and L3 preferences in pick_fresh -- a row
- * is ready when its external gate is open and the row above has produced its
- * first cells -- so frames drain oldest-first and a gate-blocked frame never
+ * is ready when its external gate is open and the row above is a few cells
+ * ahead (start_lead) -- so frames drain oldest-first and a gate-blocked frame never
  * holds a worker that another frame could use. A claimed row runs to the end
  * on the worker that claimed it: the analyze run functions keep row-carried
  * per-worker state (the CABAC est_ctx advances across a row in the worker's
@@ -240,6 +240,9 @@ static _Atomic long     st_bg_syncs;
  * here rather than at the point where a full table turns into a hang. */
 #define NTP_MAX_JOBS 24
 
+/* Longest start lead (start_lead). */
+#define NTP_LEAD_MAX 16
+
 /* Per-submitting-thread scratch lanes (see ntp_pool_slot). One lane per thread
  * that carves per-frame scratch, and lanes are claimed for the pool's lifetime.
  * The count is three fixed threads (encoder main, lookahead, fpipe bg) plus TWO
@@ -274,6 +277,7 @@ struct ntp_job {
     unsigned seq;               /* registration order; lowest = oldest */
     int   kind;                 /* 0 = wavefront, 1 = parallel-for */
     int   nrows, ncols;
+    int   start_need;           /* kind 0: cells the row above has when a row starts */
     void (*thread_init)(void *, int);
     void (*cell_fn)(void *, int, int, int);
     void (*for_fn)(void *, int, int);
@@ -366,6 +370,7 @@ struct ntp_pool {
     signed char     *wdom;                    /* [nthreads] */
     signed char      cpu_dom[Y264_L3_MAXCPU];
 
+    int              lead;                    /* Y264_NTP_LEAD, 0 = start_lead's rule */
     int              shutdown;
     unsigned         seq_next;                /* job registration counter */
     struct ntp_job   job[NTP_MAX_JOBS];
@@ -461,12 +466,17 @@ static void wake_all(struct ntp_pool *p)
         wake_one(p);
 }
 
-/* The first cell of row r needs progress[r-1] >= min(2, ncols) -- the same
- * `need` run_row_from computes for c == 0. That is the row's startable
- * condition. */
-static inline int job_start_need(const struct ntp_job *j)
+/* How far ahead the row above must be before a row starts. Its first cell
+ * needs 2 (or ncols); waiting for more keeps the row from stalling on every
+ * cell behind a slightly slower row above. The whole pool's rows, one lead
+ * apart, still span at most half the grid, so the wait never idles a worker
+ * that the wavefront could feed. */
+static int start_lead(const struct ntp_pool *p, int ncols)
 {
-    return (2 < j->ncols) ? 2 : j->ncols;
+    int n = p->lead ? p->lead : ncols / (2 * p->nthreads);
+    if (!p->lead && n > NTP_LEAD_MAX) n = NTP_LEAD_MAX;
+    if (n < 2) n = 2;
+    return n < ncols ? n : ncols;
 }
 
 /* Claim one parallel-for row. Safe with OR without the pool mutex: the CAS
@@ -541,7 +551,7 @@ static int job_next_ready(struct ntp_job *j)
     if (r == 0)
         return 1;
     return atomic_load_explicit(&j->progress[r - 1], memory_order_acquire)
-           >= job_start_need(j);
+           >= j->start_need;
 }
 
 /* prof: WHY is nothing claimable right now? Scanned at idle-sleep entry under
@@ -563,7 +573,7 @@ static int idle_class(struct ntp_pool *p)
                 gate = 1;
             else if (r > 0 &&
                      atomic_load_explicit(&j->progress[r - 1],
-                                          memory_order_acquire) < job_start_need(j))
+                                          memory_order_acquire) < j->start_need)
                 ramp = 1;
         }
     }
@@ -656,7 +666,6 @@ static void run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r)
     int ji = (int)(j - p->job);
     unsigned seq0 = j->seq;                 /* incarnation at entry (trap) */
     NTP_CHECK(p, j, seq0, "row-entry", idx, r, 0);
-    int start_need = job_start_need(j);
     struct ntp_wprof *wp = p->prof ? &p->wprof[idx] : NULL;
     int deep = p->prof >= 2;               /* per-cell timing (diagnostic runs) */
     uint64_t t_row = wp ? prof_now() : 0, stall_ns = 0;
@@ -777,7 +786,7 @@ satisfied:
  * sleeping, so either we see it here or its re-scan sees our progress
  * store. */
         if (atomic_load_explicit(&p->idlers, memory_order_relaxed) > 0 &&
-            c + 1 == start_need) {
+            c + 1 == j->start_need) {
             pthread_mutex_lock(&p->mtx);
             wake_dom(p, p->ndom > 1 ? p->wdom[idx] : -1);
             pthread_mutex_unlock(&p->mtx);
@@ -994,7 +1003,7 @@ static void *worker_main(void *arg)
                 int r2 = atomic_load_explicit(&j->next_row, memory_order_relaxed);
                 if (r2 >= j->nrows) break;
                 if (j->row_ready && !j->row_ready(j->gate_ctx, r2)) break;
-                if (atomic_load_explicit(&j->progress[r2 - 1], memory_order_acquire) < job_start_need(j)) break;
+                if (atomic_load_explicit(&j->progress[r2 - 1], memory_order_acquire) < j->start_need) break;
                 if (p->l3_steer && !dom_ok(p, j, r2, w.dom)) break;   /* the picker may find a nearer row */
                 if (!atomic_compare_exchange_strong_explicit(&j->next_row, &r2, r2 + 1,
                                                              memory_order_acq_rel, memory_order_relaxed))
@@ -1188,6 +1197,8 @@ ntp_pool_t *ntp_pool_create(int nthreads)
         p->t_create = p->t_empty0 = prof_now();
     }
     p->nthreads = nthreads;
+    const char *lead = y264_env("Y264_NTP_LEAD");
+    p->lead = lead ? atoi(lead) : 0;
     p->threads = calloc((size_t)nthreads, sizeof *p->threads);
     p->worker_cv = calloc((size_t)nthreads, sizeof *p->worker_cv);
     p->idle_stack = calloc((size_t)nthreads, sizeof *p->idle_stack);
@@ -1620,6 +1631,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
     j->kind = kind;
     j->nrows = nrows;
     j->ncols = ncols;
+    j->start_need = start_lead(p, ncols);
     j->thread_init = thread_init;
     j->cell_fn = cell_fn;
     j->for_fn = for_fn;
