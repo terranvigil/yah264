@@ -297,7 +297,7 @@ Two-pass CRF isn't implemented. A `--crf` beside it is dropped with a warning.
 | `--b-adapt` | N | 1 | Adaptive B placement. 0 codes a fixed cadence. |
 | `--b-bias` | -100..100 | 0 | Leans adaptive B placement toward more B frames (positive) or fewer (negative). Ignored at `--b-adapt 0`. It's a tuning dial: see [`--b-bias`](#--b-bias-is-a-tuning-dial). |
 | `--direct` | `auto`\|`spatial`\|`temporal` | `auto` | B direct MV derivation. `auto` lets each B slice pick by the running skippability score. |
-| `-r`, `--ref` | N | preset (3) | P-frame list-0 reference count, clamped to 16. At subme 7 (medium) under rate control, a picture 3840 or more on its longer side gets 2 unless you pass it. |
+| `-r`, `--ref` | N | preset (3) | P-frame list-0 reference count, clamped to 16. Medium's 3 becomes 2 under rate control on a picture 3840 or more on its longer side, unless you pass it. |
 
 `--bframes 2` or more turns on the B-pyramid, which changes
 `max_num_ref_frames` and so the auto-selected level.
@@ -500,9 +500,9 @@ suggests moving it from 0.
 | `-t`, `--trellis` | 0..2 | 1 | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. |
 | `-A`, `--partitions` | list | preset (see below) | Partition shapes the mode decision may try: `p8x8`, `p4x4`, `b8x8`, `i8x8`, `i4x4`, `none`, `all`. See [What `--partitions` gates](#what---partitions-gates). |
 | `--p-part-gate` | lambdas | 400 | Skip the P splits where the 16x16 result costs under this many lambdas in a homogeneous neighborhood. See [the gates](#the-three-low-rate-decision-gates). |
-| `--b-preme-skip` | 0..4 | 0 (off); 2 at medium when the longer side is 1920 or more | End a B macroblock at skip before its motion search when no coded mode could beat it. See [the gates](#the-three-low-rate-decision-gates). |
+| `--b-preme-skip` | 0..4 | 0 (off); 2 at medium and faster when the longer side is 1920 or more | End a B macroblock at skip before its motion search when no coded mode could beat it. See [the gates](#the-three-low-rate-decision-gates). |
 | `--rd-surv-rank` | count | 0 (off) | RD at most this many candidates per set in the B tournament, ranked by screening cost. 0 keeps the score threshold alone. |
-| `--lr-settle` | SAD/pixel | preset (1 at `faster` and below, 0 from `fast` up) | End the lookahead's lowres block search at its predictor when that leaves under this much SAD per pixel. See [The lookahead's own fixed cost](#the-lookaheads-own-fixed-cost). |
+| `--lr-settle` | SAD/pixel | preset (1 at `faster` and below, 0 from `fast` up; 2 at medium and `fast` when the longer side is 3840 or more) | End the lookahead's lowres block search at its predictor when that leaves under this much SAD per pixel. See [The lookahead's own fixed cost](#the-lookaheads-own-fixed-cost). |
 | `--lr-subgate` | SATD/pixel | 0 (off) | Skip the lowres subpel refine when the whole-pel winner is already under this much SATD per lowres pixel. |
 | `--mbt-depfloor` | 256ths | 0 (off) | Refuse the macroblock tree's deposit where the block's own propagation fraction is under this many 256ths. |
 | `--b-intra-band` | 16ths | 0 (off) | Skip the B intra screen and trial in a row band whose lookahead intra cost exceeds this many 16ths of its inter cost. See [Band-level decisions](#band-level-decisions). |
@@ -720,9 +720,9 @@ Each name gates a search, not a syntax element:
 A shape outside the list is never searched or coded, and the macroblock falls
 back to its whole form (P and B 16x16, intra I_16x16). `none` and `all` replace
 the list, so `p8x8,none` is empty. `p4x4` without `p8x8`, or `i8x8` without
-`--transform-8x8`, is an error naming the rule. At subme 7 (medium) under rate control,
-the default at 1920 or more on the longer side drops `p8x8` and `b8x8`, while a
-list you give is kept.
+`--transform-8x8`, is an error naming the rule. At subme 7 and below (medium and
+faster) under rate control, the default at 1920 or more on the longer side drops
+`p8x8` and `b8x8`, while a list you give is kept.
 
 Dropping a shape doesn't shrink the encode: the search gets cheaper and the
 residual pays for the worse prediction. `none` is a floor to measure against,
@@ -762,8 +762,8 @@ because a reference picture's errors travel:
 | 2 | also the reference B slices a propagation guard admits |
 | 3, 4 | modes 1 and 2 with the bound read as an absolute distortion instead of in lambdas |
 
-It's off below a longer side of 1920, at any subme but 7 and under CQP, and
-inert at `--subme` 9 and up. The bound is the problem below 1920: measured in
+It's off below a longer side of 1920, at subme 8 and under CQP, and inert at
+`--subme` 9 and up. The bound is the problem below 1920: measured in
 lambdas, it widens as the rate falls. The gate is then most generous where a
 wrong skip costs most. In BD-VMAF v1 against off:
 
@@ -780,10 +780,11 @@ the band's hardest 1080p clip. Modes 3 and 4 use an absolute bound that can't
 widen. They move the damage between clips without removing it, and stay
 reachable.
 
-Medium runs mode 2 anyway at 1920 or more on the longer side, over the same bar
-on sunflower_1080p (+0.86%), together with the partition default that drops the
-8x8 inter sub-partitions there. On a 1440-frame window of a 1080p title at
-`--threads 3`, the pair costs 1.1% at CRF and 1.3% at VBR in BD-VMAF v1.
+Medium and faster run mode 2 anyway at 1920 or more on the longer side,
+together with the partition default that drops the 8x8 inter sub-partitions
+there. At medium that's over the same bar on sunflower_1080p (+0.86%). On a
+1440-frame window of a 1080p title at `--threads 3`, the pair costs 1.1% at CRF
+and 1.3% at VBR in BD-VMAF v1.
 
 `--rd-surv-rank` RDs only the top-ranked candidates of each B set and costs
 +0.63% at the band median. Cutting by rank bounds what cutting by score could
@@ -822,8 +823,8 @@ animation clip, is beyond anything the control does. That keeps it off there
 and at `fast`. At `faster` and `veryfast` the control alone reaches about +0.7%
 to +0.8% on single clips. The band can't resolve a 0.5% bar there. The setting
 stays on until a tighter null can read it. `superfast` and `ultrafast` run no
-lookahead window. At medium, a picture 3840 or more on its longer side gets 2
-unless the option is given.
+lookahead window. At medium and `fast`, a picture 3840 or more on its longer
+side gets 2 unless the option is given.
 
 A cheaper lowres search doesn't pay: the plain from-zero diamond costs 9.4%
 more instructions at matched bytes on both cells, because a worse field costs
@@ -1277,11 +1278,11 @@ above, +0.5% below. `superfast` and `ultrafast` run no lookahead window, so
 their value changes no byte. It's written so the column never turns back on
 down the ladder.
 
-Medium (subme 7 under rate control) has four more defaults that follow the
-picture's longer side. From 1920, auto partitions drop `p8x8` and `b8x8` and
-`--b-preme-skip` runs mode 2. From 3840, `--ref` 3 becomes 2 and an lr-settle
-of 0 becomes 2. An explicit value wins, and for partitions that means any list
-you give.
+Medium and faster (subme 7 and below, under rate control) have four more
+defaults that follow the picture's longer side. From 1920, auto partitions drop
+`p8x8` and `b8x8` and `--b-preme-skip` runs mode 2. From 3840, medium's `--ref`
+3 becomes 2, and an lr-settle of 0, which medium and `fast` have, becomes 2. An
+explicit value wins, and for partitions that means any list you give.
 
 subpel 2 is a capped diamond, and -1 an 8-neighbor square iterated to
 convergence. subme 8 and below uses the fast SATD partition path, and 9 and
@@ -1701,10 +1702,10 @@ param.scenecut = YAH264_SCENECUT_OFF; /* NOT 0 */
 Eighteen other fields depend on the convention, so two that read zero
 differently would trade a documented divergence for an inconsistency.
 
-Three defaults follow the picture size at `subme` 7 under rate control:
-`b_preme_skip`, `ref` and `lr_settle`. To keep a value you assigned to one of
-them, set its `YAH264_SET_*` bit in `explicit_set`. The CLI sets the bit for
-each of those flags you pass.
+Three defaults follow the picture size under rate control: `b_preme_skip` and
+`lr_settle` at `subme` 1 to 7, and `ref` at 7 only. To keep a value you
+assigned to one of them, set its `YAH264_SET_*` bit in `explicit_set`. The CLI
+sets the bit for each of those flags you pass.
 
 ### The enumerated fields carry x264's values
 

@@ -4527,10 +4527,12 @@ static int hw_scenecut_probe(yah264_encoder_t *e, const yah264_picture_t *pic);
 static void hw_scenecut_free(yah264_encoder_t *e);
 static void warm_lr_statics(void);
 
-/* Size-gated effort at the medium tier, applied by yah264_param_size_defaults
- * in yah264.h. At 2160p the medium tier holds a quality margin over the
- * reference at matched size (VMAF-NEG +0.5 to +2.2 on the tier S and tier M
- * cells) and spends 1.3x its instructions. On pictures whose longer side is
+/* Size-gated effort at subme 7 and below, applied by yah264_param_size_defaults
+ * in yah264.h. The figures here are medium's.
+ *
+ * At 2160p the medium tier holds a quality margin over the reference at
+ * matched size (VMAF-NEG +0.5 to +2.2 on the tier S and tier M cells) and
+ * spends 1.3x its instructions. On pictures whose longer side is
  * 3840 or more this trades effort the cells do not need: two
  * references instead of three, no 8x8 inter sub-partitions, the B
  * pre-search skip at 2 and the lowres settle exit at 2. psy-RD stays on: it

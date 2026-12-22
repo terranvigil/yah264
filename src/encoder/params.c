@@ -152,10 +152,10 @@ void yah264_param_default(yah264_param_t *param)
  * ships at. The gate holds its quality on every clip of the HD band and the
  * searches it deletes are the largest count in the P tournament. Inert at
  * subme >= 9, which runs the exhaustive tournament by contract. Its two
- * siblings, b_preme_skip and rd_surv_rank, ARE off at every preset, and a
- * memset spells both of those correctly. lr_settle is off HERE and the
- * preset ladder turns it on below medium, so this zero is the value a
- * caller who never applies a preset gets. */
+ * siblings, b_preme_skip and rd_surv_rank, are off here, which a memset
+ * spells (yah264_param_size_defaults can turn b_preme_skip on). lr_settle
+ * is off HERE and the preset ladder turns it on below medium, so this zero is
+ * the value a caller who never applies a preset gets. */
     param->p_part_gate = 400;
     param->frame_packing = -1;   /* off; 0 is checkerboard packing */
     param->video_format = -1;    /* leave the VUI's 5 (unspecified); 0 is component */
