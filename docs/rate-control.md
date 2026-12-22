@@ -39,7 +39,9 @@ message. A VBV needs both `--vbv-maxrate` and `--vbv-bufsize`.
 
 The base QP each mode picks then goes through `frame_qp`: I frames take
 base - 3, B frames take base plus a depth cascade, and `--qpmin`/`--qpmax`
-bound the coded QP. Two-pass sets the coded QP directly and skips the cascade.
+bound the coded QP. Capped CRF also keeps the base at `--qpmin` or over, so its B
+frames code at their offset above that. Two-pass sets the coded QP directly and
+skips the cascade.
 
 ### CQP
 
@@ -81,18 +83,75 @@ ME-compensated lowres cost, `CRF_BASE_CPLX` and a capped downward adjustment.
 
 ### Capped CRF
 
-Capped CRF is CRF with a VBV that can only take bits away. Where the cap is
-slack, the encode is the CRF encode bit for bit. Where it's tight,
-`vbv_fill_budget` steers the buffer toward half full. Above half full a frame
-may spend its arrival plus the whole surplus so that content the cap doesn't
-need keeps its CRF quality. Below half full a frame spends its arrival less
-half the deficit. It never spends less than half an arrival. The budget reads
-only the declared buffer and rate. Because the occupancy advances on actual
-bits, a misprediction shows up as lower fill on the next decide.
+Capped CRF is CRF with a VBV that can only take bits away. An encode that would
+stay inside its buffer at the CRF QP codes at the CRF QP. That's judged against
+the same encode under a cap too high to matter, and not against plain CRF: any
+VBV lowers the frame-level AQ strength from 1.3 to 1.04, so the two differ even
+where the cap never binds (see
+[AQ strength by mode](#frame-level-aq-strength-by-mode)).
 
-The mode depends on this budget. Without it nothing under CRF looks at bits
-until the fit test fires at a nearly empty buffer. A rate factor whose natural
-rate is above the cap then drains the buffer unopposed and runs pinned at empty.
+At each I or P frame, the decide asks for the lowest QP the buffer allows
+(`vbv_seg_decide`), and the B frames follow it. Three limits can raise it:
+
+- **Near.** The frame, its B frames and the 14 frames after them must leave a
+  tenth of the buffer, or four frames of arrival if that's more. With
+  `--intra-refresh` it's a fifth, because a scene cut can't become a key there.
+  Until a stretch gets that close to empty, it spends the buffer freely. This one
+  raises only P frames. A key is measured, and answers to its own reserve below.
+- **Run.** Everything up to a key a buffer length or more away, keys included,
+  must fit what arrives, and up to 6% of the arrival goes to bring the buffer
+  back to half full. All frames are priced alike, so a key gets its share by
+  cost: on a static scene most of what arrives, on fast motion a few frames'
+  worth.
+- **End.** A GOP whose successor is coded in parallel must hand the buffer on at
+  the level that one assumes.
+
+Run holds only while the content outruns the cap. It starts when near binds, or
+when run asks for more than 6 QP over the CRF QP, a rate about twice the cap. It
+ends when run asks for no more than the CRF QP. A P frame then rises by at most
+3 QP over the last one unless near needs more.
+
+A cost is the bits a frame took times the qscale of the base QP it was coded at.
+A zone or a forced QP moves that base, so a run of frames at a fixed fine QP is
+priced at that QP and not at the one the buffer had raised the plan to. A zone's
+offset comes off the limit's QP: where the cap binds, a zone can't buy bits the
+buffer doesn't have.
+
+The next P and B frames are expected to cost what the last twenty or so did, for
+half a buffer length. After that they're expected to cost the average over two
+buffer lengths. A two-second burst is then not priced as if it lasted to the next
+key. A key is priced by the last key and its own lowres intra cost, or in an
+encoder that hasn't coded one, by its first build.
+
+Such an encoder has no P frames to average either. It compares the lookahead's
+search of each coming anchor against the one before with the key's own intra
+cost, counting only the part of a block's cost past a deadzone, since a smaller
+residual quantizes to nothing (`vbv_seg_scan`). On 540 GOPs from 32 clips that
+lands within a factor of two of the measured cost, or under 1% of a key on both
+sides, 74% of the time, and more often low than high. It counts as one frame in
+the average, so the first coded frames replace it. The estimate stays between
+0.3% and 100% of the key: a black first frame costs almost nothing and says
+nothing about the scene after it. Without a lookahead it's 2%.
+
+The averages would hold the QP up for seconds after hard content ends. So two P
+frames in a row under a quarter of the recent P cost shrink the averages' weight
+to a quarter, and a key whose lookahead puts the frames after it under a quarter
+of the average starts them over. Neither happens with the buffer under half full,
+where a wrong guess can't be won back, or in a parallel GOP, which has to hand its
+buffer on.
+
+An I or P frame that is measured leaves a reserve for the frames after it: an
+eighth of the buffer, or four frames of arrival if that's more, and never more
+than half of what the buffer holds. Over that, it's coded again. A B frame only
+has to fit. In a [parallel GOP](#what-vbv-actually-guarantees) both also answer
+to the exit corridor. A key is always measured, and is also coded again if it
+runs over its share by more than a QP step and a half. If that raise overshoots,
+so that both the share and the limit would allow twice the bits, it steps back.
+
+The anchor after a key the buffer raised codes no finer than that key, and the
+limit then drops by one QP a frame. A frame much finer than the picture it
+predicts from codes that picture again.
+
 `--crf-max` bounds how far the buffer may raise a frame's coded QP. The buffer
 is then allowed to under-run. That's the trade the flag asks for.
 
@@ -203,7 +262,7 @@ effect.
 Both are ABR plus a VBV. The encoder calls it CBR when `--vbv-maxrate` is at or
 below `--bitrate`. On top of the ABR decide:
 
-- **The fit test** (`vbv_limit_at`): a frame must fit in 0.9 of the occupancy it
+- **The fit test** (`vbv_limit`): a frame must fit in 0.9 of the occupancy it
   is removed from.
 - **The burst plan** (capped VBR only, `Y264_VBV_PLAN` 1): at each anchor the
   plan walks the whole burst (anchor plus buffered B frames) through the buffer
@@ -408,25 +467,44 @@ Sol Levante at 1080p, 2494 frames, capped VBR at 12.5 Mbit/s, `--threads 6`:
 
 **The guarantee is strict per segment, from the assumed occupancy.** The first
 GOP starts full (or at `--vbv-init`). Each later GOP assumes only the handoff
-level of half the buffer, which is the CRF fill goal's fixed point. A two-pass
-pass 2 instead assumes the level its GOP split planned (see
-[Two-pass](#two-pass)). That's what chunked delivery needs: each segment
+level: half the buffer under a bitrate, and just under three quarters under CRF.
+A two-pass pass 2 instead assumes the level its GOP split
+planned (see [Two-pass](#two-pass)). That's what chunked delivery needs: each segment
 decodes legally on its own.
 
-**Capped ABR joins segments explicitly.** A GOP coded right after its
-predecessor by the same worker (every GOP at `--threads 1`) continues that
-buffer at its exact final occupancy. A one-worker encode is therefore one
-buffer end to end. With more workers, a GOP followed by another's is held to an
+**Capped ABR and CRF join segments explicitly.** Under a bitrate, a GOP coded
+right after its predecessor by the same worker (every GOP at `--threads 1`)
+continues that buffer at its exact final occupancy. A one-worker encode is
+therefore one buffer end to end. Otherwise a GOP followed by another's is held to an
 exit corridor (`yah264_encoder_vbv_handoff`) that narrows over its last frames
-until the final one leaves the buffer at the handoff level. Capped CRF needs no
-corridor because its fill budget already returns to that level.
+until the final one leaves the buffer at the handoff level. Under CRF the end
+limit does most of that work. It aims three frames of arrival above three
+quarters. When that would leave the GOP under three quarters of its arrival to
+spend, it aims at the handoff level itself, a thirty-second of the buffer lower,
+so a small miss doesn't starve the last burst. The corridor holds every frame to
+that level. It counts on the frames still to come for only what they'd leave of
+their arrival if each cost four times the recent average at QP 51, as after a cut
+near the end. On a buffer of one second, a cap near what QP 51 codes to leaves
+them little to give.
 
-**For the stream concatenated end to end, the guarantee is designed and
-measured to hold but not proved.** Whether each segment exits at or above the
-handoff depends on the rate loop returning to its fixed point. That loop runs
-on a predictor whose error tail is unbounded: actual over predicted bits has a
-p50 about 0.85 and a p99.9 in the hundreds. The serial re-coding below closes
-most of that gap. A cut the buffer can't hold at QP 51 still gets through.
+**Parallel GOPs can't borrow from each other.** A GOP that alone takes more than
+arrives during it is raised even where one encoder would have carried it on a
+full buffer. With one encoder, content that fits keeps its CRF QP down to about
+1.2 times the smallest cap that holds it. With GOP workers it takes two to three
+times that cap. `--threads 1`, or one encoder through the library, has no such limit.
+
+A program that sets `rc.vbv_seg_join` through the library must also call
+`yah264_encoder_vbv_handoff` on the segment before. The encoder doesn't know
+which frame ends its segment, and without the call it only comes back to the
+level at the next key it expects.
+
+**For the stream concatenated end to end, the guarantee is designed and measured
+to hold but not proved.** Each segment exits at or above the handoff as long as
+the exit corridor, and under CRF the end limit, can hold its last frames to it.
+Both work from a predictor whose error tail is unbounded: actual over predicted
+bits has a p50 about 0.85 and a p99.9 in the hundreds. The serial re-coding
+below closes most of that gap. A cut the buffer can't hold at QP 51 still gets
+through.
 
 ### Rate control under frame threading
 
@@ -494,8 +572,8 @@ Under capped CRF on a frame pool, a burst that passes is walked a second time.
 That walk uses how far the first builds of bounded frames recently came out
 over their predictions, by a tenth of the buffer or more. The accounted shock
 never sees that overshoot because the re-encode re-prices those frames. A burst
-sent serial only by the second walk answers to the fit test alone, as it would
-have pipelined, and not to the fill budget. These bursts also go serial:
+sent serial only by the second walk raises in half steps. These bursts also go
+serial:
 
 - IDR bursts and the warm phase, always.
 - A content jump past 4x of the calibrated regime, in either
@@ -508,7 +586,10 @@ have pipelined, and not to the fill budget. These bursts also go serial:
   frames), every burst coded on a frame pool. One anchor a few times its
   prediction is the whole buffer there. Under PAFF both counts are fields.
 - Under capped CRF, the next two anchors after an intra frame the buffer
-  raised 3+ QP over the rate factor.
+  raised 3+ QP over the rate factor, and an anchor planned 2+ QP finer than the
+  last one. In a GOP that hands its buffer to one coded in parallel, also the
+  bursts that start in its last 8 frames, and any that could leave less than
+  the handoff needs.
 - Under CBR and under `--nal-hrd` (pass 1 of a two-pass aside), every burst
   coded on a frame pool.
 - Every frame of a two-pass pass 2, which still decides as one thread does.
@@ -576,7 +657,9 @@ A `- 1` bound would then admit it. Byte-identity caught that at every lead on
 | `--aq-strength` 0.25 | against 0.4 on the real-title ladders it reads a median -1.0% at CRF and -0.6% under capped VBR; dark titles under VBR give back up to 0.6% |
 | RF2 ledger for ABR | it's the CRF path plus a rate factor. We read each constant on the ABR band and the capped-VBR tracking cells |
 | Fitted ABR opening QP | a resolution-only seed opened 720p at QP 6 against a settling point of 27. The fit reads rms 3.2 QP over QP 16-44 on 32 clips |
-| Half-full handoff for segments | it's the CRF fill budget's fixed point, so segments compose without extra machinery |
+| One QP for the segment where capped CRF is short | a budget per frame gives a key what any frame gets, and a surplus released one frame at a time makes anchors alternate between two QPs |
+| Capped CRF acts only near its reserve | a level to return to raises the QP of content that would have refilled the buffer by itself |
+| Three-quarter handoff for capped-CRF segments | a parallel GOP can't see that the buffer is full before it, and at half it had too little for the key of a static scene |
 | Zero-lag anchors | burst-lagged anchors doubled the rate deviation |
 | Lag 1 above one thread | 7-10% of wall on 720p/1080p ABR at twelve threads. On VMAF v1 it's within 1% of lag 0 on five of eight clips and sintel favors it. samsung and stockholm go the other way (see the table under frame threading) |
 | Two-pass offline plan always on | without the plan the I frame got the highest QP in its GOP, at 2.7x a B frame's bytes against 18x with it. On VMAF v1 over 120 frames, two-pass beats one-pass ABR on only three of seven corpus clips, from -2.8% (samsung) to +7.3% (sintel) |
@@ -598,8 +681,10 @@ A `- 1` bound would then admit it. Byte-identity caught that at every lead on
 | Geometric blend of intra and inter cost | a large loss on akiyo (earlier metric) |
 | A content term on the flat CRF base | older build. Either sign hurts some clip on VMAF v1. +0.6 costs sintel 10.8%. -0.6 gains sintel 9.3% but costs akiyo 1.0% |
 | Dropping the B cascade under CRF | ducks -3.1%, sintel +5.0% on VMAF v1, no net |
-| An exit constraint on capped-CRF segments | never bound on 30 of 36 cells. Where it did, it cost a compliance cell and spent 600 kbit/s more |
-| Fill horizon 1 for capped CRF | underflows a cell at four threads |
+| Holding back for the next capped-CRF key beyond its share | a static scene under-spent the cap by up to a third, and most keys came out the same |
+| Three quarters full as capped CRF's goal in one encoder | a stream that never got under half full lost up to 2.6 dB in every GOP |
+| A capped-CRF budget per frame, steering to half full | later keys got one frame's arrival, QP 51 on a clip whose buffer could pay for QP 25. On a pool half the anchors moved 6 QP or more from the one before |
+| Re-coding capped-CRF P and B frames that miss the budget | half to three quarters of the P frames coded twice with one frame thread per encoder, for no gain |
 | `Y264_ABR_QCOMP` 0.7 | it loses on 9 of the 13 ABR band clips on VMAF v1, median +1.6%, akiyo +7.2% |
 | Rate-aware lookahead cost consumed by mb-tree | a loss on the mean, largest on foreman and akiyo. Pricing MV rate cuts propagation where mb-tree wants to boost (earlier metric) |
 | Lowres SATD candidates in full-res decisions | a small BD loss. The lookahead feeds frame-level decisions only (earlier metric) |

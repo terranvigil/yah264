@@ -570,7 +570,7 @@
         : 'With no lookahead the controller can only react after the fact: it overspends into the cut, then over-corrects, and the quality visibly lurches for a second either side. Switch the lookahead on and watch the QP trace settle.',
       ccrf: (la, r) => r.under
         ? 'Even with the cap the buffer ran dry, which means the rate factor is too generous for this ceiling.'
-        : 'Quality drives, and the cap only ever subtracts. Until the hard section arrives the trace is identical to plain CRF, bit for bit, because the ceiling is slack there. It starts binding partway into the action and keeps binding through the recovery while the buffer refills. This is what a VOD library and the rungs of an adaptive ladder actually run.',
+        : 'Quality drives, and the cap only ever subtracts. Until the hard section arrives the trace keeps its CRF quality, because the ceiling is slack there. It starts binding partway into the action and keeps binding through the recovery while the buffer refills. This is what a VOD library and the rungs of an adaptive ladder actually run.',
       vbv: (la, r) => r.under
         ? 'The buffer still ran dry. At this target and this buffer size the content simply cannot be carried — the encoder must either drop quality further or you must raise the target.'
         : 'The peak is clipped to whatever the buffer can carry, so quality dips through the action section. That dip is the price of never stalling a decoder, and it is not optional for broadcast or adaptive streaming.',

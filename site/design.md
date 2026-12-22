@@ -81,17 +81,17 @@ quality lead over x264.
 
 Under capped CRF the encoder codes to the quality target and the buffer only
 takes bits away. Because the buffer models what a decoder could have
-received by each frame's turn, respecting it keeps the stream playable. If the cap never bites you get
-exactly the CRF encode at the same thread count. Once it bites, everything after
-changes. Every later GOP opens on a half-full buffer, which costs a few bits. Where the cap is tight, a per-frame budget pulls the buffer back toward
-half full. Nothing else under CRF watches the bit count, so without it a
-prediction error could drain the buffer into an underflow.
+received by each frame's turn, respecting it keeps the stream playable. A stretch
+that fits keeps its CRF quality. When the buffer is about to run low, the encoder
+finds the one QP that what's left up to the next keyframes can be paid for at. When
+GOPs are coded in parallel, every later one opens on a buffer assumed about three
+quarters full, which costs a few bits.
 
-The buffer compliance test runs six clips at three caps through both VBV paths.
-We pass 29 of 36 cells and fail on tight caps and mid-stream scene cuts, as the
+The buffer compliance test runs six clips at three caps, on a thread pool and at
+one thread. We pass all 36 cells, and the reference encoder passes the 18 it runs.
+A cut the buffer can't hold even at the highest QP still gets through. The
 [rate-control notes](https://github.com/terranvigil/yah264/blob/main/docs/rate-control.md)
-track. The reference encoder passes all 18 cells its features cover. The two
-counts aren't one ratio.
+say what the buffer model guarantees.
 
 Across shots, the CRF base quantizer is flat per frame type and moves with the
 frame mean of the per-macroblock offsets: the macroblock-tree boost plus

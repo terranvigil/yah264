@@ -56,13 +56,15 @@ enum {
     RCR_NSLICE,         /* a coded picture's slice count */
     RCR_HRDKEY,         /* --nal-hrd: pictures to the next key, as the reserve reads it */
     RCR_HRDLA,          /* --nal-hrd: lowres intra costs of the next key and this picture */
+    RCR_SEGKEY,         /* capped CRF: frames to the next key, as the plan reads it */
+    RCR_SEGLA,          /* capped CRF: the lookahead's mean inter over intra cost */
     RCR_NTAGS
 };
 
 static const char *const rcr_tag_name[RCR_NTAGS] = {
     "?", "flags", "arr_cme", "arr_ilr", "fc", "fcme", "crf_dc", "rf2_cme",
     "mbt_mean", "qp", "size", "arr_acx", "rf2_ir", "rf2_luma", "hrd_emu", "nal_emu", "nslice", "hrd_key",
-    "hrd_la",
+    "hrd_la", "seg_key", "seg_la",
 };
 
 typedef struct y264_rcr {

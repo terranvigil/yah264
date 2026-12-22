@@ -653,6 +653,16 @@ int main(void)
         }
     }
 
+    /* 11. keyint 0 means every frame a key, under a capped CRF too */
+    {
+        yah264_param_t c = p;
+        c.threads = 1; c.keyint = 0;
+        c.rc.method = YAH264_RC_CRF; c.rc.rf = 21;
+        c.rc.vbv_maxrate = 200; c.rc.vbv_bufsize = 400;
+        CHECK(encode_n(&c, 6, &bytes, &nals) == 0);
+        CHECK(bytes > 0);
+    }
+
     if (fails) { fprintf(stderr, "test_api: %d failure(s)\n", fails); return 1; }
     printf("test_api: ok\n");
     return 0;

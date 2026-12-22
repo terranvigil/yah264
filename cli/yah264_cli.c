@@ -2442,6 +2442,7 @@ static void *gop_worker(void *arg)
  * publishes boundaries as it reads them, so "one so far" is not "one". */
         if (p.nal_hrd)
             p.rc.hrd_segmented = (gops_final && n_gops == 1) ? 0 : 1;
+        int capped_crf = p.rc.method == YAH264_RC_CRF && p.rc.vbv_maxrate > 0 && p.rc.vbv_bufsize > 0;
         /* ABR carry: the predecessor is the GOP handed out W places earlier
  * (pull mode: pull index k - W; static mode: this worker's previous
  * GOP). Wait for its export, then credit the GOPs between at target. */
@@ -2496,7 +2497,7 @@ static void *gop_worker(void *arg)
  * (rc_import with nothing ahead). Any other successor starts from the
  * handoff assumption, so this GOP has to deliver it. Static in the split
  * and the worker count, like the carry itself. */
-        if (e && p.rc.bitrate > 0 && p.rc.vbv_maxrate > 0 && p.rc.vbv_bufsize > 0) {
+        if (e && (capped_crf || (p.rc.bitrate > 0 && p.rc.vbv_maxrate > 0 && p.rc.vbv_bufsize > 0))) {
             pthread_mutex_lock(&j->lock);
             /* early dispatch without --frames: whether a GOP is last races EOF */
             int last = j->gops_final && g == j->n_gops - 1;

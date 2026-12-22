@@ -48,7 +48,10 @@
 #define ctl_rc_snapshot                 ctl_rc_snapshot_10
 #define frame_complexity_ilr            frame_complexity_ilr_10
 #define frame_complexity_me             frame_complexity_me_10
+#define frame_casc                      frame_casc_10
 #define frame_qp                        frame_qp_10
+#define frame_qpmin_hold                frame_qpmin_hold_10
+#define frame_zone_qp                   frame_zone_qp_10
 #define la_th_wait_window               la_th_wait_window_10
 #define ntp_bg_create                   ntp_bg_create_10
 #define ntp_bg_create_named             ntp_bg_create_named_10
@@ -92,10 +95,12 @@
 #define tp_build_plan                   tp_build_plan_10
 #define tp_plan_qscale                  tp_plan_qscale_10
 #define tp_qscale2qp                    tp_qscale2qp_10
+#define vbv_anchor_limit                vbv_anchor_limit_10
 #define vbv_bound_limit                 vbv_bound_limit_10
 #define vbv_bounded_now                 vbv_bounded_now_10
-#define vbv_fit_limit                   vbv_fit_limit_10
-#define vbv_limit_at                    vbv_limit_at_10
+#define vbv_key_share                   vbv_key_share_10
+#define vbv_seg_last                    vbv_seg_last_10
+#define vbv_seg_on                      vbv_seg_on_10
 #define vbv_serial_now                  vbv_serial_now_10
 #define y264_add4x4_idct                y264_add4x4_idct_10
 #define y264_add4x4_idct_avx2           y264_add4x4_idct_avx2_10

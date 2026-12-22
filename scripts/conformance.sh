@@ -2086,6 +2086,14 @@ add "CRF rate control" check_rc crf2 "$S/syn_motion.y4m" "--cabac --crf 22 --bfr
 
 add "VBV constrained rate" check_rc vbv "$S/syn_motion.y4m" \
     "--cabac --crf 16 --vbv-maxrate 600 --vbv-bufsize 600 --bframes 2"
+add "VBV constrained rate" check_rc ccrf_keys "$S/syn_mandel.y4m" \
+    "--crf 18 --vbv-maxrate 400 --vbv-bufsize 400 --keyint 24 --min-keyint 24 --scenecut 0 --bframes 3"
+add "VBV constrained rate" check_vbv_mt ccrf_keys_mt "$S/syn_mandel.y4m" \
+    "--crf 18 --vbv-maxrate 400 --vbv-bufsize 400 --keyint 24 --min-keyint 24 --scenecut 0 --bframes 3"
+add "VBV constrained rate" check_vbv_mt ccrf_keys_10 "$S/syn_mandel.y4m" \
+    "--crf 18 --vbv-maxrate 400 --vbv-bufsize 400 --keyint 24 --min-keyint 24 --scenecut 0 --bframes 3 --output-depth 10"
+add "VBV constrained rate" check_vbv_mt ccrf_keys_tff "$S/syn_mandel.y4m" \
+    "--crf 18 --vbv-maxrate 400 --vbv-bufsize 400 --keyint 24 --min-keyint 24 --scenecut 0 --bframes 3 --tff"
 add "VBV constrained rate" check_vbv_mt vbr_short "$S/syn_mandel.y4m" \
     "--bitrate 300 --vbv-maxrate 450 --vbv-bufsize 45"
 

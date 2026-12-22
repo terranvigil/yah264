@@ -293,7 +293,9 @@ typedef struct {
  *
  * 5 = the parameter struct grows: lag_threads is appended.
  *
- * 6 = the parameter struct grows: no_mbtree is appended. */
+ * 6 = the parameter struct grows: no_mbtree is appended. A CRF caller that
+ * sets rc.vbv_seg_join must now also call yah264_encoder_vbv_handoff on the
+ * segment before it. */
 #define YAH264_ABI_VERSION         6
 
 /* rc.method. CQP/CRF/ABR carry x264's values. 2PASS is ours; see above.   [x264-ok] */
@@ -555,12 +557,10 @@ typedef struct {
  * it. Setting this says "something precedes me in the output", and the
  * encoder starts the buffer at the handoff occupancy instead of full.
  *
- * Concatenation is then safe by induction, and the reason it needs only
- * one flag is that the handoff level is chosen to be vbv_fill_budget's
- * own fixed point. That budget solves for a frame that lands the
- * occupancy back on vbv_size/2 and allows a climb when it is below, so
- * a segment starting there is a segment starting at the level its own
- * rate loop returns to. It exits there without being told to.
+ * Concatenation is then safe by induction where every segment leaves
+ * the buffer at that level or above. An encoder doesn't know which frame
+ * ends its segment, so a caller that sets this under a bitrate or under
+ * CRF must also call yah264_encoder_vbv_handoff on the segment before.
  *
  * The level is therefore NOT a parameter. A caller that picked one
  * independently of the encoder could silently disagree with it, and a
@@ -1425,8 +1425,9 @@ YAH264_EXPORT int yah264_encoder_rc_import(yah264_encoder_t *enc, const yah264_r
 
 /* --- VBV handoff at the END of a segment ------------------------------------
  * rc.vbv_seg_join lets a segment assume it starts at the handoff occupancy
- * rather than full: half the buffer, or for a two-pass pass 2 the level its
- * GOP split planned. That assumption is only sound if the
+ * rather than full: just under three quarters of the buffer under CRF, half
+ * under a bitrate, or for a two-pass pass 2 the level its GOP split planned.
+ * That assumption is only sound if the
  * segment before it really did exit at or above that level, which is what this
  * asks of an instance: it will code `nframes` frames and the segment after it
  * starts from the handoff assumption, so steer the buffer to end at or above

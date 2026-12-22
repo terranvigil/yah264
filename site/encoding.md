@@ -319,9 +319,9 @@ it when you need a known size. CRF alone gives no say over size.
 ### Capped CRF
 
 Capped CRF, common for VOD ladders, puts a buffer ceiling on a quality target.
-The cap only takes bits away. Below it you get exactly the CRF encode, and above
-it the frame is bounded and stays deliverable. Easy titles come out small while
-hard ones stay safe. Single-pass ABR is rare in on-demand work.
+The cap only takes bits away. A title that fits under it keeps its CRF quality,
+and one that doesn't is bounded and stays deliverable. Easy titles come out small
+while hard ones stay safe. Single-pass ABR is rare in on-demand work.
 
 ### Average bitrate
 
