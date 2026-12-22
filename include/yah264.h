@@ -506,7 +506,7 @@ typedef struct {
     int trellis;            /* RDOQ placement, x264-compatible: 0 = off (plain   [x264-ok]
  * deadzone quantiser everywhere), 1 = on the final
  * macroblock only, 2 = in every mode decision.
- * Default 1. */
+ * Default 1; the presets below faster set 0. */
 
     struct {
         int method;         /* YAH264_RC_CQP / _CRF / _ABR / _2PASS. The first

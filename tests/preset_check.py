@@ -17,7 +17,8 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - --rd-surv-rank moves subme 7 and not subme 6;
 - with no mb-tree, ABR opens at 8 threads on the QP it opens on at 1;
 - a P's --nal-hrd QP floor lasts to the next P at superfast, or each P is
-  coded again and again.
+  coded again and again;
+- veryfast runs no RDOQ until --trellis 1, and says so to --psy-trellis.
 """
 import json, os, random, re, shlex, subprocess, sys, tempfile
 
@@ -50,6 +51,18 @@ def grain(path, amps):
             f.write(b"FRAME\n" + (ramp + int.from_bytes(noise, "little")).to_bytes(W * H, "little") + chroma)
 
 
+def write(path, lumas):
+    chroma = bytes([128]) * (W * H // 2)
+    with open(path, "wb") as f:
+        f.write(b"YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n" % (W, H))
+        for y in lumas:
+            f.write(b"FRAME\n" + y + chroma)
+
+
+def pan(rows, step, n):
+    return [b"".join(r[step * k:step * k + W] for r in rows) for k in range(n)]
+
+
 def cpu(enc, src, *args):
     """user seconds of a one-thread encode, the best of 3"""
     best = float("inf")
@@ -65,6 +78,28 @@ def encode(enc, src, *args):
                        capture_output=True, check=True)
     m = re.search(rb"mbtree=(\d)", r.stdout)
     return r.stdout, int(m[1]) if m else None
+
+
+def no_rdoq(enc, d, check):
+    src = os.path.join(d, "t0.y4m")
+    vf = ("--preset", "veryfast")
+
+    rng = random.Random(1)
+    texture = []
+    for _ in range(H):
+        v, r = 128, bytearray()
+        for _ in range(W + 48):
+            v = max(20, min(235, v + rng.randrange(-24, 25)))
+            r.append(v)
+        texture.append(bytes(r))
+    write(src, pan(texture, 2, 24))
+    plain, rdoq = encode(enc, src, *vf)[0], encode(enc, src, *vf, "--trellis", "1")[0]
+    check(plain != rdoq, "--trellis 1 changes veryfast")
+    check(encode(enc, src, "--trellis", "1", *vf)[0] == rdoq, "--trellis 1 before --preset does too")
+    for trellis, warns in ("0", True), ("1", False):
+        err = subprocess.run([*WRAP, enc, "--input-y4m", src, *vf, "--trellis", trellis, "--psy-trellis", "1",
+                              "--frames", "2", "-o", "-"], capture_output=True, check=True).stderr
+        check((b"--psy-trellis has no effect" in err) == warns, f"--psy-trellis at --trellis {trellis}: warning {warns}")
 
 
 def main():
@@ -122,6 +157,9 @@ def main():
             same = encode(enc, src, *sm)[0] == encode(enc, src, *sm, "--rd-surv-rank", "1")[0]
             check(same != moves, f"--rd-surv-rank 1 {'moves' if moves else 'leaves'} --subme {subme}")
 
+        no_rdoq(enc, d, check)
+
+        src = os.path.join(d, "grain.y4m")
         grain(src, [4] * 6 + [90] * 40)
         opening = []
         for threads in "1", "8", "8", "8":

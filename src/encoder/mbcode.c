@@ -1773,9 +1773,9 @@ static int satd_pick_on(int subme)
 static int trellis_commit_on(int subme, int trellis)
 {
     /* trellis 2 = RDOQ in every mode decision, so the commit-only placement is
- * exactly what it turns off. Level 0 never reaches here (the quantiser
- * short-circuits), and level 1 is the shipped default. */
-    if (trellis >= 2) return 0;
+ * exactly what it turns off. Where SATD picks the mode, level 0's trials
+ * already are what a commit would code. */
+    if (trellis >= 2 || (trellis == 0 && satd_pick_on(subme))) return 0;
     return (subme > 0 ? subme : 10) <= 8;
 }
 

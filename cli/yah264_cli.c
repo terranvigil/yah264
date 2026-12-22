@@ -1542,9 +1542,11 @@ static void usage(const char *argv0)
         "                     100 keeps a B wherever anything predicts it better\n"
         "                     than intra; -100 codes no B frames at all.\n"
         "  --psy-rd F         psychovisual RD strength (0 = off)\n"
-        "  --psy-trellis F    psy-trellis strength (0 = off; ~1.0 for grain/detail)\n"
+        "  --psy-trellis F    psy-trellis strength (0 = off; ~1.0 for grain/detail);\n"
+        "                     no effect at --trellis 0\n"
         "  -t, --trellis N    RDOQ placement (x264-compatible): 0 = off, 1 = final\n"   /* x264-ok */
-        "                     macroblock only (default), 2 = every mode decision\n");
+        "                     macroblock only, 2 = every mode decision (default 1,\n"
+        "                     or 0 at veryfast and below)\n");
     /* The denoisers' lines start a chunk of their own, for the same 4095-byte
      * reason as the other splits. */
     fprintf(stderr,
@@ -7687,6 +7689,9 @@ static int cli_main(int argc, char **argv)
         param.psy_trellis = psy_trellis;        /* explicit knob wins over --tune */
     if (trellis_opt >= 0)
         param.trellis = trellis_opt;
+    if (psy_trellis > 0.f && param.trellis == 0)
+        LOGF(LOG_WARN, "y264: warning: --psy-trellis has no effect at --trellis 0%s\n",
+             trellis_opt < 0 ? ", this preset's default; add --trellis 1" : "");
     if (direct >= 0)
         param.direct = direct;
     /* --- which rate-control mode, when more than one was asked for -----------

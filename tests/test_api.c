@@ -330,18 +330,19 @@ int main(void)
         }
     }
 
-    /* 2d. below veryfast a one-frame window and no mb-tree, and the next preset
-     * puts mb-tree back */
+    /* 2d. below veryfast a one-frame window and no mb-tree, from veryfast down
+     * no RDOQ, and the next preset puts each back */
     {
-        static const struct { const char *preset; int no_mbtree, lookahead, lead; } L[] = {
-            {"ultrafast", 1, 1, 2}, {"superfast", 1, 1, 1}, {"veryfast", 0, 10, 4},
+        static const struct { const char *preset; int no_mbtree, lookahead, lead, trellis; } L[] = {
+            {"ultrafast", 1, 1, 2, 0}, {"superfast", 1, 1, 1, 0}, {"veryfast", 0, 10, 4, 0},
+            {"faster", 0, 20, 4, 1},
         };
         yah264_param_t s;
         yah264_param_default(&s);
         s.width = 1280; s.height = 720; s.threads = 8;
         for (size_t i = 0; i < sizeof L / sizeof L[0]; i++) {
             CHECK(yah264_param_apply_preset(&s, L[i].preset) == 0);
-            CHECK(s.no_mbtree == L[i].no_mbtree && s.rc.lookahead == L[i].lookahead);
+            CHECK(s.no_mbtree == L[i].no_mbtree && s.rc.lookahead == L[i].lookahead && s.trellis == L[i].trellis);
             CHECK(yah264_lookahead_delay(&s) == L[i].lead);
         }
     }

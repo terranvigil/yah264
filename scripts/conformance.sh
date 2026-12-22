@@ -1945,6 +1945,20 @@ add "fast presets" check_clip fast_444  "$S/syn_444.y4m"     "--preset fast --bf
 add "fast presets" check_clip fast_p10  "$S/syn_p10_420.y4m" "--preset fast --bframes 3" "26"
 add "fast presets" check_clip fast_t2   "$S/syn_motion.y4m"  "--preset fast --trellis 2"
 add "fast presets" check_clip ultrafast "$S/syn_motion.y4m"  "--preset ultrafast"
+# no RDOQ: its own skip probe and trial rates
+for pre in veryfast "faster --trellis 0"; do
+    n="${pre%% *}_t0"
+    add "no RDOQ" check_clip "${n}_cabac"   "$S/syn_motion.y4m"  "--preset $pre"
+    add "no RDOQ" check_clip "${n}_cavlc"   "$S/syn_motion.y4m"  "--preset $pre --cavlc"
+    add "no RDOQ" check_clip "${n}_crf"     "$S/syn_motion.y4m"  "--preset $pre --crf 36" 36
+    add "no RDOQ" check_clip "${n}_crop"    "$S/syn_178x100.y4m" "--preset $pre --ref 3 --partitions all"
+    add "no RDOQ" check_clip "${n}_422"     "$S/syn_422.y4m"     "--preset $pre" "26 38"
+    add "no RDOQ" check_clip "${n}_444"     "$S/syn_444.y4m"     "--preset $pre" "26 38"
+    add "no RDOQ" check_clip "${n}_p10"     "$S/syn_p10_420.y4m" "--preset $pre" "26 38"
+    add "no RDOQ" check_clip "${n}_p10_422" "$S/syn_p10_422.y4m" "--preset $pre" "26"
+    add "no RDOQ" check_clip "${n}_p10_444" "$S/syn_p10_444.y4m" "--preset $pre" "26"
+    add "no RDOQ" check_clip "${n}_field"   "$S/syn_tff.y4m"     "--preset $pre --tff" "26 38"
+done
 # A window shorter than the B run, or a lead that turns the lookahead thread on:
 # the lead may only buffer frames, never change what the window decides.
 add "lookahead lead" check_same_lead la1_b3    "$S/syn_motion.y4m" 1 "--crf 23 --rc-lookahead 1 --bframes 3"
