@@ -124,18 +124,14 @@ things:
 `y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
 keeps only the CPUs in the affinity mask. A container limited to part of a
 domain uses that part. It does nothing with one domain, on systems without
-sysfs, or when a domain holds only one CPU of the mask (binding would pin a
-worker to that CPU). A pool narrower than the mask, such as auto threads on a
-whole machine or a container held back only by a CPU quota, binds only when
-it opens as the only live pool of the library, and stays bound until it
-closes. It keeps the whole domains that cover its width, starting at the
-domain of the CPU the creating thread runs on, and leaves the rest of the mask
-alone. A narrow pool that would need every domain, or that opens while another
-pool is live, binds nothing, so at most one narrow pool is bound at a time.
-Most GOP-parallel workers open beside a sibling and don't bind; one that opens
-alone, such as the first, does. The 8-bit and 10-bit libraries count their
-pools separately. Output doesn't change, because the domain only
-decides which worker runs a row.
+sysfs, when a domain holds only one CPU of the mask (binding would pin a
+worker to that CPU), or when the pool is narrower than the mask. The last
+case covers most GOP-parallel workers, a container held back only by a CPU
+quota, auto threads when the ceiling or the picture cap is below the mask, and
+encodes that share a machine with fewer threads each than it has CPUs. A pool
+can't see which domains other pools picked, so if narrow pools bound, two could
+crowd one domain while another sits idle. Output doesn't change, because the
+domain only decides which worker runs a row.
 
 ### Frames overlapping inside a GOP
 
@@ -372,6 +368,8 @@ compensation.
 | waiting on a pipe for the GOP count | A serial read of the whole window before any GOP starts. Early dispatch is the default above one thread. One thread still waits. |
 | 128-byte progress counters | No change, which rules out false sharing on the row counters. |
 | malloc tunables against TLB shootdowns | Cut the shootdown interrupts by 66% to 78%. Wall time stayed flat. |
+| binding a pool narrower than its CPU mask to the L3 domains that cover it | Without it, one encode alone took 8% to 13% longer in most cases. With it, four encodes sharing an EPYC often picked the same domain and took about 40% longer. |
+| spinning an idle worker, or signaling it after the pool lock is dropped | Together they cut futex calls by 62% on a Zen 4 mini PC. Wall time stayed within noise there, on the EPYC and on Graviton4. |
 | thread priorities, or pinning each worker to one CPU | Neither helped on the EPYC. |
 | the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
 | moving the serial driver work onto the pool, to close the x86 ratio gap to x264 | The driver takes the same share on both architectures, so both would gain alike. It stays a speed item for 16 vCPUs and up. |
