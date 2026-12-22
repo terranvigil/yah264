@@ -10270,6 +10270,12 @@ static int mbt_oracle_prepare(yah264_encoder_t *e)
     return 0;                   /* miss: caller waits + computes, untouched */
 }
 
+/* The popped frame's lowres, at an address that also finds its half-pel planes. */
+static const pixel *coded_lowres(const yah264_encoder_t *e)
+{
+    return e->cur_la_en ? e->cur_la_en->lowres : e->lowres_prev;
+}
+
 static int mbt_oracle_play(yah264_encoder_t *e)
 {
     int i = e->mbt_oracle_idx, nmb = g_mbt_oracle.nmb;
@@ -10285,7 +10291,7 @@ static int mbt_oracle_play(yah264_encoder_t *e)
     if (g_mbt_oracle.idx[i].panchor) {  /* the walk's side effect, replayed */
         memcpy(e->code_panchor_lr, e->lowres_prev,
                (size_t)e->lr_w * e->lr_h * sizeof(pixel));
-        lr_copy_hp(e, e->panchor_hp, e->lowres_prev);
+        lr_copy_hp(e, e->panchor_hp, coded_lowres(e));
         e->code_panchor_have = 1;
         e->code_panchor_poc = e->poc;
         e->code_panchor_push = 0;       /* oracle replay: gpq key unknown */
@@ -10464,7 +10470,7 @@ static void mbt_resolve(yah264_encoder_t *e, pixel *const *anchor_src)
     if (mbt_oracle_play(e) || mbt_unsafe_nombt())
         return;
     struct mbt_req rq = {
-        .anchor_planes = anchor_src, .anchor_lr = e->lowres_prev,
+        .anchor_planes = anchor_src, .anchor_lr = coded_lowres(e),
         .anchor_intra = e->lr_intra, .anchor_poc = e->poc,
         /* The coded anchor's push index keys the walk's per-frame caches
  * (subpel sets, AQ fields); 0 left them unkeyed, so every call rebuilt the
@@ -17048,13 +17054,9 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
             downscale(e->lowres_cur, e->lr_w, e->lr_h, src_planes[0], e->pstride[0]);
             lowres_analyse(e);
         }
-        if (e->lr_bufhp[0][0]) {
+        if (!lren && e->lr_bufhp[0][0]) {       /* a ring entry has its own */
             pixel *const *hp = e->lr_bufhp[e->lowres_cur == e->lr_buf0 ? 0 : 1];
-            if (lren && lren->lr_hp[0] && src_planes == lren->plane)
-                for (int k = 0; k < 3; k++)
-                    memcpy(hp[k], lren->lr_hp[k], (size_t)e->lr_w * e->lr_h * sizeof(pixel));
-            else
-                lr_hp_build(hp, src_planes[0], e->pstride[0], e->padded_w, e->padded_h, e->lr_w, e->lr_h);
+            lr_hp_build(hp, src_planes[0], e->pstride[0], e->padded_w, e->padded_h, e->lr_w, e->lr_h);
         }
     });
     int mscore = frame_motion_score(e);   /* adaptive-ME signal, this display frame */
