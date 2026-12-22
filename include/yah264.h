@@ -291,8 +291,10 @@ typedef struct {
  * metadata calls are new. A struct built against an ABI 3 header has the old
  * size, so yah264_encoder_open() refuses it; every caller must recompile.
  *
- * 5 = the parameter struct grows: lag_threads is appended. */
-#define YAH264_ABI_VERSION         5
+ * 5 = the parameter struct grows: lag_threads is appended.
+ *
+ * 6 = the parameter struct grows: no_mbtree is appended. */
+#define YAH264_ABI_VERSION         6
 
 /* rc.method. CQP/CRF/ABR carry x264's values. 2PASS is ours; see above.   [x264-ok] */
 #define YAH264_RC_CQP              0
@@ -885,6 +887,10 @@ typedef struct {
  * 1 acts as 2, the narrowest pool. 0 = the real width, the default, or 16
  * when threads and frame_threads are both 0 (see yah264_threads_auto). */
     int lag_threads;
+
+    /* 1 = no mb-tree propagation. 0 = the default, mb-tree on except at
+ * constant QP */
+    int no_mbtree;
 } yah264_param_t;
 
 #define YAH264_SET_REF           (1u << 0)

@@ -35,12 +35,8 @@
 #      per clip to land on the same achieved bitrate. The rate factors differ by
 #      up to 4.1 points (samsung: yah264 21.4 vs x264 25.5) -- that spread IS
 #      the scale difference, made explicit instead of averaged over.
-#   2. CQP is not matched work. x264 runs --qp without mb-tree or AQ: its
-#      CQP streams carry one QP per frame type; yah264 runs mb-tree at EVERY mode
-#      (encoder.c:2293 has no rc.method term). The CQP rows here therefore set
-#      Y264_MBTREE_OFF=1, which is exactly that policy applied to yah264. AQ
-#      needs no action -- cli/yah264_cli.c:885 already zeroes aq_strength when
-#      rc.method == 0. Rows are labelled "mbtree-off" so this is never silent.
+#   2. CQP is matched work with no setting here: both encoders run --qp without
+#      mb-tree or AQ.
 #
 # CALIBRATION. The per-clip CRF/QP constants below were MEASURED by bisection
 # against each clip's ABR target on this tree (2026-08-11, 6s windows, medium
@@ -81,7 +77,7 @@ for m in $MODES; do
     echo
     case "$m" in
         crf)   echo "== CRF (constant quality; each encoder at its own calibrated rate factor) ==" ;;
-        cqp)   echo "== CQP (fixed QP; yah264 Y264_MBTREE_OFF=1) ==" ;;
+        cqp)   echo "== CQP (fixed QP; no mb-tree or AQ in either encoder) ==" ;;
         abr)   echo "== ABR/VBR (average bitrate target) ==" ;;
         cbr)   echo "== CBR (bitrate == VBV maxrate, 1s buffer) ==" ;;
         cvbr)  echo "== capped VBR (calibrated CRF + a BINDING VBV cap at 0.8x the ABR target) ==" ;;
@@ -102,12 +98,11 @@ for m in $MODES; do
         # VBV code path and would silently duplicate the CRF row. 0.8x forces the
         # limiter to work, which is the point of measuring the mode at all.
         cap=$(python3 -c "print(int($br*0.8))")
-        mbt=0
         case "$m" in
             crf)   NA="--preset $PRESET --cabac --transform-8x8"; XA="--preset $PRESET"
                    export Y264_CRF="$ncrf" X264_CRF="$xcrf" ;;
             cqp)   NA="--preset $PRESET --cabac --transform-8x8 --qp $nqp"; XA="--preset $PRESET --qp $xqp"
-                   mbt=1; unset Y264_CRF X264_CRF ;;
+                   unset Y264_CRF X264_CRF ;;
             abr)   NA="--preset $PRESET --cabac --transform-8x8 --bitrate $br"; XA="--preset $PRESET --bitrate $br"
                    unset Y264_CRF X264_CRF ;;
             cbr)   NA="--preset $PRESET --cabac --transform-8x8 --bitrate $br --vbv-maxrate $br --vbv-bufsize $br"
@@ -131,7 +126,6 @@ for m in $MODES; do
         # it at all.
         out=$(RC_MODE="$m" RUNS="$RUNS" THREADS="$THREADS" \
               YAH264="${YAH264:-$root/build/cli/y264}" \
-              Y264_MBTREE_OFF="$mbt" \
               YAH264_ARGS="$NA" X264_ARGS="$XA" \
               bash "$script" "$path" "$ncrf" "$SECONDS_PER" 2>&1)
         rc=$?

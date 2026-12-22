@@ -435,6 +435,8 @@ endforeach
 # 4 grows the parameter struct (idr_pic_id_base, explicit_set) and adds the
 # live-control and HDR calls, so a caller built against ABI 3 must recompile.
 #
+# 5 grows it by lag_threads and 6 by no_mbtree.
+#
 # Both depths are built and both are installed, under DIFFERENT names: the two
 # are no longer alternative builds of one library, they are two libraries a
 # single program links at once.
@@ -445,7 +447,7 @@ libyah264_both = both_libraries('yah264',
   include_directories : inc,
   dependencies : lib_deps,
   version : meson.project_version(),
-  soversion : '5',
+  soversion : '6',
   gnu_symbol_visibility : 'hidden',
   install : true)
 
@@ -456,7 +458,7 @@ libyah264_10_both = both_libraries('yah264_10',
   include_directories : inc,
   dependencies : lib_deps,
   version : meson.project_version(),
-  soversion : '5',
+  soversion : '6',
   gnu_symbol_visibility : 'hidden',
   install : true)
 

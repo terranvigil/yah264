@@ -6269,6 +6269,8 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             e->la_buf = Y264_LA_CAP_MAX - e->la_ring;
         e->la_cap = e->la_ring + e->la_buf;
         e->mbtree_on = (e->param.bframes > 0) || e->la_depth > 0;
+        { const char *v = y264_env("Y264_MBTREE_OFF");
+          e->mbtree_skip = v ? atoi(v) != 0 : e->param.no_mbtree != 0; }
         e->abr_rf2 = 0;
         if (e->abr_on) {
             if (!e->mbtree_on) {
@@ -6286,19 +6288,9 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
          * rather than the base coder, so a CQP user would be paying for the
          * bad offset field with no way to ask for what they wanted. */
 
-        /* Y264_MBTREE_OFF=1: measurement probe -- the CQP policy
- * (mb-tree off) applied here, at every RC mode. Skips the per-anchor
- * compute_mbtree walk and the per-MB offset apply; the chain (legs,
- * typing, seeds) and the mbtree_on allocations stay, because the
- * lookahead ME reads lr_subpel whatever mbtree does. Changes bits
- * wherever mbtree ran; exists to price the driver-side mbtree wall
- * share. DEFAULT OFF. */
-        { const char *v = y264_env("Y264_MBTREE_OFF");
-          e->mbtree_skip = v && atoi(v); }
-        /* CQP turns mb-tree off via mbtree_skip, NOT mbtree_on: clearing
+        /* mb-tree goes off via mbtree_skip, NOT mbtree_on: clearing
          * mbtree_on frees lowres_tmp, which the lookahead ME dereferences
-         * whatever mb-tree does (see the comment just above, and
-         * build_lr_subpel). */
+         * whatever mb-tree does (see build_lr_subpel). */
         if (e->param.rc.method == YAH264_RC_CQP) e->mbtree_skip = 1;
         if (e->mbtree_on) {
             e->mbtree_off = malloc(nmb);
@@ -6809,7 +6801,7 @@ static void write_settings_sei(yah264_encoder_t *e, y264_bs_t *bs)
         "aq=%.2f mbtree=%d keyint=%d %s",
         yah264_version(), p->cabac, p->ref, p->bframes, p->transform8x8,
         p->subme > 0 ? p->subme : 10, e->aq_strength,
-        p->rc.lookahead > 0 ? 1 : 0, p->keyint, rc);
+        e->mbtree_on && !e->mbtree_skip, p->keyint, rc);
     if (slen < 0) slen = 0;
     if (slen > (int)sizeof s - 1) slen = (int)sizeof s - 1;
 

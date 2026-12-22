@@ -84,7 +84,7 @@ because those modes can emit anchors early.
 The CLI and in-tree tools link the static library. The shared library is
 installed as one copy per bit depth. Each copy has its own pkg-config file
 (`yah264` or `yah264_10`) whose Cflags set `-DY264_BIT_DEPTH`. Its soname is
-the ABI version, currently 5.
+the ABI version, currently 6.
 
 ```
 FFB=$(cd .. && pwd)/build/ffboard

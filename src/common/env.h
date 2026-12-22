@@ -22,8 +22,8 @@ static inline const char *y264_env(const char *name)
 #else
     static const char *const cli_backed[] = {
         "Y264_NR_INTRA", "Y264_NR_INTER", "Y264_MCSTF", "Y264_MCSTF_RANGE",
-        "Y264_UMH_RANGE", "Y264_AQ_MODE", "Y264_MBTREE_OFF", "Y264_DCTDEC",
-        "Y264_FAST_PSKIP", "YAH264_NO_ASM", "Y264_TP_IPF", "Y264_TP_PBF",
+        "Y264_UMH_RANGE", "Y264_AQ_MODE", "Y264_DCTDEC", "Y264_FAST_PSKIP",
+        "YAH264_NO_ASM", "Y264_TP_IPF", "Y264_TP_PBF",
         "Y264_TP_CPLXBLUR", "Y264_ABR_QCOMP", "Y264_DZ_INTER", "Y264_DZ_INTRA",
     };
     for (size_t i = 0; i < sizeof cli_backed / sizeof *cli_backed; i++)

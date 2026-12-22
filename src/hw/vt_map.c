@@ -33,6 +33,8 @@ static const struct y264_hw_opt table[] = {
     { "--qcomp",            Y264_HW_IGNORED, NULL },
     { "--rc-lookahead",     Y264_HW_IGNORED, NULL },
     { "--sync-lookahead",   Y264_HW_IGNORED, NULL },
+    { "--mbtree",           Y264_HW_IGNORED, NULL },
+    { "--no-mbtree",        Y264_HW_IGNORED, NULL },
     { "--preset",           Y264_HW_IGNORED, "the hardware has no presets" },
     { "--tune",             Y264_HW_IGNORED, "zerolatency excepted in a later step" },
     { "--threads",          Y264_HW_IGNORED, "the hardware has its own parallelism" },

@@ -200,7 +200,7 @@ The [rate control guide](rate-control.md) covers how to choose. The flags:
 | `--aq-mode` | 1 or 2 | 2 | The AQ form: 1 is plain log2-variance and 2 is adaptive. `0` is refused, and AQ off is `--aq-strength 0`. |
 | `--abr-model` | `default`, `rf` | `default` | ABR bit allocation without mb-tree (`--bframes 0 --rc-lookahead 0`). See [below](#--abr-model-rf-matters-only-without-mb-tree). |
 | `--rc-lookahead` | frames | preset (40 at medium) | mb-tree propagation window, at most 64 frames. 0 turns the window off. |
-| `--no-mbtree` | | mb-tree on | Skip mb-tree propagation entirely. Constant QP already skips it, as x264 does. |
+| `--mbtree` / `--no-mbtree` | | mb-tree on | Run or skip mb-tree propagation. Constant QP already skips it, as x264 does. |
 | `--ipratio`, `--pbratio` | float | 1.4, 1.3 | Two-pass only: the offline allocator's I-to-P and P-to-B qscale factors, with x264's names, numbers and defaults. The single-pass modes anchor I and B their own way and never read them. |
 | `--cplxblur` | float | 20 | Two-pass only: the width of the planner's complexity blur, a gaussian over neighboring frames' costs with sigma `--cplxblur`/2 frames. 0 turns it off. |
 
@@ -540,11 +540,11 @@ set their option to 0.
 
 #### Flags with an environment variable behind them
 
-`--merange`, `--qcomp`, the deadzone pair, `--aq-mode`, `--no-mbtree`,
-`--no-dct-decimate`, `--no-fast-pskip`, `--no-asm`, the ratio pair and the blur
-pair set the `Y264_*` variable each was promoted from. If the environment
-already holds a different value, it wins and stderr says so, so sweep scripts
-that override arguments keep working and nothing beats a flag silently.
+`--merange`, `--qcomp`, the deadzone pair, `--aq-mode`, `--no-dct-decimate`,
+`--no-fast-pskip`, `--no-asm`, the ratio pair and the blur pair set the
+`Y264_*` variable each was promoted from. If the environment already holds a
+different value, it wins and stderr says so, so sweep scripts that override
+arguments keep working and nothing beats a flag silently.
 `--no-psy` has no variable and sets the psy fields directly.
 
 #### Where a same-named flag differs from x264
@@ -1299,8 +1299,9 @@ With no `--me`, subme below 8 runs hex and 8 and above runs UMH, so `--preset
 slow` changes the search algorithm as well as its effort.
 
 Explicit flags override the preset regardless of order: `--ref`, `--bframes`,
-`--rc-lookahead`, `--cabac`/`--cavlc`, `--transform-8x8`/`--no-transform-8x8`,
-`--me` and `--partitions`. An unknown preset name is an error.
+`--rc-lookahead`, `--mbtree`/`--no-mbtree`, `--cabac`/`--cavlc`,
+`--transform-8x8`/`--no-transform-8x8`, `--me` and `--partitions`. An unknown
+preset name is an error.
 
 ## Tunes
 
@@ -1604,7 +1605,7 @@ ports unchanged:
 `--fake-interlaced`, `--open-gop`, `--tff`, `--bff`, `--no-interlaced`,
 `--seek`, `--crop-rect`, `--input-res`, `--input-csp`, `--fps`, `--quiet`,
 `--log-level`, `--no-progress`, `--no-psy`, `--no-dct-decimate`,
-`--no-fast-pskip`, `--no-mbtree`, `--no-asm`, `--deblock`, `--no-deblock`,
+`--no-fast-pskip`, `--mbtree`, `--no-mbtree`, `--no-asm`, `--deblock`, `--no-deblock`,
 `--no-weightb`, `--constrained-intra`, `--chroma-qp-offset`, `--qpmin`,
 `--qpmax`, `--qpstep`, `--vbv-init`, `--sps-id`, `--slices`, `--crf-max`,
 `--ratetol`, `--partitions`, `--b-bias`, `--longhelp`, `--fullhelp`, `-o`, and
@@ -1722,7 +1723,7 @@ something else.
 | `csp` | I400 1, I420 2, I422 6, I444 12 | x264's **I420 2, I422 6, I444 12** |
 | `subme` | 0 = fastest | 0 = the library default 10, the slowest; see below |
 
-`YAH264_ABI_VERSION` is 5. Assert on it for a build-time tripwire, and
+`YAH264_ABI_VERSION` is 6. Assert on it for a build-time tripwire, and
 `#ifndef` it if you also build against headers that predate it.
 
 From ABI 3 on, the first field of `yah264_param_t` is `size`, which
@@ -1788,7 +1789,7 @@ people:
 
 [The knob census](knobs.md) lists the encoder's `Y264_*` environment variables,
 about 140, generated from the source. Only a `-Ddev_knobs=true` build reads
-them all. A default build reads the 16 the CLI sets to pass its own options
+them all. A default build reads the 15 the CLI sets to pass its own options
 down (`src/common/env.h`) and the two memory bounds. Its CLI refuses to encode
 when any other is set. Most are measurement scaffolding. If a variable isn't in
 the first table below, don't set it.
@@ -1815,7 +1816,7 @@ The rest need `-Ddev_knobs=true`.
 | `Y264_FAST_PSKIP` | 1 (on) | The cheap P_Skip pre-test at `--subme` 8 and below. Promoted to `--no-fast-pskip`, and still overrides it. |
 | `Y264_DCTDEC` | 1 (on) | Coefficient decimation. Promoted to `--no-dct-decimate`, and still overrides it. |
 | `Y264_2PASS_MT` | on | 0 forces two-pass onto the serial path, reproducing the serial output exactly. |
-| `Y264_MBTREE_OFF` | 0 (off) | Skip mb-tree entirely, for comparing `--qp` runs against x264. Changes bits. Promoted to `--no-mbtree`, and still overrides it. |
+| `Y264_MBTREE_OFF` | 0 | 1 skips mb-tree entirely and 0 runs it. Changes bits. Overrides `--no-mbtree` and `--mbtree`, in a `-Ddev_knobs=true` build only. |
 | `Y264_MAX_INPUT_MB` | 50% of physical RAM | MiB the input window may take before the encode refuses instead of being OOM-killed. |
 | `Y264_STREAM_WINDOW` | `(--threads + 1) x --keyint` | Input frames held on the in-order reader (a pipe), at least `2 x --keyint` so a whole GOP is always dispatchable. Scheduling only. |
 | `Y264_LA_BUF` | auto = `bframes+1` (4 at medium) | Overrides `--sync-lookahead` either way. `=1` and `=0` cost 1-6% of wall and change no bits. |

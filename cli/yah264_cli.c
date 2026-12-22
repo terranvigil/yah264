@@ -1638,6 +1638,7 @@ static void usage(const char *argv0)
         "                     refused -- AQ off is --aq-strength 0 here.\n"
         "  --no-mbtree        skip mb-tree propagation entirely (x264's own policy\n"   /* x264-ok */
         "                     at constant QP, where it is already the default here)\n"
+        "  --mbtree           run mb-tree, the default: undoes a --no-mbtree\n"
         "  --no-dct-decimate  never drop a block of marginal coefficients\n"
         "  --no-fast-pskip    no cheap P_Skip pre-test; every P macroblock takes\n"
         "                     the full analysis path (slower, and it moves bits)\n"
@@ -1654,9 +1655,10 @@ static void usage(const char *argv0)
         "                     --rc-lookahead 0): default or rf. With mb-tree\n"
         "                     both use the rate-factor ledger.\n"
         "  (--subme/--subpel override the preset; --merange, --qcomp, --aq-mode,\n"
-        "   the --no-* switches above, the ratio pair, --cplxblur and the\n"
-        "   deadzone pair reach the encoder through the Y264_* variable they were\n"
-        "   promoted from, which still wins if it is set in the environment.)\n"
+        "   --no-dct-decimate, --no-fast-pskip, --no-asm, the ratio pair,\n"
+        "   --cplxblur and the deadzone pair reach the encoder through the Y264_*\n"
+        "   variable they were promoted from, which still wins if it is set in the\n"
+        "   environment.)\n"
         "  --cabac / --cavlc  entropy coder (default CABAC)\n"
         "  -r, --ref N        reference frames (default from --preset, medium = 3;\n"
         "                     2 at medium under rate control from a longer side\n"
@@ -6473,6 +6475,7 @@ static int cli_main(int argc, char **argv)
     int b_preme_skip = -1, p_part_gate = -1, rd_surv_rank = -1;   /* -1 = unset -> the preset's */
     int lr_settle = -1, lr_subgate = -1, mbt_depfloor = -1;       /* same convention */
     int b_intra_band = -1, b8_band = -1;                          /* same convention */
+    int no_mbtree = -1;                             /* same convention */
     int cabac = -1;                                 /* -1 = unset -> CABAC (the reference encoder's medium default) */
     int transform8x8 = -1;                          /* -1 = unset -> on (the reference encoder's medium default) */
     int no_sei = 0;                                 /* --no-sei suppresses the settings SEI */
@@ -7073,7 +7076,9 @@ static int cli_main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(argv[i], "--no-mbtree"))
-            opt_env("Y264_MBTREE_OFF", argv[i], "", "1");
+            no_mbtree = 1;
+        else if (!strcmp(argv[i], "--mbtree"))
+            no_mbtree = 0;
         else if (!strcmp(argv[i], "--no-dct-decimate"))
             opt_env("Y264_DCTDEC", argv[i], "", "0");
         else if (!strcmp(argv[i], "--no-fast-pskip"))
@@ -7503,6 +7508,7 @@ static int cli_main(int argc, char **argv)
     /* Explicit CLI tool flags override the preset (all default to -1 = unset). */
     if (cabac >= 0) param.cabac = cabac;
     if (transform8x8 >= 0) param.transform8x8 = transform8x8;
+    if (no_mbtree >= 0) param.no_mbtree = no_mbtree;
     /* Overrides the preset regardless of where it sits on the line, like every
  * other tool flag here. The derived default is left alone when it is not
  * given, so a preset keeps searching exactly what it searched before. */

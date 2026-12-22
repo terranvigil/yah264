@@ -148,6 +148,13 @@ if rc_python.found()
     timeout : 300)
 endif
 
+# which of --mbtree and --no-mbtree wins, and the settings SEI's report
+if rc_python.found()
+  test('preset', rc_python,
+    args : [files('preset_check.py'), yah264_cli_exe],
+    timeout : 300)
+endif
+
 # scripts/bdcompare.py on field-coded streams: a field pair counts as one
 # frame, and the woven decode scores against the source (v1 half skipped
 # without the v1 libvmaf)
