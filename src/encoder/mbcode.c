@@ -1790,6 +1790,9 @@ static int one_encode(const y264_frame_t *f)
  * SATD: at 16 the deadzone refuses intra that would win. */
 #define PLAIN_INTRA_M16 18
 
+/* The same under one_encode, where the margin is the verdict. */
+#define ONE_ENCODE_INTRA_M16 14
+
 /* The flat bit counts plain_quant's trials price: per coefficient, and per
  * macroblock header without its references and vectors. */
 #define ROUGH_COEF_BITS   5
@@ -3760,7 +3763,7 @@ static int intra_admit_g(y264_frame_t *f, int mbx, int mby, long inter_satd, int
     int i16mode;
     long i16 = i16_screen_satd(f, mbx, mby, nb.top, nb.left, nb.topleft, &i16mode);
     int m16 = isb ? intra_admit_m16_b()
-            : plain_quant(f) ? PLAIN_INTRA_M16 : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
+            : one_encode(f) ? ONE_ENCODE_INTRA_M16 : plain_quant(f) ? PLAIN_INTRA_M16 : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
     if (f->uhdlite)                 /* the 2160p tier's margins */
         m16 = isb ? 8 : 16;
     if (f->dark_iadmit > 0 && m16 > f->dark_iadmit && mb_dark_smooth(f, mbx, mby))
@@ -12747,6 +12750,13 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         /* no intra to weigh: encode the inter pick once, against skip alone */
         if (satd_pick_on(f->subme) && irz != 1) {
             admit = intra_admit(f, mbx, mby, best_satd);
+            if (admit && one_encode(f)) {
+                NLED_SITE(Y264_LED_SITE_PINTRA);
+                analyze_intra_g(f, mbx, mby, &intra, best_satd);
+                NLED_SITE(Y264_LED_SITE_PME);
+                mode = 2;
+                goto decided;
+            }
             if (!admit) {
                 s_rd_trial = s4 = 0;        /* this trial is the commit */
                 mode = 1;
@@ -12857,7 +12867,7 @@ decided:
 
     /* no coded residual: 4:4:4 keeps it in cbp444 (Cb/Cr coded like luma),
  * not the 4:2:0 chroma_result ires.cr which 4:4:4 never populates. */
-    int no_res = (f->cf_idc == 3) ? (ires.cbp444 == 0)
+    int no_res = mode != 1 ? 0 : (f->cf_idc == 3) ? (ires.cbp444 == 0)
                                   : (ires.cbp_luma == 0 && ires.cr.cbp == 0);
     int eff_skip = (mode == 0) ||
         (mode == 1 && ires.part == 0 && ires.ref[0] == 0 &&
