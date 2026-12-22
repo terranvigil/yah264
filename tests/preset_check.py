@@ -26,6 +26,8 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - without RDOQ the skip probe drops what the coder decimates, up to a limit on
   the energy and on the mean of each 8x8, and on each 4x4's energy in text and
   graphics;
+- the lookahead at --subme 2 and below keeps the B frames of a wide or dim pan,
+  tracks fine texture and reads fewer quarter-pel blocks;
 - the skip screen changes nothing (--dev-knobs, a build that reads Y264_*).
 """
 import json, math, os, random, re, shlex, subprocess, sys, tempfile
@@ -82,6 +84,11 @@ def lumas(path):
 def picture(luma):
     """one luma plane from a function of x and y"""
     return bytes(luma(x, y) for y in range(H) for x in range(W))
+
+
+def cells(rows):
+    """every sample of rows as a 2x2 cell"""
+    return [bytes(v for v in rows[y // 2] for _ in "xx") for y in range(2 * len(rows))]
 
 
 def blobs(seed, w, cell, amp):
@@ -149,6 +156,10 @@ def no_rdoq(enc, d, check, dev_knobs):
     src, rec, stats = (os.path.join(d, n) for n in ("t0.y4m", "rec.y4m", "t0.json"))
     vf = ("--preset", "veryfast")
 
+    def frames(*args):
+        encode(enc, src, *args, "--frame-stats", stats)
+        return sorted(map(json.loads, open(stats)), key=lambda r: r["frame"])
+
     rng = random.Random(1)
     texture = []
     for _ in range(H):
@@ -171,6 +182,24 @@ def no_rdoq(enc, d, check, dev_knobs):
     for qp in "48", "51":
         plain, rdoq = (len(encode(enc, src, *vf, "--qp", qp, "--trellis", t)[0]) for t in "01")
         check(plain < 1.2 * rdoq, f"faint scrolling text at --qp {qp}: {plain} bytes, {rdoq} with RDOQ")
+
+    # pans the lookahead must still follow
+    rows = cells([bytes(100 + rng.randrange(24) for _ in range((W + 32 * 12) // 2)) for _ in range(H // 2)])
+    write(src, pan(rows, 32, 12))
+    for subme in "2", "5":
+        types = "".join(r["type"] for r in frames("--subme", subme, "--crf", "26"))
+        check("B" in types, f"a 32-pixel pan at --subme {subme}: {types}")
+    for codes, crf in (8, "34"), (2, "23"):
+        write(src, pan(blobs(4, W + 8 * 24, 16, codes), 8, 24))
+        for preset in "veryfast", "superfast":
+            types = "".join(r["type"] for r in frames("--preset", preset, "--crf", crf))
+            check(types.count("B") > 12, f"a pan of +-{codes} codes at {preset}: {types}")
+    fine = random.Random(5)
+    rows = cells([bytes(100 + fine.randrange(12) for _ in range((W + 8 * 24) // 2)) for _ in range(H // 2)])
+    write(src, pan(rows, 8, 24))
+    for adapt in "1", "0":
+        short, full = (len(encode(enc, src, *vf, "--crf", "20", "--b-adapt", adapt, "--subme", s)[0]) for s in "25")
+        check(short < 1.1 * full, f"a fine-texture pan, --b-adapt {adapt}: {short} bytes at --subme 2, {full} at 5")
 
     for fg, crf in (200, "36"), (120, "40"), (56, "32"):
         page = text(fg, 32, 40)
@@ -196,8 +225,7 @@ def no_rdoq(enc, d, check, dev_knobs):
                   f"worst B {worst[0]:.1f} dB, {worst[1]:.1f} with RDOQ")
 
     # faint texture (12 codes) panning 2 pixels a frame, under every deadzone
-    faint = [bytes(100 + rng.randrange(12) for _ in range(W // 2 + 4)) for _ in range(H // 2)]
-    write(src, pan([bytes(v for v in faint[y // 2] for _ in "xx") for y in range(H)], 2, 4))
+    write(src, pan(cells([bytes(100 + rng.randrange(12) for _ in range(W // 2 + 4)) for _ in range(H // 2)]), 2, 4))
     encode(enc, src, *vf, "--bframes", "0", "--no-scenecut", "--qp", "30", "--dump-recon", rec)
     out = lumas(rec)
     still = sum(a[y * W + x:y * W + x + 16] == b[y * W + x:y * W + x + 16]
@@ -232,6 +260,14 @@ def no_rdoq(enc, d, check, dev_knobs):
         check(still > 390 if skips else still < 40, f"{what}: {still} of 396 macroblocks stand still")
 
     if dev_knobs:
+        write(src, pan(blobs(4, W + 6 * 24, 12, 20), 6, 24))
+        reads = []
+        for subme in "2", "5":
+            err = subprocess.run([*WRAP, enc, "--input-y4m", src, "--threads", "1", "--subme", subme, "--no-mbtree",
+                                  "-o", "-"], env=dict(os.environ, Y264_LRSUB_CENSUS="1"), capture_output=True, check=True)
+            reads.append(int(re.search(rb"reads (\d+)", err.stderr)[1]))
+        check(2 * reads[0] < reads[1], f"quarter-pel lowres blocks read at --subme 2 and 5: {reads}")
+
         a, b = pan(texture, 4, 12), pan(texture[::-1], 2, 12)
         write(src, [bytes((p * (12 - k) + q * k) // 12 for p, q in zip(a[k], b[k])) for k in range(12)]
               + text(120, 32, 12))

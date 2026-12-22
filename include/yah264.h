@@ -475,7 +475,9 @@ typedef struct {
  * at subme 6 and below */
     int lr_settle;          /* end the lowres block search at its predictor
  * when that leaves under this much SAD per lowres
- * pixel (0 = off; see explicit_set) */
+ * pixel (0 = off; see explicit_set). At subme 2 and
+ * below, B frames' anchor searches ignore this and
+ * lr_subgate */
     int lr_subgate;         /* skip the lowres subpel refine when the
  * whole-pel winner is under this much SATD per
  * lowres pixel (0 = off) */

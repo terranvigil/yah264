@@ -30,6 +30,10 @@ by `bframes+1` frames, or by 1 at superfast and 2 at ultrafast. That's
 `--sync-lookahead`, which costs latency and never changes a bit, as
 [threading](threading.md) explains.
 
+At `--subme 2` and below, a B frame's search against its two anchors is
+cheaper. It stops at whole-pel and takes its predictor unsearched where that
+leaves a SAD under 2 per lowres pixel.
+
 **mb-tree.** The walk starts at the end of the window and works back. Each
 block passes the share of its cost that prediction saves, `1 - inter/intra`,
 onto the blocks it predicts from, splatted along its lowres motion vector.

@@ -7276,6 +7276,14 @@ static long blk8_intra_dispatch_p(const pixel *s, int ss, int mx, int my, const 
     return blk8_intra_neighbour(s, ss, my > 0, mx > 0, pb, i10, pen);
 }
 
+/* The fastest presets' cheaper B pair fields. */
+#define LR_QUICK_SETTLE 2           /* SAD per pixel; more settles on wrong vectors in fine texture */
+#define LR_QUICK_WPEL   (1 << 16)   /* SATD per pixel no block reaches: whole-pel only */
+static int lr_quick(const yah264_param_t *p)
+{
+    return p->subme > 0 && p->subme <= 2;
+}
+
 /* Best integer-pel inter cost of an 8x8 lowres block via a shrinking-step diamond
  * search; returns the cost and writes the winning lowres MV. */
 /* Score this search's probes with SAD and pay SATD once
@@ -7298,7 +7306,7 @@ static long blk8_inter(const pixel *sb, int ss, const pixel *ref, int rs,
     int cx = 0, cy = 0;
 #define PREV_PROBE(p) ((long)y264_dsp.sad[Y264_PU_8x8](sb, ss, (p), rs))
     long best = PREV_PROBE(ref + by * rs + bx);
-    for (int step = 16; step >= 1; step >>= 1) {
+    for (int step = best ? 16 : 0; step >= 1; step >>= 1) {
         for (int iter = 0; iter < 8; iter++) {
             int cand[4][2] = { {cx + step, cy}, {cx - step, cy},
                                {cx, cy + step}, {cx, cy - step} };
@@ -7758,7 +7766,7 @@ static _Atomic unsigned long long g_lrs_site[8];   /* Y264_LRSUB_CENSUS: builds 
 static _Atomic unsigned long long g_lrs_plan[16];   /* claim ok / claim refused / legs needing / given a slot / no slot / calls without coh */
 __attribute__((destructor)) static void lrsub_census_dump(void)
 {
-    if (g_lrs_census <= 0 || !g_lrs_builds) return;
+    if (g_lrs_census <= 0) return;
     unsigned long long tot = 0;
     int used = 0, rows_t = 0, rows_a = 0;
     for (int p = 1; p < 16; p++) {
@@ -11480,6 +11488,11 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
     *fc = (struct lr_fme_ctx){ e, cur, d_intra, ref, subpel, colx, coly,
                                colsf256, colsub, mvlambda, price, leg,
                                lr_me_stage(), e->lr_settle, e->lr_subgate, 1 };
+    /* a B pair field settles early and stays whole-pel */
+    if (!price && lr_quick(&e->param)) {
+        fc->settle = LR_QUICK_SETTLE;
+        fc->subgate = LR_QUICK_WPEL;
+    }
     int wmb = e->width_in_mbs, hmb = e->height_in_mbs;
     if (e->pool && ntp_pool_nthreads(e->pool) > 1 && wmb * hmb >= LA_FANOUT_MBS) {
         sp->nrows = hmb;
