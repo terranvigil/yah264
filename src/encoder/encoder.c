@@ -4696,6 +4696,18 @@ static int open_lead_wait(int open_gop, int pyramid, int bframes)
     return w;
 }
 
+/* Capped CRF with one reference and up to 3 B frames: one more picture in the
+ * window. Without it the mini-GOP's reference B evicts the previous anchor, and
+ * the leaf before it predicts from the reference B before that. Open GOPs and
+ * field pairs hold one more picture already, and a fifth would raise 1080p from
+ * level 4 to 5. */
+static int vbv_window_extra(const yah264_param_t *p, int ref, int bf, int pyramid)
+{
+    return p->rc.method == YAH264_RC_CRF && p->rc.pass == 0
+        && p->rc.vbv_maxrate > 0 && p->rc.vbv_bufsize > 0
+        && !p->open_gop && !p->interlaced && pyramid && ref == 1 && bf <= 3;
+}
+
 /* The DPB an encode with these settings declares, in frames: what the SPS
  * sizing in open computes for max_dec_frame_buffering, from the parameters
  * alone (keep the two in step). `narrow` is the tight window. */
@@ -4709,6 +4721,8 @@ static int dpb_need(const yah264_encoder_t *e, int ref, int bf, int pyr, int nar
     int wide_rc = !rc_decide || (rcp_lag_for(e) > 0 && !vbv);
     int wide = stair_wide_on() && !narrow;
     int nrefb = pyramid ? (wide && wide_rc ? bf : stair_plan_nrefb(bf)) : 0;
+    if (wide)
+        nrefb += vbv_window_extra(pp, ref, bf, pyramid);
     /* `clamp` mirrors the SPS, which writes at most 15 references; a forced
  * level's fit leaves it off and compares against a cap of 15 instead */
     int mrf = (ref > 16 ? 16 : ref < 1 ? 1 : ref) + has_b + nrefb + (e->fields ? 1 : 0);
@@ -5511,6 +5525,8 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         int sps_wide_rc = !sps_rc_decide || (rcp_lag_for(e) > 0 && !sps_vbv);
         if (e->b_pyramid && !(stair_wide_e(e) && sps_wide_rc)) {
             nrefb = stair_plan_nrefb(brun(e->param.bframes));
+            if (stair_wide_e(e))
+                nrefb += vbv_window_extra(param, e->nref, brun(e->param.bframes), 1);
         }
         int mrf = e->nref + (has_b ? 1 : 0) + nrefb;
         /* A field pair's FIRST field is marked for reference before the second

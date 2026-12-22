@@ -152,6 +152,11 @@ The anchor after a key the buffer raised codes no finer than that key, and the
 limit then drops by one QP a frame. A frame much finer than the picture it
 predicts from codes that picture again.
 
+With one reference and up to 3 B frames, capped CRF keeps four pictures in the
+reference window, except with open GOPs or interlaced coding. With three, the reference B pushes the previous anchor out,
+and the B frame before it has to predict from the reference B before that. Four
+still fit level 4 at 1080p.
+
 `--crf-max` bounds how far the buffer may raise a frame's coded QP. The buffer
 is then allowed to under-run. That's the trade the flag asks for.
 

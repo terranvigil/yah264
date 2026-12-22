@@ -47,6 +47,8 @@ slack   content that fits its cap at the CRF QP keeps it. A free encode under a
         multiple of that, size and every key's QP must match. The pan, a still
         page, the strokes and two seconds of page against two of heavy noise,
         with one encoder and as parallel GOPs.
+window  one reference and B frames: the stream keeps the previous anchor beside
+        the two pictures of the mini-GOP and its own, four in all.
 
 Each stream's buffer is walked by scripts/vbv_check.py and may not underflow.
 keys, tight, raised and steady run at one thread, on one encoder with a thread
@@ -57,6 +59,7 @@ import json, os, random, shlex, subprocess, sys, tempfile
 SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
 sys.path.insert(0, SCRIPTS)
 from vbv_check import parse_aus  # noqa: E402
+import h264_syntax as hs  # noqa: E402
 
 WRAP = shlex.split(os.environ.get("YAH264_WRAP", ""))
 W, H, FPS = 320, 192, 30
@@ -346,6 +349,11 @@ def main():
                     keys = [a["qp"] - b["qp"] for a, b in zip(fr, fr0) if b["idr"]]
                     want(abs(size) <= 0.01 and not any(keys) and held,
                          f"slack {name} {how}: {x}x the least cap, size {size:+.1%}, keys {keys} QP off")
+
+        encode(cli, pan, out, ["--keyint", "250", "--threads", "1", "--preset", "veryfast"], 600, 600)
+        with open(out, "rb") as f:
+            sps = next(hs.parse_sps(n["rbsp"]) for n in hs.split_nals(f.read()) if n["type"] == 7)
+        want(sps["max_num_ref_frames"] == 4, f"window: {sps['max_num_ref_frames']} references")
     print("capped_crf:", "FAIL" if bad else "PASS")
     return 1 if bad else 0
 
