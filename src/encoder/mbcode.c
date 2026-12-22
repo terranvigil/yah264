@@ -1777,7 +1777,8 @@ static int plain_quant(const y264_frame_t *f)
 }
 
 /* The P intra screen's margin under plain_quant, in sixteenths of the inter
- * SATD: at 16 the deadzone refuses intra that would win. */
+ * SATD: at 16 the deadzone refuses intra that would win. Only where the I_8x8
+ * trial can follow: past 16, I_16x16 alone is refused on texture. */
 #define PLAIN_INTRA_M16 18
 
 /* The flat bit counts plain_quant's trials price: per coefficient, and per
@@ -3638,6 +3639,11 @@ static int intra_fine_wide(const y264_frame_t *f)
     return intra_hd_class(f) ? 20 : 0;
 }
 
+static int intra8_wide(const y264_frame_t *f)
+{
+    return intra_fine_wide(f) && f->transform8x8 && (f->partitions & YAH264_PART_I8X8);
+}
+
 static int intra_fine_on(int subme, long inter_satd, long i16_satd)
 {
     int on = (subme > 0 ? subme : 10) <= 8;
@@ -3750,7 +3756,7 @@ static int intra_admit_g(y264_frame_t *f, int mbx, int mby, long inter_satd, int
     int i16mode;
     long i16 = i16_screen_satd(f, mbx, mby, nb.top, nb.left, nb.topleft, &i16mode);
     int m16 = isb ? intra_admit_m16_b()
-            : plain_quant(f) ? PLAIN_INTRA_M16 : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
+            : plain_quant(f) && intra8_wide(f) ? PLAIN_INTRA_M16 : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
     if (f->uhdlite)                 /* the 2160p tier's margins */
         m16 = isb ? 8 : 16;
     if (f->dark_iadmit > 0 && m16 > f->dark_iadmit && mb_dark_smooth(f, mbx, mby))

@@ -20,7 +20,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
   coded again and again;
 - veryfast runs no RDOQ until --trellis 1, and says so to --psy-trellis;
 - without RDOQ text at the top QPs takes at most a fifth more bits, P intra is
-  tried up to 9/8 of the inter SATD and no skip smears scrolling text, faint
+  tried up to 9/8 of the inter SATD at 1080p and no skip smears scrolling text, faint
   or not, or freezes faint texture;
 - without RDOQ no skip blurs a B frame of a swinging texture, with or without
   repeated frames;
@@ -64,10 +64,10 @@ def grain(path, amps):
             f.write(b"FRAME\n" + (ramp + int.from_bytes(noise, "little")).to_bytes(W * H, "little") + chroma)
 
 
-def write(path, lumas):
-    chroma = bytes([128]) * (W * H // 2)
+def write(path, lumas, w=W):
+    chroma = bytes([128]) * (w * H // 2)
     with open(path, "wb") as f:
-        f.write(b"YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n" % (W, H))
+        f.write(b"YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n" % (w, H))
         for y in lumas:
             f.write(b"FRAME\n" + y + chroma)
 
@@ -189,13 +189,14 @@ def no_rdoq(enc, d, check, dev_knobs):
     rng = random.Random(7)
     noise = [rng.random() * 2 - 1 for _ in range(256)]
     stripe = [[135 - abs((x + y) % 16 * 11.25 - 90) for x in range(16)] for y in range(16)]
-    size = []
-    for amp in 41, 42:
-        noisy, clean = ([bytes(max(0, min(255, int(stripe[y][x] + a * noise[y * 16 + x]))) for x in range(16)) * (W // 16)
-                         for y in range(16)] for a in (amp, 0))
-        write(src, [b"".join(noisy) * (H // 16), b"".join(clean) * (H // 16)])
-        size.append(frames(*vf, "--bframes", "0", "--no-scenecut", "--qp", "30")[1]["bytes"])
-    check(2 * size[1] < size[0], f"P intra is tried up to 9/8 of the inter SATD: {size[0]}, then {size[1]} bytes")
+    size = {}
+    for wide, amp in (1920, 41), (1920, 42), (352, 41), (352, 42):
+        noisy, clean = (b"".join(bytes(max(0, min(255, int(stripe[y][x] + a * noise[y * 16 + x]))) for x in range(16))
+                                 * (wide // 16) for y in range(16)) * (H // 16) for a in (amp, 0))
+        write(src, [noisy, clean], wide)
+        size[wide, amp] = frames(*vf, "--bframes", "0", "--no-scenecut", "--qp", "30")[1]["bytes"]
+    check(2 * size[1920, 42] < size[1920, 41], f"P intra is tried up to 9/8 of the inter SATD at 1920 wide: {size}")
+    check(2 * size[352, 42] > size[352, 41], f"but not at 352 wide, where no I_8x8 trial follows: {size}")
 
     # pans the lookahead must still follow
     rows = cells([bytes(100 + rng.randrange(24) for _ in range((W + 32 * 12) // 2)) for _ in range(H // 2)])

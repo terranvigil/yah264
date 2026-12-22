@@ -221,7 +221,7 @@ each row on its own:
 | Seed partition searches from the 16x16 and sibling winners | no speed gain, since the seeds are already saturated, and bus loses |
 | Hex iteration cap | near zero: the hex already exits on convergence |
 | `--me esa` / `tesa` as a quality setting | 3-8x the CPU and worse on HD: against the hex default, pedestrian reads +11.0% / +11.3%, where `--me umh` reads +5.4%. The SAD-cheapest vector isn't the one that codes best |
-| A 9/8 intra admission margin | no quality gain: it reads neutral against 1.5x (median 0.00%, worst sintel +0.29%). Whether its speed is worth taking is open |
+| A 9/8 intra admission margin at `medium` | no quality gain: it reads neutral against 1.5x (median 0.00%, worst sintel +0.29%). Whether its speed is worth taking is open |
 | Decimate head weight 2 | +1.09% mean, sintel +9.6%: lets an adjacent nonzero pair be dropped |
 | Decimate threshold 4 with the shipped table, or thresholds 6/4 | +0.92% mean at 4, sintel +9.1%. RDOQ already drops marginal coefficients, so 6/4 over-decimates |
 | Retune the deadzone for `--trellis 0` | flat on camera and game clips around a sixth of a step on inter blocks and a third on intra: 8/64 to 14/64 and 16/64 to 26/64 read within a point or two. 22/64 inter loses 5-7% BD. Static text wants round-to-nearest intra: 9% on a synthetic page, but -1.6% to +1.9% on a screen recording |
