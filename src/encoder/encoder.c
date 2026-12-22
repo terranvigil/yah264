@@ -1624,9 +1624,12 @@ static uint64_t src_luma_sum(const yah264_encoder_t *e, const pixel *src)
 {
     uint64_t sum = 0;
     int W = e->width, H = e->height, ss = e->pstride[0];
-    for (int y = 0; y < H; y++)
+    for (int y = 0; y < H; y++) {
+        uint32_t row = 0;           /* vectorises; a 64-bit sum doesn't */
         for (int x = 0; x < W; x++)
-            sum += src[y * ss + x];
+            row += src[y * ss + x];
+        sum += row;
+    }
     return sum;
 }
 
@@ -11423,7 +11426,12 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
     int lw = e->lr_w, lh = e->lr_h, wmb = e->width_in_mbs, hmb = e->height_in_mbs;
     const pixel *cur = en->lowres;
     uint64_t sc = 0, sr = 0, sc2 = 0;
-    for (int i = 0; i < lw * lh; i++) { sc += cur[i]; sr += ref[i]; sc2 += (uint64_t)cur[i] * cur[i]; }
+    for (int y = 0; y < lh; y++) {
+        const pixel *a = cur + y * lw, *b = ref + y * lw;
+        uint32_t ra = 0, rb = 0, r2 = 0;
+        for (int x = 0; x < lw; x++) { ra += a[x]; rb += b[x]; r2 += (uint32_t)a[x] * a[x]; }
+        sc += ra; sr += rb; sc2 += r2;
+    }
     int64_t N = (int64_t)lw * lh;
     if (!sr) return -1;
     if (wp_fine_on() ? llabs((int64_t)sc - (int64_t)sr) * 4 < N   /* lowres is 8-bit scale */
