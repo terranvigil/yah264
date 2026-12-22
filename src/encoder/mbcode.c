@@ -4550,7 +4550,20 @@ static inline void rec_put_intra(const y264_frame_t *f, struct intra_mb *dst,
 static inline void rec_put_inter(const y264_frame_t *f, struct inter_result *dst,
                                  const struct inter_result *src)
 {
-    memcpy(dst, src, f->cf_idc == 3 ? sizeof *src : offsetof(struct inter_result, cr_c));
+    if (f->cf_idc == 3) {
+        memcpy(dst, src, sizeof *src);
+        return;
+    }
+    /* the level arrays the emit pass won't read stay behind */
+#define REC_SPAN(from, to) memcpy(&dst->from, &src->from, \
+        offsetof(struct inter_result, to) - offsetof(struct inter_result, from))
+    REC_SPAN(part, lev);
+    if (src->cbp_luma && !src->tr8) REC_SPAN(lev, nnz);
+    REC_SPAN(nnz, lev8);
+    if (src->cbp_luma && src->tr8) REC_SPAN(lev8, nnz8);
+    REC_SPAN(nnz8, cr.ac_scan);
+    if (src->cr.cbp == 2) REC_SPAN(cr.ac_scan, cr_c);
+#undef REC_SPAN
 }
 static inline size_t rec_sz_i(const y264_frame_t *f)
 {
@@ -7665,6 +7678,13 @@ static void commit_b8_motion(y264_frame_t *f, int mbx, int mby,
     }
 }
 
+/* four 4x4 cells of one component, two of a then two of b (little-endian);
+ * a row stored in pieces and read back whole stalls */
+static uint64_t mv_row4(int a, int b)
+{
+    return ((uint64_t)(uint16_t)a | (uint64_t)(uint16_t)b << 32) * 0x10001u;
+}
+
 /* Commit direct per-8x8 motion into the L0/L1 fields. */
 static void commit_direct_motion(y264_frame_t *f, int mbx, int mby, const struct direct_mv *d)
 {
@@ -7679,21 +7699,15 @@ static void commit_direct_motion(y264_frame_t *f, int mbx, int mby, const struct
         for (int by = 0; by < 4; by++) {
             int b0 = (by >> 1) * 2, b1 = b0 + 1;
             int i = (mby * 4 + by) * f->mv_stride + mbx * 4;
-            int16_t x0[4] = { (int16_t)d->mvL0[b0][0], (int16_t)d->mvL0[b0][0],
-                              (int16_t)d->mvL0[b1][0], (int16_t)d->mvL0[b1][0] };
-            int16_t y0[4] = { (int16_t)d->mvL0[b0][1], (int16_t)d->mvL0[b0][1],
-                              (int16_t)d->mvL0[b1][1], (int16_t)d->mvL0[b1][1] };
-            int16_t x1[4] = { (int16_t)d->mvL1[b0][0], (int16_t)d->mvL1[b0][0],
-                              (int16_t)d->mvL1[b1][0], (int16_t)d->mvL1[b1][0] };
-            int16_t y1[4] = { (int16_t)d->mvL1[b0][1], (int16_t)d->mvL1[b0][1],
-                              (int16_t)d->mvL1[b1][1], (int16_t)d->mvL1[b1][1] };
-            int8_t r0[4] = { (int8_t)d->refL0[b0], (int8_t)d->refL0[b0],
-                             (int8_t)d->refL0[b1], (int8_t)d->refL0[b1] };
-            memcpy(&f->mvx[i], x0, sizeof x0);
-            memcpy(&f->mvy[i], y0, sizeof y0);
-            memcpy(&f->mvx1[i], x1, sizeof x1);
-            memcpy(&f->mvy1[i], y1, sizeof y1);
-            memcpy(&f->refidx[i], r0, sizeof r0);
+            uint64_t x0 = mv_row4(d->mvL0[b0][0], d->mvL0[b1][0]), y0 = mv_row4(d->mvL0[b0][1], d->mvL0[b1][1]);
+            uint64_t x1 = mv_row4(d->mvL1[b0][0], d->mvL1[b1][0]), y1 = mv_row4(d->mvL1[b0][1], d->mvL1[b1][1]);
+            int8_t r0 = (int8_t)d->refL0[b0], r1 = (int8_t)d->refL0[b1];
+            memcpy(&f->mvx[i], &x0, sizeof x0);
+            memcpy(&f->mvy[i], &y0, sizeof y0);
+            memcpy(&f->mvx1[i], &x1, sizeof x1);
+            memcpy(&f->mvy1[i], &y1, sizeof y1);
+            memset(&f->refidx[i], r0, 2);
+            memset(&f->refidx[i + 2], r1, 2);
             memset(&f->refidx1[i], 0, 4);
         }
         return;
@@ -8934,6 +8948,8 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
     struct skip_stats *pst = f->bskip_screen ? &bst : NULL;
     long bssd = -1;                 /* the skip candidate's SSD, once taken */
     int dp_in_rec = 0, skip_lazy = 0, skip_unsaved = 0;
+    int live = 0;                   /* rec holds the best trial, not in snap_best */
+#define SNAP_LIVE() do { if (live) { save_mb_rec(f, mbx, mby, snap_best); live = 0; } } while (0)
     /* the rest of the skip candidate's RD cost; rec holds the direct
      * prediction whenever this runs */
 #define b_skip_cost() do { \
@@ -8943,7 +8959,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
              + (f->cabac \
                 ? Y264_LAMJD(lam, est_b_skip_bits(f, mbx, mby) / 256.0) \
                 : Y264_LAMJD(lam, 1)); \
-        save_mb_rec(f, mbx, mby, snap_best); \
+        if (!satd_pick) save_mb_rec(f, mbx, mby, snap_best); \
         skip_unsaved = 0; \
     } while (0)
     if (direct_ok) {
@@ -9332,7 +9348,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
                 j = rd_b_direct(f, mbx, mby, dp, dcp, lam, &idir, tp);
                 f->c4_pred = NULL;
                 f->rd_abort = -1.0;
-                if (j < best) { best = j; mode = 1; save_mb_rec(f, mbx, mby, snap_best); }
+                if (j < best) { best = j; mode = 1; live = 1; }
                 thresh16 = 0;           /* no searched mode is encoded */
             }
         }
@@ -9376,7 +9392,11 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
             }
             f->rd_abort = -1.0;
             f->c4_pred = NULL;
-            if (j < best) { best = j; mode = 2; IRES_TAKE_TMP(); save_mb_rec(f, mbx, mby, snap_best); }
+            if (j < best) {
+                best = j; mode = 2; IRES_TAKE_TMP();
+                if (satd_pick) live = 1;
+                else save_mb_rec(f, mbx, mby, snap_best);
+            }
         }
         /* the B_SKIP return. The outer copy below still guards the
  * subme>=9 branch, which never reaches this one -- so THIS is the live
@@ -9511,6 +9531,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
             if (ptsatd[bp] >= thresh) continue;
             if (surv_rank && nrd >= surv_rank) break;
             nrd++;
+            SNAP_LIVE();
             j = rd_b_part(f, mbx, mby, bp, ptcombo[bp], &mo_s[bp],
                           ppt[bp], cpt[bp], lam, &tmp);
             if (j < best) { best = j; mode = 2; IRES_TAKE_TMP(); save_mb_rec(f, mbx, mby, snap_best); }
@@ -9590,6 +9611,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
  * screen is inactive, as it is for every other candidate there. */
         if (sum8 >= (long)b8_thresh) goto b8_done;
         if (b8_stat_on()) b8s_rd++;
+        SNAP_LIVE();
         pixel p8[256], c8[2][256];
         build_b8_pred(f, mbx, mby, &i8, p8, c8);
         qp_save(f, &qc);
@@ -9618,6 +9640,7 @@ b8_done: ;
  * inter SATD reference instead of -1, symmetric with the P path. */
     if ((!b_intra_band_refuses(f, mby) && intra_admit_g(f, mbx, mby, b_isatd, 1))
         || best >= 1e29) {
+        SNAP_LIVE();
         analyze_intra_gb(f, mbx, mby, &intra, b_isatd);
         if (rough_rate(f)) {
             j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, (rough_intra_bits(f, &intra) + rough_coded_bits(f, mbx, mby)) / 256.0);
@@ -9679,7 +9702,9 @@ b_decided:
     }
     f->te_skip = 0;
     IP_END();
-    if (!skip_unsaved)           /* else the early skip's recon is still in rec */
+    if (mode == 0 && satd_pick) {
+        if (!skip_unsaved) store_pred_rec(f, mbx, mby, dp, dcp);
+    } else if (!skip_unsaved && !live)      /* else the early skip's recon is still in rec */
         load_mb_rec(f, mbx, mby, snap_best);
 
     /* Set mb_tr8 to the winning mode's transform size (intra I_8x8, or an inter
@@ -9748,6 +9773,8 @@ b_decided:
 #undef tmp
 #undef IRES_TAKE_TMP
 #undef b_skip_cost
+#undef SNAP_LIVE
+#undef SNAP_LIVE
 }
 
 /* W1 B-slice pass-1a wavefront runners (defined after y264_frame_encode's helpers). */
@@ -11737,12 +11764,19 @@ static void bss_violation(y264_frame_t *f, int mbx, int mby, const struct skip_s
 static int mb_drawn(const pixel *s, int ss)
 {
     int eq = 0, lo = s[0], hi = s[0];
+    /* per column, so the rows vectorise */
+    pixel e[16] = {0}, l[16], h[16];
+    memcpy(l, s, sizeof l);
+    memcpy(h, s, sizeof h);
     for (int y = 0; y < 16; y++, s += ss) {
-        for (int x = 0; x < 15; x++) eq += s[x] == s[x + 1];
-        for (int x = 0; x < 16; x++) {
-            lo = s[x] < lo ? s[x] : lo;
-            hi = s[x] > hi ? s[x] : hi;
-        }
+        for (int x = 0; x < 16; x++) e[x] = (pixel)(e[x] + (s[x] == s[x + 1]));   /* s[16]: next block or border */
+        for (int x = 0; x < 16; x++) l[x] = s[x] < l[x] ? s[x] : l[x];
+        for (int x = 0; x < 16; x++) h[x] = s[x] > h[x] ? s[x] : h[x];
+    }
+    for (int x = 0; x < 16; x++) {
+        if (x < 15) eq += e[x];
+        lo = l[x] < lo ? l[x] : lo;
+        hi = h[x] > hi ? h[x] : hi;
     }
     return eq >= DRAWN_EQUAL && hi - lo >= DRAWN_RANGE << (Y264_BIT_DEPTH - 8);
 }
