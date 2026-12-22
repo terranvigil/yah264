@@ -19,8 +19,9 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - a P's --nal-hrd QP floor lasts to the next P at superfast, or each P is
   coded again and again;
 - veryfast runs no RDOQ until --trellis 1, and says so to --psy-trellis;
-- without RDOQ text at the top QPs takes at most a fifth more bits and no skip
-  smears scrolling text, faint or not, or freezes faint texture;
+- without RDOQ text at the top QPs takes at most a fifth more bits, P intra is
+  tried up to 9/8 of the inter SATD and no skip smears scrolling text, faint
+  or not, or freezes faint texture;
 - without RDOQ no skip blurs a B frame of a swinging texture, with or without
   repeated frames;
 - without RDOQ the skip probe drops what the coder decimates, up to a limit on
@@ -182,6 +183,19 @@ def no_rdoq(enc, d, check, dev_knobs):
     for qp in "48", "51":
         plain, rdoq = (len(encode(enc, src, *vf, "--qp", qp, "--trellis", t)[0]) for t in "01")
         check(plain < 1.2 * rdoq, f"faint scrolling text at --qp {qp}: {plain} bytes, {rdoq} with RDOQ")
+
+    # one macroblock tiled: diagonal stripes that 8x8 intra predicts, over a
+    # reference whose noise puts inter's SATD just above or below 8/9 of intra's
+    rng = random.Random(7)
+    noise = [rng.random() * 2 - 1 for _ in range(256)]
+    stripe = [[135 - abs((x + y) % 16 * 11.25 - 90) for x in range(16)] for y in range(16)]
+    size = []
+    for amp in 41, 42:
+        noisy, clean = ([bytes(max(0, min(255, int(stripe[y][x] + a * noise[y * 16 + x]))) for x in range(16)) * (W // 16)
+                         for y in range(16)] for a in (amp, 0))
+        write(src, [b"".join(noisy) * (H // 16), b"".join(clean) * (H // 16)])
+        size.append(frames(*vf, "--bframes", "0", "--no-scenecut", "--qp", "30")[1]["bytes"])
+    check(2 * size[1] < size[0], f"P intra is tried up to 9/8 of the inter SATD: {size[0]}, then {size[1]} bytes")
 
     # pans the lookahead must still follow
     rows = cells([bytes(100 + rng.randrange(24) for _ in range((W + 32 * 12) // 2)) for _ in range(H // 2)])

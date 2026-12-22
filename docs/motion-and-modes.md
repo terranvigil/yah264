@@ -124,7 +124,8 @@ At `--subme 8` and below, a P macroblock goes through these steps:
    The 16x16 isn't tried.
 7. **Intra screen.** I_16x16 modes are scored by SATD without a transform.
    Intra gets an RD trial only under 1.5x the inter winner's SATD (1x at
-   `--subme 6` and below), or 0.75x on B macroblocks.
+   `--subme 6` and below, or 1.125x there at `--trellis 0`), or 0.75x on B
+   macroblocks.
 
 With [`--weightp`](options.md), a slice can hold a plain copy of reference 0
 for letterbox bars. At any `--subme`, a macroblock that reaches into the bars
@@ -189,7 +190,7 @@ level of 2 or more forces a keep. `--no-dct-decimate` disables it.
 | Ref-0 exit at K=1200 | against K=600, shields, the worst clip on wall, is 8.4% faster at one thread. fourpeople pays +1.90%. The CRF band median reads 0.00% because the exit doesn't run at CIF |
 | Intra admission at 1.5x (P) and 0.75x (B) | 1.5x is BD-neutral for 1.06x CIF and 1.11x 720p in pure C. Because B intra wins a few dozen macroblocks in 300,000, its margin is tighter |
 | RDOQ on the winner only at medium (`--trellis 1`) | 1.18x faster at CIF and 1.29x at 720p in pure C, for a +0.36% CRF-band median (sintel +3.87% is the worst clip) |
-| No RDOQ at `veryfast` and below (`--trellis 0`) | saves 13% of one-thread CPU at veryfast against `--trellis 1`. On ten 1080p clips at CRF 19-32 the levels it drops cost 14% BD-VMAF on camera and screen content and 20% on game footage. What's left of the lead over x264 veryfast is 5% and 21% |
+| No RDOQ at `veryfast` and below (`--trellis 0`) | with the skip probe, counted rate and intra margin it brings, saves 23% of one-thread CPU at veryfast against `--trellis 1`. On ten 1080p clips at CRF 19-32 they cost 14% BD-VMAF together on camera and screen content and 20% on game footage. What's left of the lead over x264 veryfast is 5% and 21% |
 | Viterbi RDOQ under CABAC at medium | -1.94% median against the greedy search on the CRF band, and 1.1-1.3x faster |
 | Intra RDOQ lambda ramped to zero below a source variance of 8 | without it RDOQ drops the small levels in smooth gradients. The I frame then bands |
 | Round-to-nearest RDOQ seed | a deadzone seed drops would-be level-1 coefficients with no RD look. Round-to-nearest gained on the corpus mean, most on park_joy, with no clip worse |

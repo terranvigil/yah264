@@ -1776,6 +1776,10 @@ static int plain_quant(const y264_frame_t *f)
     return f->trellis == 0 && satd_pick_on(f->subme);
 }
 
+/* The P intra screen's margin under plain_quant, in sixteenths of the inter
+ * SATD: at 16 the deadzone refuses intra that would win. */
+#define PLAIN_INTRA_M16 18
+
 /* The flat bit counts plain_quant's trials price: per coefficient, and per
  * macroblock header without its references and vectors. */
 #define ROUGH_COEF_BITS   5
@@ -3746,7 +3750,7 @@ static int intra_admit_g(y264_frame_t *f, int mbx, int mby, long inter_satd, int
     int i16mode;
     long i16 = i16_screen_satd(f, mbx, mby, nb.top, nb.left, nb.topleft, &i16mode);
     int m16 = isb ? intra_admit_m16_b()
-            : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
+            : plain_quant(f) ? PLAIN_INTRA_M16 : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
     if (f->uhdlite)                 /* the 2160p tier's margins */
         m16 = isb ? 8 : 16;
     if (f->dark_iadmit > 0 && m16 > f->dark_iadmit && mb_dark_smooth(f, mbx, mby))
