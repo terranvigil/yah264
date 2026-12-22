@@ -506,7 +506,8 @@ typedef struct {
     int sar_num;            /* sample aspect ratio W:H (0 = unspecified/square) */
     int sar_den;
     int level_idc;          /* forced H.264 level*10 (e.g. 31 = 3.1); 0 = auto */
-    float psy_rd;           /* psy-RD strength (0 = off, ~1.0 typical) */
+    float psy_rd;           /* psy-RD strength (0 = off, ~1.0 typical);
+ * at subme 1 only 0 or not matters */
     float psy_trellis;      /* psy-trellis strength (0 = off; ~1.0-1.2 for grain) */
     int trellis;            /* RDOQ placement, x264-compatible: 0 = off (plain   [x264-ok]
  * deadzone quantiser everywhere), 1 = on the final

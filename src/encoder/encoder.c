@@ -3138,7 +3138,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.aq_abr = e->aq_rabr;
     f.aq_pull = (float)e->aq_pull;
     f.aq_anchor = (float)e->aq_bref;
-    f.psy_rd = e->param.psy_rd;
+    f.psy_rd = e->param.subme == 1 ? 0.0f : e->param.psy_rd;    /* SATD picks the modes there */
     f.psy4k = psy4k_on(&e->param);
     f.size_class = y264_size_class(e->param.width, e->param.height);
     f.uhdlite = uhd_lite_on(&e->param);
