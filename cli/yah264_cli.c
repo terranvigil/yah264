@@ -1594,7 +1594,7 @@ static void usage(const char *argv0)
         "                     and below, else 0 = off; medium and fast under rate\n"
         "                     control take 2 from a longer side of 3840). Reaches\n"
         "                     both the lookahead's field and the mb-tree walk,\n"
-        "                     but at --subme 2 and below no B frame's field.\n"
+        "                     but at --subme 4 and below no B frame's field.\n"
         "  --lr-subgate N     skip the lowres subpel refine when the whole-pel\n"
         "                     winner is under N of SATD per lowres pixel\n"
         "                     (default 0 = off). Reaches what --lr-settle does.\n"

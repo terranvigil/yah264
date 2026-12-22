@@ -27,7 +27,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - without RDOQ the skip probe drops what the coder decimates, up to a limit on
   the energy and on the mean of each 8x8, and on each 4x4's energy in text and
   graphics;
-- the lookahead at --subme 2 and below keeps the B frames of a wide or dim pan,
+- the lookahead at --subme 4 and below keeps the B frames of a wide or dim pan,
   tracks fine texture and reads fewer quarter-pel blocks;
 - the skip screen changes nothing (--dev-knobs, a build that reads Y264_*).
 """
@@ -200,12 +200,12 @@ def no_rdoq(enc, d, check, dev_knobs):
     # pans the lookahead must still follow
     rows = cells([bytes(100 + rng.randrange(24) for _ in range((W + 32 * 12) // 2)) for _ in range(H // 2)])
     write(src, pan(rows, 32, 12))
-    for subme in "2", "5":
+    for subme in "4", "5":
         types = "".join(r["type"] for r in frames("--subme", subme, "--crf", "26"))
         check("B" in types, f"a 32-pixel pan at --subme {subme}: {types}")
     for codes, crf in (8, "34"), (2, "23"):
         write(src, pan(blobs(4, W + 8 * 24, 16, codes), 8, 24))
-        for preset in "veryfast", "superfast":
+        for preset in "veryfast", "faster":
             types = "".join(r["type"] for r in frames("--preset", preset, "--crf", crf))
             check(types.count("B") > 12, f"a pan of +-{codes} codes at {preset}: {types}")
     fine = random.Random(5)
@@ -276,11 +276,11 @@ def no_rdoq(enc, d, check, dev_knobs):
     if dev_knobs:
         write(src, pan(blobs(4, W + 6 * 24, 12, 20), 6, 24))
         reads = []
-        for subme in "2", "5":
+        for subme in "4", "5":
             err = subprocess.run([*WRAP, enc, "--input-y4m", src, "--threads", "1", "--subme", subme, "--no-mbtree",
                                   "-o", "-"], env=dict(os.environ, Y264_LRSUB_CENSUS="1"), capture_output=True, check=True)
             reads.append(int(re.search(rb"reads (\d+)", err.stderr)[1]))
-        check(2 * reads[0] < reads[1], f"quarter-pel lowres blocks read at --subme 2 and 5: {reads}")
+        check(2 * reads[0] < reads[1], f"quarter-pel lowres blocks read at --subme 4 and 5: {reads}")
 
         a, b = pan(texture, 4, 12), pan(texture[::-1], 2, 12)
         write(src, [bytes((p * (12 - k) + q * k) // 12 for p, q in zip(a[k], b[k])) for k in range(12)]

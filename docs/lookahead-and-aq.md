@@ -30,7 +30,7 @@ by `bframes+1` frames, or by 1 at superfast and 2 at ultrafast. That's
 `--sync-lookahead`, which costs latency and never changes a bit, as
 [threading](threading.md) explains.
 
-At `--subme 2` and below, a B frame's search against its two anchors is
+At `--subme 4` and below, a B frame's search against its two anchors is
 cheaper. It stops at whole-pel and takes its predictor unsearched where that
 leaves a SAD under 2 per lowres pixel.
 

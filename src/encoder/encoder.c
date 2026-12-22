@@ -7281,7 +7281,7 @@ static long blk8_intra_dispatch_p(const pixel *s, int ss, int mx, int my, const 
 #define LR_QUICK_WPEL   (1 << 16)   /* SATD per pixel no block reaches: whole-pel only */
 static int lr_quick(const yah264_param_t *p)
 {
-    return p->subme > 0 && p->subme <= 2;
+    return p->subme > 0 && p->subme <= 4;
 }
 
 /* Best integer-pel inter cost of an 8x8 lowres block via a shrinking-step diamond
