@@ -9288,12 +9288,24 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         int bw16 = 0;                    /* .. and which mode holds it (QGATE) */
         long isi_pure = 0x7fffffff;      /* same winner, DISTORTION only (intra screen) */
         int bd_d[3];
+        /* Bi's SATD without the predictions, or -1; then only the pick is built */
+        int bi_satd = -1;
+        if (satd_pick && satd_l0 >= 0 && satd_l1 >= 0 && refs0 == refs1 && !b_rect_on() &&
+            !(b_8x8_on() && (f->partitions & YAH264_PART_B8X8))) {
+            int w0, w1;
+            bipred_weights(f, r0, &w0, &w1);
+            if (w0 == 32 && w1 == 32)
+                bi_satd = y264_me_satd_bi(src, ss, f->refs[r0][0], f->ref1[0], refs0, pw, ph,
+                                          mbx * 16, mby * 16, mvL0, mvL1);
+        }
         for (int bm = 0; bm < 3; bm++) {
-            build_bpred(f, mbx, mby, bm, r0, mvL0[0], mvL0[1], mvL1[0], mvL1[1],
-                        p16[bm], satd_pick ? NULL : c16[bm], &bpc);
+            if (bi_satd < 0)
+                build_bpred(f, mbx, mby, bm, r0, mvL0[0], mvL0[1], mvL1[0], mvL1[1],
+                            p16[bm], satd_pick ? NULL : c16[bm], &bpc);
             /* the L0 / L1 searches already scored these exact predictions */
             int d = (bm == 0 && satd_l0 >= 0) ? satd_l0
                   : (bm == 1 && satd_l1 >= 0) ? satd_l1
+                  : bi_satd >= 0 ? bi_satd
                   : satd_block(src, ss, p16[bm], 16, 16, 16);
             int mr = b16_mv_rate(bm, mvL0, mvL1, pL0, pL1, rref, mlam);
             bd_d[bm] = d;
@@ -9370,6 +9382,15 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
                 for (int b = a; b > 0 && rank16[rdord[b]] < rank16[rdord[b - 1]]; b--) {
                     int t = rdord[b]; rdord[b] = rdord[b - 1]; rdord[b - 1] = t;
                 }
+        if (bi_satd >= 0 && thresh16 > 0) {
+            const int bm = rdord[0];
+            if (f->subme == 1) bw16 = bm;       /* the transform choice reads the pick's own */
+            build_bpred(f, mbx, mby, bm, r0, mvL0[0], mvL0[1], mvL1[0], mvL1[1],
+                        p16[bm], c16[bm], NULL);
+            if (bw16 != bm)
+                build_bpred(f, mbx, mby, bw16, r0, mvL0[0], mvL0[1], mvL1[0], mvL1[1],
+                            p16[bw16], NULL, NULL);
+        }
         /* the 16x16 survivors share one transform decision, taken on the
  * screen's winning prediction (its SATD is already paid; one SA8D more),
  * direct keeping its own: HD band median +0.04 at t1 and +0.06 at t8 for
@@ -9397,7 +9418,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
                 Y264_LAMJD(lam, f->rd_hdr_lb / 256.0) >= f->rd_abort) {
                 j = DBL_MAX;                /* the header alone cannot win */
             } else {
-                if (satd_pick)
+                if (satd_pick && bi_satd < 0)
                     build_bpred(f, mbx, mby, bm, r0, mvL0[0], mvL0[1], mvL1[0], mvL1[1],
                                 NULL, c16[bm], NULL);
                 j = rd_b_mode(f, mbx, mby, bm, r0, mvL0, mvL1, pL0, pL1,

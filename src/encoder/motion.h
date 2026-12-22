@@ -111,6 +111,11 @@ void y264_me_set_mvlim(int xlim_qpel, int ylim_qpel);
  * cap. */
 void y264_me_set_xmax(int xmax_qpel, int xmaxf_qpel);
 
+/* SATD of src against the plain average of two 16x16 predictions, read off the
+ * half-pel planes; -1 when a vector isn't on one. */
+int y264_me_satd_bi(const pixel *src, int ss, const pixel *ref0, const pixel *ref1, int rs,
+                    int pw, int ph, int bx, int by, const int mv0[2], const int mv1[2]);
+
 /* Dump the ME early-out statistics (Y264_ME_ETSTAT) to stderr; no-op when
  * unset. Call once at encoder close, on the main thread. */
 void y264_me_stats_dump(void);

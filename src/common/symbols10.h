@@ -389,6 +389,7 @@
 #define y264_me_mc_luma_s               y264_me_mc_luma_s_10
 #define y264_me_prime_lambda            y264_me_prime_lambda_10
 #define y264_me_reset_hpel_thresh       y264_me_reset_hpel_thresh_10
+#define y264_me_satd_bi                 y264_me_satd_bi_10
 #define y264_me_search                  y264_me_search_10
 #define y264_me_search_satd             y264_me_search_satd_10
 #define y264_me_set_effort              y264_me_set_effort_10

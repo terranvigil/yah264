@@ -348,6 +348,28 @@ void y264_me_mc_luma_s(pixel *dst, int dstride, const pixel *ref, int rs,
         y264_mc_luma(dst, dstride, ref, rs, pw, ph, bx, by, mvx, mvy, w, h);
 }
 
+int y264_me_satd_bi(const pixel *src, int ss, const pixel *ref0, const pixel *ref1, int rs,
+                    int pw, int ph, int bx, int by, const int mv0[2], const int mv1[2])
+{
+    const int B = Y264_LUMA_BORDER;
+    const pixel *p[2] = { NULL, NULL };
+    if ((mv0[0] | mv0[1] | mv1[0] | mv1[1]) & 1 || !s_met.hpel || rs != s_met.hpel_stride)
+        return -1;
+    for (int l = 0; l < 2; l++) {
+        const pixel *ref = l ? ref1 : ref0;
+        const int *mv = l ? mv1 : mv0;
+        const int ix = bx + (mv[0] >> 2), iy = by + (mv[1] >> 2);
+        if (ix < -B || iy < -B || ix + 17 > pw + B || iy + 17 > ph + B) return -1;
+        for (int i = 0; i < s_met.hpel_n && !p[l]; i++)
+            if (s_met.hpel[i].ref == ref) {
+                const pixel *const pl[4] = { ref, s_met.hpel[i].h, s_met.hpel[i].v, s_met.hpel[i].c };
+                p[l] = pl[y264_qpel_plane_a[(mv[1] & 3) * 4 + (mv[0] & 3)]] + (ptrdiff_t)iy * rs + ix;
+            }
+        if (!p[l]) return -1;
+    }
+    return y264_dsp.satd_avg[Y264_PU_16x16](src, ss, p[0], p[1], rs);
+}
+
 void y264_me_mc_luma(pixel *pred, const pixel *ref, int rs, int pw, int ph,
                      int bx, int by, int mvx, int mvy, int w, int h)
 {
