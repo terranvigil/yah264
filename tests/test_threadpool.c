@@ -301,7 +301,8 @@ static void hold_unit(void *ctx, int t, int i)
     struct hold *h = ctx;
     (void)i;
     atomic_fetch_add(&h->in, 1);
-    while (!atomic_load(t == 0 ? &h->free0 : &h->go)) {}
+    /* a spin here starves release_unit's store under TSan */
+    while (!atomic_load(t == 0 ? &h->free0 : &h->go)) nap_ms(1);
 }
 static void hold_all(void *arg)
 {
@@ -325,6 +326,7 @@ static int test_home_live(int nthreads)
         ntp_bg_submit(b, hold_all, &h);
         while (atomic_load(&h.in) < h.n) {}
         atomic_store(&h.free0, 1);
+        if (k & 1) nap_ms(3);       /* worker 0 sleeps: the job has to wake it */
         ntp_home_hint();
         ntp_parallel_for(p, 1, release_unit, &h);
         ntp_bg_sync(b);
