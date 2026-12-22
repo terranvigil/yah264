@@ -128,6 +128,14 @@ void ntp_home_hint(void);
  * after every call returned. */
 void ntp_tail_hint(void (*fn)(void *ctx), void *ctx);
 
+/* Let the next wavefront's rows be claimed in pairs (one-shot): one worker
+ * runs row r and, one cell behind it, row r + 1, so every other row handoff
+ * stays on one thread. The pool pairs when its workers lose much of their CPU
+ * time to other threads (Y264_NTP_PAIR=0/1 forces it). The lower row's
+ * thread_init and cells get thread_idx + nthreads: size per-worker state for
+ * 2 * nthreads. Scheduling-only. */
+void ntp_pair_hint(void);
+
 /* Bind the calling thread to the home domain's CPUs (Linux; no-op unless homing is on). */
 void ntp_pool_home_bind(ntp_pool_t *p);
 

@@ -109,6 +109,68 @@ static int test_bg(void)
     return fail;
 }
 
+/* Paired rows: a pool whose rows were runnable but off the CPU hands the next
+ * hinted wavefront out two rows at a time, except where row r + 1's gate is
+ * shut; an unhinted one and a pool without samples stay at one. Sleeping behind
+ * the row above is not off-CPU time. */
+struct pairs {
+    struct grid g;
+    int nt, nap, gated;                 /* nap 1: every cell, 2: once, in unsampled row 3 */
+    _Atomic int idx[NR], init[2 * 8], tails, bad;
+};
+static void pair_init(void *ctx, int t)
+{
+    atomic_store(&((struct pairs *)ctx)->init[t], 1);
+}
+static void pair_cell(void *ctx, int t, int r, int c)
+{
+    struct pairs *w = ctx;
+    if (c == 0) atomic_store(&w->idx[r], t);
+    if (atomic_load(&w->idx[r]) != t || !atomic_load(&w->init[t])) atomic_store(&w->bad, 1);
+    if (w->nap == 1) nanosleep(&(struct timespec){ 0, 300000 }, NULL);
+    if (w->nap == 2 && r == 3 && c == 20) nap_ms(300);
+    cell(&w->g, t, r, c);
+}
+static int pair_gate(void *ctx, int r)
+{
+    struct pairs *w = ctx;              /* opens after the row above: no claim spans it */
+    return !w->gated || r == 0 || atomic_load(&w->g.done[r - 1][NC - 1]);
+}
+static void pair_tail(void *ctx)
+{
+    nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+    atomic_fetch_add(&((struct pairs *)ctx)->tails, 1);
+}
+static int pair_run(ntp_pool_t *p, const char *what, int hint, int nap, int gated, int want)
+{
+    static struct pairs w;
+    memset(&w, 0, sizeof w);
+    w.nt = ntp_pool_nthreads(p); w.nap = nap; w.gated = gated;
+    if (hint) ntp_pair_hint();
+    ntp_tail_hint(pair_tail, &w);
+    ntp_wavefront_gated(p, NR, NC, pair_init, pair_cell, &w, pair_gate, &w);
+    int ok = !atomic_load(&w.bad) && !atomic_load(&w.g.order_fail) &&
+             atomic_load(&w.g.calls) == (long)NR * NC &&
+             atomic_load(&w.tails) == (want ? (NR + 1) / 2 : NR);
+    for (int r = 0; r < NR; r++)
+        if (atomic_load(&w.idx[r]) != (want && (r & 1) ? atomic_load(&w.idx[r - 1]) + w.nt
+                                                       : atomic_load(&w.idx[r]) % w.nt))
+            ok = 0;
+    if (!ok) fprintf(stderr, "paired rows: %s at %d threads\n", what, w.nt);
+    return !ok;
+}
+static int test_pairs(int nthreads)
+{
+    ntp_pool_t *p = ntp_pool_create(nthreads);
+    int fail = pair_run(p, "fresh pool", 1, 2, 0, 0);       /* row 4 sleeps behind row 3 */
+    fail |= pair_run(p, "after a stall", 1, 1, 0, 0);       /* naps: off the CPU */
+    fail |= pair_run(p, "CPUs shared", 1, 0, 0, 1);
+    fail |= pair_run(p, "gate shut", 1, 0, 1, 0);
+    fail |= pair_run(p, "no hint", 0, 0, 0, 0);
+    ntp_pool_destroy(p);
+    return fail;
+}
+
 /* A row opens at the pool's start lead: not one cell sooner, and with the row
  * above going no further. Expected leads are written out, not computed. */
 struct lead { int want; _Atomic int started, early, stuck; };
@@ -336,6 +398,7 @@ int main(void)
     fail |= test_bg();
     fail |= test_lead();
     fail |= test_kick(2) | test_kick(8);
+    fail |= test_pairs(2) | test_pairs(3) | test_pairs(8);
     if (ncpu >= 2)
         fail |= test_home_live(ncpu < most ? ncpu : most);
 
