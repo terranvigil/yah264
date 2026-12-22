@@ -15055,6 +15055,7 @@ static int stair_drain(yah264_encoder_t *e, size_t *off)
         return -1;
     if (e->rcp_on && !B->anchor_billed)     /* else stair_drain_anchor billed it */
         rcp_fill(e, 8.0 * (double)B->size, B->disp); /* anchor actuals, coding order */
+    size_t pic_len = 0;
     for (int k = 0; k < B->stash_n; k++) {
         TPROF(TP_NAL, r = append_slice_nal(e, off, B->stash_item[k].ref_idc,
                                            YAH264_NAL_SLICE,
@@ -15064,8 +15065,12 @@ static int stair_drain(yah264_encoder_t *e, size_t *off)
                                            B->stash_item[k].disp, 0));
         if (r < 0)
             return -1;
+        pic_len += B->stash_item[k].len;
+        if (k + 1 < B->stash_n && !B->stash_item[k + 1].first)
+            continue;                   /* the ledger holds pictures, not slices */
         if (e->rcp_on)
-            rcp_fill(e, 8.0 * (double)B->stash_item[k].len, B->stash_item[k].disp);
+            rcp_fill(e, 8.0 * (double)pic_len, B->stash_item[k].disp);
+        pic_len = 0;
     }
     B->stash_n = 0;
     B->stash_len = 0;
