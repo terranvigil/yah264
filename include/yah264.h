@@ -1122,8 +1122,12 @@ YAH264_EXPORT int yah264_encoder_encode(yah264_encoder_t *enc,
 /* Point *pic at the encoder's reconstruction of the most recently encoded
  * picture (cropped to the coded width/height). The planes are owned by the
  * encoder and valid until the next encode call. Returns 0 on success, -1 if no
- * frame has been encoded yet. Used to verify that the encoder's internal
- * reconstruction matches an independent decoder's output. */
+ * frame has been encoded yet. At subme 1 it also returns -1 for a picture no
+ * other picture refers to: a B, or a P coded in a B's place before an IDR or at
+ * the end. Its reconstruction is only finished for a recon callback
+ * (yah264_encoder_set_recon_cb), registered before the first encode call. Used
+ * to verify that the encoder's internal reconstruction matches an independent
+ * decoder's output. */
 YAH264_EXPORT int yah264_encoder_get_recon(yah264_encoder_t *enc, yah264_picture_t *pic);
 
 /* Register a callback invoked once per emitted frame, in coding order, with the
@@ -1131,7 +1135,8 @@ YAH264_EXPORT int yah264_encoder_get_recon(yah264_encoder_t *enc, yah264_picture
  * the only way to capture every frame's recon when B-frames reorder coding vs
  * display order: a single encode call can emit an anchor plus several B's.
  * The picture planes are valid only for the duration of the callback. Pass
- * cb = NULL to clear.
+ * cb = NULL to clear. At subme 1, register it before the first encode call: a
+ * picture already being coded without one may arrive undeblocked.
  *
  * `depth` is the sample width of rec->plane, 8 or 10: the picture carries
  * void* planes now, and a caller that registers ONE callback across both

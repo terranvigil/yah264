@@ -298,6 +298,7 @@ struct yah264_encoder {
  * buffer away (dpb swap / ref1 swap), so the public recon API tracks the
  * coded frame's actual buffer here. */
     pixel   *rec_out[3];
+    int      rec_raw;           /* rec_out stopped short of deblocking (recon_raw) */
     pixel   *ref[3];            /* list-0 reference (previous anchor recon) = refring[0] */
     pixel   *ref1[3];           /* list-1 reference (future anchor recon), for B */
     /* B-pyramid list-1: the DPB picture itself, not a copy. Pointing the slice at

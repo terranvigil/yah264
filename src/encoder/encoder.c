@@ -3472,6 +3472,13 @@ static int append_picture_nals(yah264_encoder_t *e, size_t *off, int ref_idc,
     return 0;
 }
 
+/* 1 when nothing reads this picture's finished reconstruction, so subme 1
+ * leaves it without deblocking or borders */
+static int recon_raw(const yah264_encoder_t *e, int is_ref)
+{
+    return e->param.subme == 1 && !is_ref && !e->recon_cb;
+}
+
 static size_t build_slice(yah264_encoder_t *e, int type, int is_idr, int is_ref,
                           pixel *const src[3], struct slice_map *sm)
 {
@@ -3496,7 +3503,7 @@ static size_t build_slice(yah264_encoder_t *e, int type, int is_idr, int is_ref,
     TPROF(TP_ANALYZE, job = y264_frame_analyze(&f));
     TPROF(TP_EMIT, emit_picture(&f, job, &hdr, &bs, &cb, cabac, sm));
     qp_trace_frame(e, &f, type);
-    if (deblock)
+    if (deblock && !recon_raw(e, is_ref))
         TPROF(TP_DEBLOCK, y264_deblock_frame(&f));
     return slice_map_bytes(sm);
 }
@@ -12441,11 +12448,13 @@ static int emit_frame_w2(yah264_encoder_t *e, size_t *off, int type, int is_idr,
     y264_emit_job_t *job;
     TPROF(TP_ANALYZE, job = y264_frame_analyze(&f));
     qp_trace_frame(e, &f, type);
-    if (deblock)
+    e->rec_raw = recon_raw(e, is_ref);
+    if (deblock && !e->rec_raw)
         TPROF(TP_DEBLOCK, y264_deblock_frame(&f));   /* recon final before next frame reads it */
 
     /* recon-phase tail (needs e->rec, valid until the next analyze). */
-    TPROF(TP_BORDERS, extend_borders(e, e->rec));
+    if (!e->rec_raw)
+        TPROF(TP_BORDERS, extend_borders(e, e->rec));
     for (int c = 0; c < 3; c++) e->rec_out[c] = e->rec[c];
     /* Both of these are per DISPLAY FRAME, so a field pair reports itself once,
  * on its second field. The serial path always said so; this one did not,
@@ -12850,7 +12859,8 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
     }
     /* The recon may serve as a reference (copied into the ring / DPB / ref1):
  * replicate its edges outward so out-of-frame MC reads the borders. */
-    if (!RCR_PLAY(e))
+    e->rec_raw = recon_raw(e, is_ref);
+    if (!RCR_PLAY(e) && !e->rec_raw)
         TPROF(TP_BORDERS, extend_borders(e, e->rec));
     for (int c = 0; c < 3; c++) e->rec_out[c] = e->rec[c];
     int nal_type = is_idr ? YAH264_NAL_SLICE_IDR : YAH264_NAL_SLICE;
@@ -13312,7 +13322,7 @@ struct fpipe_leaf {
     y264_cabac_t    cb;
     struct slice_hdr hdr;           /* this picture's header, written per slice */
     struct slice_map sm;            /* what each slice cost, filled by the task */
-    int             cabac, dblk, fqp, disp;
+    int             cabac, dblk, raw, fqp, disp;
     size_t          size;           /* RBSP bytes over every slice (0 = overflow) */
     /* staircase reference-B commit: the POC set captured at this leaf's prep
  * (dpb_store reads e->cur_l0poc, which later preps overwrite). */
@@ -13521,6 +13531,7 @@ static int fpipe_prep_leaf(yah264_encoder_t *e, struct fpipe_leaf *L, int m,
     fw.refidx = L->g.refidx; fw.refidx1 = L->g.refidx1;  /* reset the LEAF's fields */
     build_slice_prep(e, 2, 0, 0, e->bplane[m], L->g.rbsp, e->rbsp_cap, &fw,
                      &L->bs, &L->f, &L->fqp, &L->dblk, &L->hdr);
+    L->raw = recon_raw(e, 0);
     e->cur_bseed = -1;
     if (!fpipe_hpel_private(e, &L->f))
         return 0;
@@ -13565,7 +13576,7 @@ static void fpipe_leaf_task(void *arg)
     y264_emit_job_t *job = y264_frame_analyze(f);
     emit_picture(f, job, &L->hdr, &L->bs, &L->cb, L->cabac, &L->sm);
     L->size = slice_map_bytes(&L->sm);
-    if (L->dblk)
+    if (L->dblk && !L->raw)
         y264_deblock_frame(f);
 }
 
@@ -13623,6 +13634,7 @@ static int code_b_pair(yah264_encoder_t *e, int m0, int m1, int depth,
         if (e->rcp_on)
             rcp_fill(e, 8.0 * (double)L->size, L->disp);
         for (int c = 0; c < 3; c++) e->rec_out[c] = L->rec[c];
+        e->rec_raw = L->raw;
         y264_note_emit(e, L->disp);
         if (e->recon_cb) {
             yah264_picture_t rp;
@@ -13844,7 +13856,7 @@ struct stair_burst {
  * picture: a burst holds at most 8 B pictures and each is cut into
  * param.slices of them. */
     struct { size_t off, len; int ref_idc, first, disp; } stash_item[8 * Y264_SLICES_MAX];
-    struct { pixel *pl[3]; int disp; } replay[9];
+    struct { pixel *pl[3]; int disp, raw; } replay[9];
     int      nreplay;
     int      anchor_out_rec;        /* anchor replay event recorded */
     int      anchor_billed;         /* the drain split: this burst's ANCHOR
@@ -14741,12 +14753,13 @@ static int stair_row_ready(void *ctx, int mby)
  * order. All replays FIRE at stair_drain, on the API thread -- never from the
  * chain, which may be running on the driver (v3). Buffers recorded here must
  * stay untouched until the drain (leaf pinning / DPB residency). */
-static void stair_record_replay(struct stair_burst *B, pixel *const pl[3], int disp)
+static void stair_record_replay(struct stair_burst *B, pixel *const pl[3], int disp, int raw)
 {
     if (B->nreplay >= (int)(sizeof B->replay / sizeof B->replay[0]))
         return;                             /* can't happen: anchor + <= 7 B's + 1 */
     for (int c = 0; c < 3; c++) B->replay[B->nreplay].pl[c] = pl[c];
     B->replay[B->nreplay].disp = disp;
+    B->replay[B->nreplay].raw = raw;
     B->nreplay++;
 }
 
@@ -14758,7 +14771,7 @@ static void stair_record_anchor_out(struct stair_burst *B)
     if (B->anchor_out_rec)
         return;
     B->anchor_out_rec = 1;
-    stair_record_replay(B, B->f.rec, B->disp);
+    stair_record_replay(B, B->f.rec, B->disp, 0);
 }
 
 /* Stash one coded B's RBSP until the drain appends it (after the anchor NAL). */
@@ -14938,6 +14951,7 @@ static int stair_drain(yah264_encoder_t *e, size_t *off)
     B->stash_len = 0;
     for (int k = 0; k < B->nreplay; k++) {
         for (int c = 0; c < 3; c++) e->rec_out[c] = B->replay[k].pl[c];
+        e->rec_raw = B->replay[k].raw;
         y264_note_emit(e, B->replay[k].disp);
         if (e->recon_cb) {
             yah264_picture_t rp;
@@ -15175,6 +15189,7 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     fw.dauto_temporal = B->dauto_temporal;
     build_slice_prep(e, 2, 0, is_ref, B->bplane[m], L->g.rbsp, e->rbsp_cap, &fw,
                      &L->bs, &L->f, &L->fqp, &L->dblk, &L->hdr);
+    L->raw = recon_raw(e, is_ref);
     e->cur_bseed = -1;
     if (!fpipe_hpel_private(e, &L->f))
         return 0;
@@ -15253,7 +15268,7 @@ static int stair_emit_stash(yah264_encoder_t *e, struct stair_burst *B,
     STPROF(B, TP_BORDERS, extend_borders(e, e->rec));
     if (stair_stash_picture(B, is_ref ? 2 : 0, e->rbsp, &sm, e->cur_disp) < 0)
         return -1;
-    stair_record_replay(B, e->rec, e->cur_disp);
+    stair_record_replay(B, e->rec, e->cur_disp, recon_raw(e, is_ref));
     return 0;
 }
 
@@ -15386,7 +15401,7 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
     y264_me_set_hpel((const y264_hpel_ref_t *)f->hpel_ctx, f->hpel_n, f->hpel_stride);
     y264_emit_job_t *job;
     STPROF(B, TP_ANALYZE, job = y264_frame_analyze(f));
-    if (L->dblk)
+    if (L->dblk && !L->raw)
         STPROF(B, TP_DEBLOCK, y264_deblock_frame(f));
     /* Recon replay, coding order (recorded here; FIRED at the drain, on the
  * API thread). The FIRST B of a burst always list-1-references the anchor,
@@ -15395,7 +15410,7 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
     if (stair_refb_join(e, B) < 0)          /* v5: its NAL precedes this leaf's */
         return -1;
     stair_record_anchor_out(B);
-    stair_record_replay(B, f->rec, L->disp);
+    stair_record_replay(B, f->rec, L->disp, L->raw);
     g_ew_site = 9;
     if (stair_bemit_drain(e, B) < 0)        /* previous B's NAL, coding order */
         return -1;
@@ -15502,7 +15517,7 @@ static int stair_refb_join(yah264_encoder_t *e, struct stair_burst *B)
     stair_record_anchor_out(B);
     if (stair_stash_picture(B, 2, L->g.rbsp, &L->sm, L->disp) < 0)
         return -1;
-    stair_record_replay(B, L->f.rec, L->disp);
+    stair_record_replay(B, L->f.rec, L->disp, L->raw);
     return 0;
 }
 
@@ -15566,7 +15581,7 @@ static int stair_run_pair(yah264_encoder_t *e, struct stair_burst *B,
             { slice_overflow_warn(); return -1; }                  /* CAVLC overflow: mirrors serial ret 0 */
         if (stair_stash_picture(B, 0, L->g.rbsp, &L->sm, L->disp) < 0)
             return -1;
-        stair_record_replay(B, L->f.rec, L->disp);
+        stair_record_replay(B, L->f.rec, L->disp, L->raw);
     }
     return 0;
 }
@@ -17619,7 +17634,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
 int yah264_encoder_get_recon(yah264_encoder_t *e, yah264_picture_t *pic)
 {
     if (e && e->hw) return -1;
-    if (!e || !pic || e->frame_count == 0)
+    if (!e || !pic || e->frame_count == 0 || e->rec_raw)
         return -1;
     pic->csp = e->param.csp;
     pic->width = e->width;
