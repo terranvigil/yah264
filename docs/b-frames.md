@@ -49,14 +49,18 @@ At `--subme 8` and below, a B macroblock goes through these steps:
 4. **SATD phase.** The direct, L0, L1 and Bi 16x16 predictions are ranked by
    SATD plus vector rate. Modes within `best * 17/16 + 1`, or 18/16 with
    psy-rd, go to full RD, usually two to four RD trials. Bi and uni both stay
-   in when they're close.
+   in when they're close. At `--subme 6` and below (fast and faster presets)
+   the ranking adds the mode's type bits and only the cheapest is encoded,
+   once, with RDOQ. Its RD cost is then compared with skip's.
 5. **Mid-tournament skip exit** (`Y264_B_SKIP_EXIT=1`). After the 16x16 RD
    trials, a non-reference B commits skip when skip still has the best cost
    and direct's SATD is within 33/32 of the best searched 16x16.
 6. **B_8x8**, behind the quadrant gate below.
 7. **Intra screen.** Intra gets an RD trial only when I_16x16 SATD is under
    0.75x the best inter SATD.
-8. **Commit.** The winner is re-encoded with RDOQ (`--trellis 1`).
+8. **Commit.** The winner is re-encoded with RDOQ (`--trellis 1`). At
+   `--subme 6` and below every encode above already ran RDOQ, so there's no
+   second one.
 
 `--subme 9` and up skip these gates, screens and exits. Every 16x16 mode gets
 RD, and 16x8 and 8x16 are searched.

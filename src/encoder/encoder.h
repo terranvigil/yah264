@@ -581,7 +581,8 @@ struct yah264_encoder {
     int      bseedb_bytes;
     int      mbtree_on;
     int      mbtree_apply;      /* mbtree_off is valid for the frame being emitted */
-    int      mbtree_skip;       /* Y264_MBTREE_OFF probe: compute/apply skipped */
+    int      mbtree_skip;       /* no propagation: compute/apply skipped */
+    int      mbtree_rate;       /* CRF and ABR run the model fitted for mb-tree */
     int8_t  *mbtree_off;
     /* Per-MB lowres ANCHOR-leg MV (quarter-pel), stashed at pop for the P ME seed;
  * lr_seed_valid marks it populated for the frame about to be coded. */

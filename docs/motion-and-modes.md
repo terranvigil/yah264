@@ -20,8 +20,8 @@ thread unless noted.
 Each search scores a batch of seeds and starts from the best: zero, the
 median predictor, the spatial neighbors' vectors and, for hex, the
 lookahead's lowres motion field when the lookahead runs. Hex is the search at
-medium and faster, or with `--me hex`. superfast, ultrafast and
-`--rc-lookahead 0` run no lookahead, so hex there starts without that field.
+medium and faster, or with `--me hex`. `--rc-lookahead 0` runs no
+lookahead, so hex there starts without that field.
 
 Below `--subme 8`, hex iterates to convergence and a terminal 8-point square
 catches minima diagonally off a vertex. The hex-parity features are on exactly
@@ -95,10 +95,13 @@ At `--subme 8` and below, a P macroblock goes through these steps:
    keeps its rectangles. Blocks mb-tree marks important always keep them.
 6. **SATD picks the shape.** RD scores the SATD winner and, as insurance
    against over-splitting at low rates, the 16x16. That's one or two RD
-   encodes instead of four.
+   encodes instead of four. At `--subme 6` and below (fast and faster
+   presets) the intra screen comes first. When it refuses intra, the SATD
+   winner is encoded once, with RDOQ, and its RD cost is compared with skip's.
+   The 16x16 isn't tried.
 7. **Intra screen.** I_16x16 modes are scored by SATD without a transform.
-   Intra gets an RD trial only under 1.5x the inter winner's SATD, or 0.75x
-   on B macroblocks.
+   Intra gets an RD trial only under 1.5x the inter winner's SATD (1x at
+   `--subme 6` and below), or 0.75x on B macroblocks.
 
 With [`--weightp`](options.md), a slice can hold a plain copy of reference 0
 for letterbox bars. At any `--subme`, a macroblock that reaches into the bars
@@ -187,7 +190,7 @@ each row on its own:
 | A 9/8 intra admission margin | no quality gain: it reads neutral against 1.5x (median 0.00%, worst sintel +0.29%). Whether its speed is worth taking is open |
 | Decimate head weight 2 | +1.09% mean, sintel +9.6%: lets an adjacent nonzero pair be dropped |
 | Decimate threshold 4 with the shipped table, or thresholds 6/4 | +0.92% mean at 4, sintel +9.1%. RDOQ already drops marginal coefficients, so 6/4 over-decimates |
-| A top-1 SATD gate between 16x16 Bi and uni | bus loses. Co-clustered modes need to both reach RD |
+| A top-1 SATD gate between 16x16 Bi and uni at medium | bus loses. Co-clustered modes need to both reach RD. `--subme 6` and below take it for speed |
 
 ## Open questions
 

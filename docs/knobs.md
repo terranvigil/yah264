@@ -114,7 +114,7 @@ The three tiers mean this:
 | `Y264_LA_STAT` | ? | src/encoder/encoder.c:6497 |
 | `Y264_LRSUB_CENSUS` | 0 | src/encoder/encoder.c:7473 |
 | `Y264_LRSUB_PROBE` | 0 | src/encoder/encoder.c:7532 |
-| `Y264_MBTREE_OFF` | ? | src/encoder/encoder.c:6045 |
+| `Y264_MBTREE_OFF` | = param | src/encoder/encoder.c:6045 |
 | `Y264_MBTREE_STRENGTH` | = 5*(1-qcomp)*0.7, 1.4 at qcomp 0.6 (fallback path 2.0) | src/encoder/encoder.c:8762 |
 | `Y264_MBT_DEPFLOOR` | = param | src/encoder/encoder.c:4976 |
 | `Y264_MBT_MISSWHY` | 0 | src/encoder/encoder.c:8665 |

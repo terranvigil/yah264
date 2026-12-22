@@ -1532,8 +1532,9 @@ static void usage(const char *argv0)
         "  --sync-lookahead N frames of input buffered so the lookahead runs on\n"
         "                     its own thread ahead of the encode. Costs exactly N\n"
         "                     frames of latency and never changes a bit. Default\n"
-        "                     auto = bframes+1 once the wavefront pool is wide\n"
-        "                     enough to run a chain against, else 0. N=0 disables\n"
+        "                     auto = bframes+1 (1 at superfast, 2 at ultrafast)\n"
+        "                     once the wavefront pool is wide enough to run a\n"
+        "                     chain against, else 0. N=0 disables\n"
         "                     (also set by --tune zerolatency)\n"
         "  --b-adapt N        adaptive B placement, 0 = fixed cadence (default 1)\n"
         "  --b-bias N         lean the adaptive B placement toward more B frames\n"
@@ -1576,10 +1577,11 @@ static void usage(const char *argv0)
         "  -A, --partitions LIST  which partition shapes the mode decision may try,\n"
         "                     comma-separated: p8x8, p4x4, b8x8, i8x8, i4x4, plus\n"
         "                     none and all. Default follows --preset (medium =\n"
-        "                     p8x8,b8x8,i8x8,i4x4, but i8x8,i4x4 under rate control\n"
-        "                     from a longer side of 1920; slow and above = all). p4x4\n"
-        "                     needs p8x8 and i8x8 needs --transform-8x8; either\n"
-        "                     missing is an error, not a silent drop.\n"
+        "                     p8x8,b8x8,i8x8,i4x4; medium and faster drop p8x8 and\n"
+        "                     b8x8 under rate control from a longer side of 1920;\n"
+        "                     slow and above = all). p4x4 needs p8x8 and i8x8 needs\n"
+        "                     --transform-8x8; either missing is an error, not a\n"
+        "                     silent drop.\n"
         "  --p-part-gate N    refuse the P 16x8, 8x16 and 8x8 searches when the\n"
         "                     16x16 result already costs under N lambda and the\n"
         "                     neighbourhood is homogeneous (default 400, 0 = off,\n"
@@ -1587,9 +1589,9 @@ static void usage(const char *argv0)
         "  --lr-settle N      end the lookahead's lowres block search at its own\n"
         "                     predictor when that already leaves under N of SAD\n"
         "                     per lowres pixel (default from --preset: 1 at faster\n"
-        "                     and below, else 0 = off; medium under rate control\n"
-        "                     takes 2 from a longer side of 3840). Reaches both\n"
-        "                     the lookahead's field and the mb-tree walk.\n"
+        "                     and below, else 0 = off; medium and fast under rate\n"
+        "                     control take 2 from a longer side of 3840). Reaches\n"
+        "                     both the lookahead's field and the mb-tree walk.\n"
         "  --lr-subgate N     skip the lowres subpel refine when the whole-pel\n"
         "                     winner is under N of SATD per lowres pixel\n"
         "                     (default 0 = off).\n"
@@ -1610,11 +1612,12 @@ static void usage(const char *argv0)
         "                     B slices, 2 also reference B's a propagation guard\n"
         "                     admits, 3 and 4 the same two with the bound read as\n"
         "                     an absolute distortion. Default 0, but 2 at medium\n"
-        "                     under rate control from a longer side of 1920.\n"
-        "                     Inert at --subme 9+.\n"
+        "                     and faster under rate control from a longer side of\n"
+        "                     1920. Inert at --subme 9+.\n"
         "  --rd-surv-rank N   RD at most N candidates per set in the B tournament,\n"
         "                     ranked by their screening cost (0 = off, the\n"
         "                     default: RD everything the score threshold admits).\n"
+        "                     No effect at --subme 6 and below.\n"
         "  --subpel N         refinement PATTERN, no x264 equivalent: 0 square,\n"   /* x264-ok */
         "                     1 diamond, 2 capped diamond (default from --preset;\n"
         "                     medium = 2). Set by the preset separately from --subme.\n"
@@ -1637,6 +1640,8 @@ static void usage(const char *argv0)
         "                     refused -- AQ off is --aq-strength 0 here.\n"
         "  --no-mbtree        skip mb-tree propagation entirely (x264's own policy\n"   /* x264-ok */
         "                     at constant QP, where it is already the default here)\n"
+        "  --mbtree           run mb-tree at a preset that turns it off (superfast\n"
+        "                     and ultrafast)\n"
         "  --no-dct-decimate  never drop a block of marginal coefficients\n"
         "  --no-fast-pskip    no cheap P_Skip pre-test; every P macroblock takes\n"
         "                     the full analysis path (slower, and it moves bits)\n"
@@ -1649,13 +1654,14 @@ static void usage(const char *argv0)
         "  --cplxblur F       2-PASS ONLY: the allocator's complexity blur\n"
         "                     (default 20; a gaussian of sigma F/2 frames).\n"
         "                     --qblur is accepted and ignored\n"
-        "  --abr-model M      ABR allocation without mb-tree (--bframes 0\n"
-        "                     --rc-lookahead 0): default or rf. With mb-tree\n"
-        "                     both use the rate-factor ledger.\n"
+        "  --abr-model M      ABR allocation with neither mb-tree nor B frames\n"
+        "                     (ultrafast, or --bframes 0 --rc-lookahead 0): default\n"
+        "                     or rf. Elsewhere both use the rate-factor ledger.\n"
         "  (--subme/--subpel override the preset; --merange, --qcomp, --aq-mode,\n"
-        "   the --no-* switches above, the ratio pair, --cplxblur and the\n"
-        "   deadzone pair reach the encoder through the Y264_* variable they were\n"
-        "   promoted from, which still wins if it is set in the environment.)\n"
+        "   --no-dct-decimate, --no-fast-pskip, --no-asm, the ratio pair,\n"
+        "   --cplxblur and the deadzone pair reach the encoder through the Y264_*\n"
+        "   variable they were promoted from, which still wins if it is set in the\n"
+        "   environment.)\n"
         "  --cabac / --cavlc  entropy coder (default CABAC)\n"
         "  -r, --ref N        reference frames (default from --preset, medium = 3;\n"
         "                     2 at medium under rate control from a longer side\n"
@@ -4131,9 +4137,10 @@ static uint64_t y264_mem_budget(void)
 }
 
 /* What one GOP worker's encoder holds at its peak, as a fixed part plus a
- * number of frame-sized buffers: the lookahead ring (--rc-lookahead frames),
- * the reference and half-pel planes, mb-tree's per-block arrays and the
- * per-frame decision records. Fitted to peak footprint less the input store,
+ * number of frame-sized buffers: the lookahead ring (--rc-lookahead frames, or
+ * a B run and its anchors when a window is on and shorter), the reference and
+ * half-pel planes, mb-tree's per-block arrays and the per-frame decision
+ * records. Fitted to peak footprint less the input store,
  * release build: sixteen 1920x818 workers at one frame thread hold 0.50 GiB
  * each and twelve 2160p ones 1.43; one worker with four or more frame threads
  * holds 0.86 GiB at 1080p and 2.96 at 2160p (the wavefront keeps more frames
@@ -5535,10 +5542,13 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
     }
 
     int wfcap = g_api->frame_thread_cap(W, H);
+    int brun = param->bframes > 7 ? 7 : param->bframes;     /* the encoder's clamp */
     gop_plan_in_t pin = {
         .n_gops = n_gops, .n = n, .gstart_known = gstart_known, .wfcap = wfcap,
         .early = early, .store_cap = store_cap, .seek_rd = job.seek_rd, .keyint = keyint,
-        .la = param->rc.lookahead, .gstart = gstart, .per_frame = per_frame,
+        .la = brun > 0 && param->rc.lookahead > 0 && param->rc.lookahead < brun + 2
+                  ? brun + 2 : param->rc.lookahead,
+        .gstart = gstart, .per_frame = per_frame,
         .mem_budget = y264_mem_budget(),
     };
     gop_plan_t pl;
@@ -6472,6 +6482,7 @@ static int cli_main(int argc, char **argv)
     int b_preme_skip = -1, p_part_gate = -1, rd_surv_rank = -1;   /* -1 = unset -> the preset's */
     int lr_settle = -1, lr_subgate = -1, mbt_depfloor = -1;       /* same convention */
     int b_intra_band = -1, b8_band = -1;                          /* same convention */
+    int no_mbtree = -1;                             /* same convention */
     int cabac = -1;                                 /* -1 = unset -> CABAC (the reference encoder's medium default) */
     int transform8x8 = -1;                          /* -1 = unset -> on (the reference encoder's medium default) */
     int no_sei = 0;                                 /* --no-sei suppresses the settings SEI */
@@ -7072,7 +7083,9 @@ static int cli_main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(argv[i], "--no-mbtree"))
-            opt_env("Y264_MBTREE_OFF", argv[i], "", "1");
+            no_mbtree = 1;
+        else if (!strcmp(argv[i], "--mbtree"))
+            no_mbtree = 0;
         else if (!strcmp(argv[i], "--no-dct-decimate"))
             opt_env("Y264_DCTDEC", argv[i], "", "0");
         else if (!strcmp(argv[i], "--no-fast-pskip"))
@@ -7502,6 +7515,7 @@ static int cli_main(int argc, char **argv)
     /* Explicit CLI tool flags override the preset (all default to -1 = unset). */
     if (cabac >= 0) param.cabac = cabac;
     if (transform8x8 >= 0) param.transform8x8 = transform8x8;
+    if (no_mbtree >= 0) param.no_mbtree = no_mbtree;
     /* Overrides the preset regardless of where it sits on the line, like every
  * other tool flag here. The derived default is left alone when it is not
  * given, so a preset keeps searching exactly what it searched before. */

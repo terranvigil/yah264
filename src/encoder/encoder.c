@@ -170,15 +170,16 @@ static _Thread_local int s_la_chain_tls;    /* set for the la thread only */
  * - slot reuse at pad: step s-la_cap (the recycled slot's own analysis
  * is the only chain read of en->plane; la_cap is the ring's rotation
  * period, la_ring + Y264_LA_BUF's extra capacity);
- * - pop (flags, stash_lr_seed, the lr-reuse copy): step pop+bframes+2,
+ * - pop (flags, stash_lr_seed, the lr-reuse copy): step pop+bframes+1,
  * the popped entry's last chain writer (its future anchor's finalize
- * fills the B pair legs at most bframes+1 pushes after it, +1 margin);
+ * fills the B pair legs at most bframes+1 pushes after it);
  * - compute_mbtree's window walk (reads typed/legs up to the newest push
  * the WINDOW is capped to -- la_depth-2 entries past the anchor, exactly
  * as the serial order does; Y264_LA_BUF's extra buffered entries sit
  * further back in the ring and are never read by this walk, which is
  * what lets the chain run ahead of it):
  * the capped chain, not the full one when Y264_LA_BUF > 0;
+ * - the ABR opening fit and the HRD key search: the same capped wait;
  * - flush / close: full drain, then the tail finalizes run consumer-side
  * with the chain idle (identical order).
  * Every value is computed from identical inputs in identical order -- only
@@ -261,7 +262,6 @@ struct mbt_pre {
 };
 static void mbt_pre_main(void *arg);
 static void la_th_wait_step(yah264_encoder_t *e, long need);
-static void la_th_wait_mbtree(yah264_encoder_t *e);
 
 /* Y264_MBT_BREF: reference B frames as propagation TARGETS with their own
  * offset field, and mb-tree offsets applied to them. Without it no B frame
@@ -3799,6 +3799,7 @@ static void hrd_profile(yah264_encoder_t *e)
     double kic = 0.0, cic = 0.0;
     if (!RCR_PLAY(e)) {
         int at;
+        la_th_wait_window(e);
         d = hrd_next_key(e, &at);
         /* a key already popped keeps its scaled price: the pictures it
          * releases are the last chance to leave it room */
@@ -4376,8 +4377,29 @@ static int la_depth_for(const yah264_param_t *param)
     return d;
 }
 
+static int brun(int bframes);
+
+/* the ring at a lead of 0: the window, or a whole B run, its anchor and one
+ * more when that is longer, so every B's legs exist before it is popped and
+ * no lead decides whether it gets them */
+static int la_ring_for(const yah264_param_t *param, int la_depth)
+{
+    if (la_depth <= 0)
+        return 0;
+    int bf = brun(param->bframes);
+    return bf > 0 && la_depth < bf + 2 ? bf + 2 : la_depth;
+}
+
+/* the chain step, counted from a popped entry's own, after which nothing
+ * writes it: its anchor's finalize fills the B pair legs */
+static int la_tail_for(const yah264_param_t *param)
+{
+    return brun(param->bframes) + 1;
+}
+
 /* How many frames of lead the decoupled lookahead gets: param.sync_lookahead
- * resolved (auto = bframes+1, forced to 0 where a lookahead thread cannot pay).
+ * resolved (auto = bframes+1, or what a short window needs, forced to 0 where a
+ * lookahead thread cannot pay).
  *
  * Our "cannot pay" test is just "there is no pool to run a chain against".
  * It was very nearly the wavefront's knee instead -- the theory being that
@@ -4423,23 +4445,12 @@ static int la_lead_for(const yah264_param_t *param, int la_depth)
         return param->sync_lookahead;
     if (wf_width_for(param) < LA_POOL_MIN)      /* auto: no pool, no thread to feed */
         return 0;
-    int bf = param->bframes;                    /* as open will clamp it */
-    if (bf < 0) bf = 0;
-    if (bf > 7) bf = 7;
-    return bf + 1;                              /* one mini-GOP plus one */
-}
-
-/* the ring at a lead of 0: the window, or a whole B run, its anchor and one
- * more when that is longer, so every B's legs exist before it is popped and
- * no lead decides whether it gets them */
-static int la_ring_for(const yah264_param_t *param, int la_depth)
-{
-    if (la_depth <= 0)
-        return 0;
-    int bf = param->bframes;                    /* as open will clamp it */
-    if (bf < 0) bf = 0;
-    if (bf > 7) bf = 7;
-    return bf > 0 && la_depth < bf + 2 ? bf + 2 : la_depth;
+    int bf = brun(param->bframes);
+    if (la_depth >= bf + 3)
+        return bf + 1;                          /* one mini-GOP plus one */
+    /* a short window: one step past what the thread needs */
+    int lead = la_tail_for(param) + 2 - la_ring_for(param, la_depth);
+    return lead > 1 ? lead : 1;
 }
 
 /* Public: the frames of input latency these parameters add, i.e. the resolved
@@ -4527,10 +4538,12 @@ static int hw_scenecut_probe(yah264_encoder_t *e, const yah264_picture_t *pic);
 static void hw_scenecut_free(yah264_encoder_t *e);
 static void warm_lr_statics(void);
 
-/* Size-gated effort at the medium tier, applied by yah264_param_size_defaults
- * in yah264.h. At 2160p the medium tier holds a quality margin over the
- * reference at matched size (VMAF-NEG +0.5 to +2.2 on the tier S and tier M
- * cells) and spends 1.3x its instructions. On pictures whose longer side is
+/* Size-gated effort at subme 7 and below, applied by yah264_param_size_defaults
+ * in yah264.h. The figures here are medium's.
+ *
+ * At 2160p the medium tier holds a quality margin over the reference at
+ * matched size (VMAF-NEG +0.5 to +2.2 on the tier S and tier M cells) and
+ * spends 1.3x its instructions. On pictures whose longer side is
  * 3840 or more this trades effort the cells do not need: two
  * references instead of three, no 8x8 inter sub-partitions, the B
  * pre-search skip at 2 and the lowres settle exit at 2. psy-RD stays on: it
@@ -6267,11 +6280,15 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             e->la_buf = Y264_LA_CAP_MAX - e->la_ring;
         e->la_cap = e->la_ring + e->la_buf;
         e->mbtree_on = (e->param.bframes > 0) || e->la_depth > 0;
+        { const char *v = y264_env("Y264_MBTREE_OFF");
+          e->mbtree_skip = v ? atoi(v) != 0 : e->param.no_mbtree != 0; }
+        /* fitted for mb-tree, and kept without it when there are B frames */
+        e->mbtree_rate = e->param.bframes > 0 || (e->mbtree_on && !e->mbtree_skip);
         e->abr_rf2 = 0;
         if (e->abr_on) {
-            if (!e->mbtree_on) {
+            if (!e->mbtree_rate) {
                 if (!e->tp_pass)    /* a VBV pass 1 runs as ABR, not by request */
-                    fprintf(stderr, "yah264: the rate-factor ABR model needs mb-tree (bframes > 0); using the per-frame model\n");
+                    fprintf(stderr, "yah264: the rate-factor ABR model needs mb-tree or B frames; using the per-frame model\n");
             } else {
                 e->abr_rf2 = 1;          /* the ledger opens at the first decide */
             }
@@ -6284,19 +6301,9 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
          * rather than the base coder, so a CQP user would be paying for the
          * bad offset field with no way to ask for what they wanted. */
 
-        /* Y264_MBTREE_OFF=1: measurement probe -- the CQP policy
- * (mb-tree off) applied here, at every RC mode. Skips the per-anchor
- * compute_mbtree walk and the per-MB offset apply; the chain (legs,
- * typing, seeds) and the mbtree_on allocations stay, because the
- * lookahead ME reads lr_subpel whatever mbtree does. Changes bits
- * wherever mbtree ran; exists to price the driver-side mbtree wall
- * share. DEFAULT OFF. */
-        { const char *v = y264_env("Y264_MBTREE_OFF");
-          e->mbtree_skip = v && atoi(v); }
-        /* CQP turns mb-tree off via mbtree_skip, NOT mbtree_on: clearing
+        /* mb-tree goes off via mbtree_skip, NOT mbtree_on: clearing
          * mbtree_on frees lowres_tmp, which the lookahead ME dereferences
-         * whatever mb-tree does (see the comment just above, and
-         * build_lr_subpel). */
+         * whatever mb-tree does (see build_lr_subpel). */
         if (e->param.rc.method == YAH264_RC_CQP) e->mbtree_skip = 1;
         if (e->mbtree_on) {
             e->mbtree_off = malloc(nmb);
@@ -6696,12 +6703,11 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * (e->la_buf > 0, so --sync-lookahead 0 runs threadless, and a chain with
  * zero lead measured a wash here from the day it landed); a pool of >=
  * LA_POOL_MIN workers (below that there is no pool for the wavefront
- * either, so nothing to run ahead of); and
- * la_depth >= bframes+3 so every
+ * either, so nothing to run ahead of); and a ring long enough that every
  * popped entry's chain writers are strictly older than the newest push. On
  * any failure fall back silently to the in-line chain (byte-identical
  * either way). */
-    if (e->la_buf > 0 && e->la_depth >= e->bframes + 3 &&
+    if (e->la_buf > 0 && e->la_cap > la_tail_for(&e->param) + 1 &&
         e->pool && ntp_pool_nthreads(e->pool) >= LA_POOL_MIN) {
         struct la_thread *lt = calloc(1, sizeof *lt);
         if (lt) {
@@ -6757,7 +6763,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * returns at its first line when there is no la thread, so without one the
  * thread would only be a cond-var round trip per anchor -- which is the
  * whole cost the warm would otherwise add at --threads 1. */
-    if (e->la_th_on && e->la_depth > 1 && e->mbtree_on) {
+    if (e->la_th_on && e->la_depth >= e->bframes + 3 && e->mbtree_on && !e->mbtree_skip) {
         struct mbt_pre *mp = calloc(1, sizeof *mp);
         if (mp) {
             pthread_mutex_init(&mp->mx, NULL);
@@ -6807,7 +6813,7 @@ static void write_settings_sei(yah264_encoder_t *e, y264_bs_t *bs)
         "aq=%.2f mbtree=%d keyint=%d %s",
         yah264_version(), p->cabac, p->ref, p->bframes, p->transform8x8,
         p->subme > 0 ? p->subme : 10, e->aq_strength,
-        p->rc.lookahead > 0 ? 1 : 0, p->keyint, rc);
+        e->mbtree_on && !e->mbtree_skip, p->keyint, rc);
     if (slen < 0) slen = 0;
     if (slen > (int)sizeof s - 1) slen = (int)sizeof s - 1;
 
@@ -10178,14 +10184,14 @@ static void mbt_warm_window(yah264_encoder_t *e, int head, int navail,
  * ring capacity Y264_LA_BUF adds. Warming only what the walk can already
  * see finds every memo valid and computes NOTHING.
  *
- * Past the cap there is no la_th_wait_mbtree to lean on, so the legality
+ * Past the cap there is no la_th_wait_window to lean on, so the legality
  * of reading `typed` has to be established here: entry at offset k is
  * typed once chain step pop_seq+k+2 completes (the same numbering
- * la_th_wait_mbtree derives its bound from), so an acquire load of the
+ * la_th_wait_window derives its bound from), so an acquire load of the
  * chain's progress bounds the scan. No waiting -- a chain that has not got
  * there yet just means a shorter warm this pass. */
     /* THE BOUND, and why it carries a margin. Entry at offset o is typed by
- * chain step pop_seq+o+2 (la_th_wait_mbtree derives its own bound from the
+ * chain step pop_seq+o+2 (la_th_wait_window derives its own bound from the
  * same numbering), so done >= D makes offsets up to D-pop_seq-2 typed. The
  * driver may read exactly that far because it reads only the struct's type
  * fields. This warm holds ENTRY POINTERS across a parallel_for that runs
@@ -10200,7 +10206,7 @@ static void mbt_warm_window(yah264_encoder_t *e, int head, int navail,
     /* WAIT, DO NOT BOUND. Reading the chain's progress counter and scanning as
  * far as that allows is sound on paper -- entry at
  * offset o is typed by step pop_seq+o+2, the same numbering
- * la_th_wait_mbtree derives its bound from -- and TSan still catches it on
+ * la_th_wait_window derives its bound from -- and TSan still catches it on
  * sintel 300f, twice, on la_finalize's write of is_anchor/typed against
  * this thread's read of them. Reading a progress counter and then reading
  * what it licenses is a different thing from waiting for the step: the
@@ -10445,7 +10451,7 @@ static void mbt_pre_main(void *arg)
  * key worker-agnostic; a residual collision needs two anchors with
  * identical poc AND byte-identical lowres planes, and the mandatory
  * identity gate is the backstop for that.
- * - a replay MISS must take the untouched path: full la_th_wait_mbtree,
+ * - a replay MISS must take the untouched path: full la_th_wait_window,
  * then compute. Skipping the wait in play mode unconditionally lets a
  * miss walk possibly-untyped entries.
  * - a replay HIT must reproduce compute_mbtree's side effect: the
@@ -12382,9 +12388,11 @@ static void la_th_wait_all(yah264_encoder_t *e)
         la_th_wait(e, e->la_th->pushed);
 }
 
-/* The exact wait the mb-tree window walk needs -- NOT the whole chain.
+/* The exact wait a reader of the window needs -- NOT the whole chain.
  *
- * Both walks (compute_mbtree_wholebuf and la_chain_prop) are capped at la_depth-2
+ * The ABR opening fit reads the lowres costs of la_depth-1 entries past the
+ * popped one, and the HRD key search the types of la_depth-2. Both mb-tree
+ * walks (compute_mbtree_wholebuf and la_chain_prop) are capped at la_depth-2
  * entries past the popped anchor and break at the first `!typed`, so the last
  * entry either can read is k+la_depth-2 for the anchor k just popped. Step
  * numbering is 1-based (la_th_enqueue writes q[pushed+1] then bumps), so entry
@@ -12405,7 +12413,7 @@ static void la_th_wait_all(yah264_encoder_t *e)
  * anchor, so buffering buys negative lead. With the cap, BUF=k lets the
  * chain lag the driver by k steps, which is the lead --sync-lookahead
  * exists to give. */
-static void la_th_wait_mbtree(yah264_encoder_t *e)
+void la_th_wait_window(yah264_encoder_t *e)
 {
     if (e->la_th)
         la_th_wait(e, e->la_th->pop_seq + e->la_depth - 1);
@@ -12727,7 +12735,8 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
     int bound = vbv_bounded_now(e) && forced_qp(e) < 0;
     int floored = bound && e->hrd_on;
     if (floored) {
-        long age = e->la_depth > 0 ? e->la_depth : 40;
+        /* a shorter window ends before the next P, so every P floor would expire */
+        long age = e->la_depth > e->bframes ? e->la_depth : 40;
         for (int t = 0; t < 3; t++)
             if (type == 0 || is_idr || e->cur_open_key || e->cur_disp - e->hrd_qfloor_at[t] > age)
                 e->hrd_qfloor[t] = -1;
@@ -17043,15 +17052,11 @@ static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t 
         struct la_entry *en = &e->la[e->la_head];
         e->la_head = (e->la_head + 1) % e->la_cap;
         e->la_n--;
-        /* The popped entry's last chain writer is its future anchor's
- * finalize (B pair legs), at most bframes+1 pushes after its own
- * (+1 margin); its typed/is_cut/is_anchor landed even earlier. The
- * engage gate (la_depth >= bframes+3) makes this strictly older than
- * the newest push, so B arrivals never block on the chain's head;
- * la_cap >= la_depth keeps that true with Y264_LA_BUF engaged too. */
+        /* The engage gate makes this step strictly older than the newest
+ * push, so B arrivals never block on the chain's head. */
         if (e->la_th) {
             e->la_th->pop_seq++;
-            TPROF(TP_LAWAIT, la_th_wait(e, e->la_th->pop_seq + e->bframes + 2));
+            TPROF(TP_LAWAIT, la_th_wait(e, e->la_th->pop_seq + la_tail_for(&e->param)));
         }
         if (!en->typed)
             la_finalize(e, en, NULL);
@@ -17428,7 +17433,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * untouched wait-then-compute path. */
             if (!RCR_PLAY(e)) {
                 if (!mbt_oracle_prepare(e))
-                    TPROF(TP_MBTWAIT, la_th_wait_mbtree(e));
+                    TPROF(TP_MBTWAIT, la_th_wait_window(e));
                 TPROF(TP_MBTREE, mbt_resolve(e, src_planes));          /* lower QP where dependents lean on it */
                 mbt_warm_launch(e);   /* the next anchor's Phase A, during this burst */
             }
@@ -17531,7 +17536,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
     if (e->mbtree_on && !e->mbtree_skip && (e->nbuf > 0 || e->la_depth > 0)) {
         if (!RCR_PLAY(e)) {
             if (!mbt_oracle_prepare(e))  /* replay hit: the wait is not the driver's */
-                TPROF(TP_MBTWAIT, la_th_wait_mbtree(e));
+                TPROF(TP_MBTWAIT, la_th_wait_window(e));
             TPROF(TP_MBTREE, mbt_resolve(e, src_planes));
             mbt_warm_launch(e);
         }

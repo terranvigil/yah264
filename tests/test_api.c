@@ -272,6 +272,80 @@ int main(void)
     CHECK(encode_n(&p, 6, &bytes, &nals) == 0);
     CHECK(bytes > 0);
 
+    /* 2b. size defaults: subme 1 to 7 from a longer side of 1920, never over
+     * a value the caller chose, never above medium or at constant QP */
+    {
+        static const struct { const char *preset; int w, h, sized; } S[] = {
+            {"superfast", 1920, 1080, 1}, {"veryfast", 1080, 1920, 1}, {"fast", 1920, 1080, 1},
+            {"medium", 1920, 1080, 1}, {"fast", 1280, 720, 0}, {"slow", 1920, 1080, 0},
+        };
+        for (size_t i = 0; i < sizeof S / sizeof S[0]; i++) {
+            yah264_param_t s;
+            yah264_param_default(&s);
+            CHECK(yah264_param_apply_preset(&s, S[i].preset) == 0);
+            s.width = S[i].w; s.height = S[i].h; s.rc.method = YAH264_RC_CRF;
+            yah264_param_t sized = s, kept = s, cqp = s;
+            yah264_param_size_defaults(&sized);
+            CHECK((yah264_partitions_resolved(&sized) & YAH264_PART_P8X8) == (S[i].sized ? 0 : YAH264_PART_P8X8));
+            CHECK(sized.b_preme_skip == (S[i].sized ? 2 : 0));
+            kept.partitions = YAH264_PART_P8X8;
+            kept.explicit_set = YAH264_SET_B_PREME_SKIP;
+            yah264_param_size_defaults(&kept);
+            CHECK(kept.partitions == YAH264_PART_P8X8 && kept.b_preme_skip == 0);
+            cqp.rc.method = YAH264_RC_CQP;
+            yah264_param_size_defaults(&cqp);
+            CHECK(cqp.partitions == YAH264_PART_AUTO && cqp.b_preme_skip == 0);
+        }
+        /* from 3840 also lr_settle 0 -> 2, and medium's ref 3 -> 2: a ref of
+         * 3 at a faster preset is the caller's */
+        static const struct { const char *preset; int w, h, asked, ref, settle; } U[] = {
+            {"medium", 3840, 2160, 0, 2, 2}, {"fast", 3840, 2160, 0, 2, 2},
+            {"faster", 3840, 2160, 0, 2, 1}, {"superfast", 2160, 3840, 0, 1, 1},
+            {"slow", 3840, 2160, 0, 5, 0},   {"medium", 1920, 1080, 0, 3, 0},
+            {"fast", 3840, 2160, 3, 3, 2},   {"ultrafast", 3840, 2160, 3, 3, 1},
+        };
+        for (size_t i = 0; i < sizeof U / sizeof U[0]; i++) {
+            yah264_param_t s;
+            yah264_param_default(&s);
+            CHECK(yah264_param_apply_preset(&s, U[i].preset) == 0);
+            if (U[i].asked) s.ref = U[i].asked;
+            s.width = U[i].w; s.height = U[i].h; s.rc.method = YAH264_RC_CRF;
+            yah264_param_size_defaults(&s);
+            CHECK(s.ref == U[i].ref && s.lr_settle == U[i].settle);
+        }
+    }
+
+    /* 2c. the auto lead: bframes+1, or the least that runs a short window's
+     * thread ahead */
+    {
+        static const struct { int bframes, lookahead, lead; } L[] = {
+            {3, 40, 4}, {3, 6, 4}, {3, 5, 1}, {3, 1, 1}, {0, 3, 1}, {0, 1, 2}, {3, 0, 0},
+        };
+        for (size_t i = 0; i < sizeof L / sizeof L[0]; i++) {
+            yah264_param_t s;
+            yah264_param_default(&s);
+            s.width = 1280; s.height = 720; s.threads = 8;
+            s.bframes = L[i].bframes; s.rc.lookahead = L[i].lookahead;
+            CHECK(yah264_lookahead_delay(&s) == L[i].lead);
+        }
+    }
+
+    /* 2d. below veryfast a one-frame window and no mb-tree, and the next preset
+     * puts mb-tree back */
+    {
+        static const struct { const char *preset; int no_mbtree, lookahead, lead; } L[] = {
+            {"ultrafast", 1, 1, 2}, {"superfast", 1, 1, 1}, {"veryfast", 0, 10, 4},
+        };
+        yah264_param_t s;
+        yah264_param_default(&s);
+        s.width = 1280; s.height = 720; s.threads = 8;
+        for (size_t i = 0; i < sizeof L / sizeof L[0]; i++) {
+            CHECK(yah264_param_apply_preset(&s, L[i].preset) == 0);
+            CHECK(s.no_mbtree == L[i].no_mbtree && s.rc.lookahead == L[i].lookahead);
+            CHECK(yah264_lookahead_delay(&s) == L[i].lead);
+        }
+    }
+
     /* 3. an unknown preset is refused, the params untouched */
     yah264_param_t q = p;
     CHECK(yah264_param_apply_preset(&q, "no-such-preset") != 0);

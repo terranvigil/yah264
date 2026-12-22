@@ -204,8 +204,8 @@ typedef struct {
  *   scenecut        0 here = the default 40, its own aggressiveness. Its
  *                   --scenecut 0 = off. Off here: YAH264_SCENECUT_OFF.
  *
- *   sync_lookahead  inverted in BOTH directions. 0 here = auto (a lead of
- *                   bframes+1); its 0 = off. Negative here = off; its -1,
+ *   sync_lookahead  inverted in BOTH directions. 0 here = auto (see the
+ *                   field); its 0 = off. Negative here = off; its -1,
  *                   which is its auto value, = auto. Porting either value
  *                   gets you the other behaviour. Off here:
  *                   YAH264_SYNC_LOOKAHEAD_OFF.
@@ -291,8 +291,10 @@ typedef struct {
  * metadata calls are new. A struct built against an ABI 3 header has the old
  * size, so yah264_encoder_open() refuses it; every caller must recompile.
  *
- * 5 = the parameter struct grows: lag_threads is appended. */
-#define YAH264_ABI_VERSION         5
+ * 5 = the parameter struct grows: lag_threads is appended.
+ *
+ * 6 = the parameter struct grows: no_mbtree is appended. */
+#define YAH264_ABI_VERSION         6
 
 /* rc.method. CQP/CRF/ABR carry x264's values. 2PASS is ours; see above.   [x264-ok] */
 #define YAH264_RC_CQP              0
@@ -375,9 +377,11 @@ typedef struct {
  * its own thread. Costs exactly that many frames of
  * latency (encode returns no NAL for the first
  * sync_lookahead calls) and never changes a bit.
- * 0 = auto: bframes+1 (its own magnitude) once the
- * frame wavefront pool is wide enough to run a
- * lookahead chain against, else 0.
+ * 0 = auto: 0 unless the frame wavefront pool is wide
+ * enough to run a lookahead chain against, then
+ * bframes+1 (its own magnitude), or with a window under
+ * bframes+3 the least that keeps the thread ahead (1 at
+ * superfast, 2 at ultrafast).
  * OFF = YAH264_SYNC_LOOKAHEAD_OFF (any negative):
  * zero added latency, chain inline. NOT 0 -- this
  * is inverted against it in BOTH directions; see
@@ -467,7 +471,8 @@ typedef struct {
  * (0 = off) */
     int rd_surv_rank;       /* RD at most this many SATD survivors per B
  * candidate set, by rank (0 = off, RD every
- * candidate inside the score threshold) */
+ * candidate inside the score threshold). No effect
+ * at subme 6 and below */
     int lr_settle;          /* end the lowres block search at its predictor
  * when that leaves under this much SAD per lowres
  * pixel (0 = off; see explicit_set) */
@@ -872,7 +877,7 @@ typedef struct {
     int idr_pic_id_base;
 
     /* The fields among YAH264_SET_* that the caller chose on purpose. At
- * subme 7 under rate control, a few defaults follow the picture size
+ * subme 1 to 7 under rate control, a few defaults follow the picture size
  * (yah264_param_size_defaults below). A field whose bit is set keeps the
  * value given. 0 = none, so every size default applies. Start from
  * yah264_param_default(), or zero the struct, so the mask reads 0. */
@@ -885,6 +890,11 @@ typedef struct {
  * 1 acts as 2, the narrowest pool. 0 = the real width, the default, or 16
  * when threads and frame_threads are both 0 (see yah264_threads_auto). */
     int lag_threads;
+
+    /* 1 = no mb-tree propagation. 0 = the default, mb-tree on except at
+ * constant QP. superfast and ultrafast set it, and a deeper rc.lookahead set
+ * after either preset runs without mb-tree until this is cleared. */
+    int no_mbtree;
 } yah264_param_t;
 
 #define YAH264_SET_REF           (1u << 0)
@@ -926,11 +936,11 @@ static inline int yah264_partitions_resolved(const yah264_param_t *param)
 }
 
 /* Apply the defaults that follow the picture size, the way the software
- * encoder does at open. They apply at subme 7 under rate control. From a
+ * encoder does at open. They apply at subme 1 to 7 under rate control. From a
  * longer side of 1920, AUTO partitions become 4x4 intra (plus 8x8 intra with
- * the 8x8 transform) and b_preme_skip 0 becomes 2. From 3840, ref 3 becomes 2
- * and lr_settle 0 becomes 2. A field whose YAH264_SET_* bit is set in
- * explicit_set keeps its value, and partitions keeps any value but AUTO.
+ * the 8x8 transform) and b_preme_skip 0 becomes 2. From 3840, lr_settle 0
+ * becomes 2 and, at subme 7, ref 3 becomes 2. A field whose YAH264_SET_* bit is
+ * set in explicit_set keeps its value, and partitions keeps any value but AUTO.
  *
  * Inline for the same reason as yah264_partitions_resolved: the CLI prints
  * the values the encode uses without a second copy of the rule. The encoder
@@ -940,7 +950,7 @@ static inline void yah264_param_size_defaults(yah264_param_t *p)
 {
     int longer;
     unsigned set;
-    if (!p || p->subme != 7 || p->rc.method == YAH264_RC_CQP)
+    if (!p || p->subme < 1 || p->subme > 7 || p->rc.method == YAH264_RC_CQP)
         return;
     longer = p->width > p->height ? p->width : p->height;
     if (longer < 1920)
@@ -952,7 +962,7 @@ static inline void yah264_param_size_defaults(yah264_param_t *p)
         p->b_preme_skip = 2;
     if (longer < 3840)
         return;
-    if (!(set & YAH264_SET_REF) && p->ref == 3)
+    if (!(set & YAH264_SET_REF) && p->subme == 7 && p->ref == 3)
         p->ref = 2;
     if (!(set & YAH264_SET_LR_SETTLE) && p->lr_settle == 0)
         p->lr_settle = 2;

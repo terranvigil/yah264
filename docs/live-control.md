@@ -64,7 +64,7 @@ with r the new per-frame target over the old one:
 
 #### Large steps in the rate-factor model
 
-In the rate-factor model (B frames or a lookahead on, the default), a step of
+In the rate-factor model (B frames or mb-tree on, the default), a step of
 more than 3x either way is handled differently, because on real content a
 frame's bits fall faster than 1/qscale: a tenth of the bits is often 9 to 12
 QP away, not 20.
@@ -93,8 +93,9 @@ the new rate soon outweigh those coded at the old one.
 
 With a buffer, only a step down is handled this way; a step up is left to
 the buffer, whose fill already paces it. The per-frame model
-(`--tune zerolatency`, or `--bframes 0` with no lookahead) moves straight by
-6 log2(1/r) and never refits.
+(`--preset ultrafast`, `--tune zerolatency`, or `--bframes 0` with
+`--rc-lookahead 0` or `--no-mbtree`) moves straight by 6 log2(1/r) and never
+refits.
 
 #### How quickly a step settles
 

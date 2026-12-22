@@ -1934,12 +1934,25 @@ add "lookahead window" check_clip dtemp_b1    "$S/syn_motion.y4m" "--direct temp
 add "lookahead window" check_clip dtemp_b3    "$S/syn_motion.y4m" "--cabac --direct temporal --bframes 3"
 add "lookahead window" check_clip dtemp_mref  "$S/syn_motion.y4m" "--cabac --direct temporal --bframes 2 --ref 3"
 add "lookahead window" check_clip dtemp_keyint "$S/syn_motion.y4m" "--cabac --direct temporal --bframes 3 --keyint 5"
+# subme 6 and below encodes SATD's pick alone; CRF brings AQ in, and mb-tree at fast
+for pre in fast superfast; do
+    add "fast presets" check_clip "${pre}_cabac" "$S/syn_motion.y4m" "--preset $pre --cabac --bframes 3"
+    add "fast presets" check_clip "${pre}_cavlc" "$S/syn_motion.y4m" "--preset $pre --cavlc --bframes 3"
+    add "fast presets" check_clip "${pre}_crf"   "$S/syn_motion.y4m" "--preset $pre --bframes 3 --crf 42" 42
+    add "fast presets" check_clip "${pre}_crfc"  "$S/syn_178x100.y4m" "--preset $pre --cavlc --bframes 3 --crf 42" 42
+done
+add "fast presets" check_clip fast_444  "$S/syn_444.y4m"     "--preset fast --bframes 3" "26"
+add "fast presets" check_clip fast_p10  "$S/syn_p10_420.y4m" "--preset fast --bframes 3" "26"
+add "fast presets" check_clip fast_t2   "$S/syn_motion.y4m"  "--preset fast --trellis 2"
+add "fast presets" check_clip ultrafast "$S/syn_motion.y4m"  "--preset ultrafast"
 # A window shorter than the B run, or a lead that turns the lookahead thread on:
 # the lead may only buffer frames, never change what the window decides.
 add "lookahead lead" check_same_lead la1_b3    "$S/syn_motion.y4m" 1 "--crf 23 --rc-lookahead 1 --bframes 3"
 add "lookahead lead" check_same_lead la2_b3    "$S/syn_motion.y4m" 1 "--crf 23 --rc-lookahead 2 --bframes 3"
 add "lookahead lead" check_same_lead la5_b3    "$S/syn_motion.y4m" 1 "--crf 23 --rc-lookahead 5 --bframes 3"
 add "lookahead lead" check_same_lead la3_b0_t4 "$S/syn_motion.y4m" 4 "--crf 23 --rc-lookahead 3 --bframes 0"
+add "lookahead lead" check_same_lead superfast "$S/syn_motion.y4m" 1 "--crf 23 --preset superfast"
+add "lookahead lead" check_same_lead superfast_t8 "$S/syn_motion.y4m" 8 "--crf 23 --preset superfast"
 # the default window too: a long lead let the walk reuse legs a lead of 0 never had
 if [ -f "$root/tests/corpus/foreman_cif.y4m" ]; then
     add "lookahead lead" check_same_lead ladef_b3 "$root/tests/corpus/foreman_cif.y4m" 1 \

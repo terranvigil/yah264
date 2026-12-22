@@ -54,11 +54,11 @@ table, so text and behavior can't drift apart.
 | `--crf` | the hardware's 0-to-1 quality key, through a fixed rate-matched table (below) | approximated |
 | `--qp` | minimum and maximum frame QP both set to N. The hardware may still move QP inside a frame | approximated |
 | `--bframes` | frame reordering on or off. The hardware picks the count | approximated |
-| `--tune zerolatency` | the hardware's real-time mode (it arrives as no B frames and no lookahead) | approximated |
+| `--tune zerolatency` | the hardware's real-time mode (any encode with no B frames and at most one frame of lookahead gets it) | approximated |
 | `--scenecut`, `--no-scenecut` | our scene-cut forcing the hardware's keyframes | ours |
 | `--no-sei` | the hardware writes none of our SEI anyway | maps |
 | profile | always High, level chosen by the hardware | fixed |
-| `--ref`, `--min-keyint`, `--b-adapt`, `--b-bias`, `--direct`, `--zones`, `--qpfile`, `--pass`, `--stats`, `--abr-model`, `--crf-max`, `--ratetol`, `--qcomp`, `--rc-lookahead`, `--sync-lookahead`, `--preset`, other tunes, `--threads`, `--lag-threads`, `--aq-strength`, `--psy-rd`, `--psy-trellis`, `--trellis`, the deadzones, the `--cqm` family, `--me`, `--merange`, `--subme`, `--subpel`, `--partitions`, `--no-mixed-refs`, `--no-chroma-me`, `--transform-8x8`, `--cll`, `--mastering-display`, `--alternative-transfer`, `--frame-stats` | nothing | ignored |
+| `--ref`, `--min-keyint`, `--b-adapt`, `--b-bias`, `--direct`, `--zones`, `--qpfile`, `--pass`, `--stats`, `--abr-model`, `--crf-max`, `--ratetol`, `--qcomp`, `--rc-lookahead`, `--sync-lookahead`, `--mbtree`, `--no-mbtree`, `--preset`, other tunes, `--threads`, `--lag-threads`, `--aq-strength`, `--psy-rd`, `--psy-trellis`, `--trellis`, the deadzones, the `--cqm` family, `--me`, `--merange`, `--subme`, `--subpel`, `--partitions`, `--no-mixed-refs`, `--no-chroma-me`, `--transform-8x8`, `--cll`, `--mastering-display`, `--alternative-transfer`, `--frame-stats` | nothing | ignored |
 | `--dump-recon`, `--slices` above 1, anything but 4:2:0, input above 8 bits | nothing | refused |
 
 At each CRF point the hardware spends what yah264 spends, as a median over

@@ -49,6 +49,7 @@
 #define frame_complexity_ilr            frame_complexity_ilr_10
 #define frame_complexity_me             frame_complexity_me_10
 #define frame_qp                        frame_qp_10
+#define la_th_wait_window               la_th_wait_window_10
 #define ntp_bg_create                   ntp_bg_create_10
 #define ntp_bg_create_named             ntp_bg_create_named_10
 #define ntp_bg_destroy                  ntp_bg_destroy_10

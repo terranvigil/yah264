@@ -198,9 +198,9 @@ The [rate control guide](rate-control.md) covers how to choose. The flags:
 | `--stats` | path | `yah264.stats` | Two-pass statistics file. See [Output and scratch files](#output-and-scratch-files). |
 | `--aq-strength` | float | 0.25 rate-controlled, 0.0 at CQP | Variance adaptive quantization strength. 0 disables it. |
 | `--aq-mode` | 1 or 2 | 2 | The AQ form: 1 is plain log2-variance and 2 is adaptive. `0` is refused, and AQ off is `--aq-strength 0`. |
-| `--abr-model` | `default`, `rf` | `default` | ABR bit allocation without mb-tree (`--bframes 0 --rc-lookahead 0`). See [below](#--abr-model-rf-matters-only-without-mb-tree). |
+| `--abr-model` | `default`, `rf` | `default` | ABR bit allocation with neither mb-tree nor B frames (`--preset ultrafast`, or `--bframes 0 --rc-lookahead 0`). See [below](#--abr-model-rf). |
 | `--rc-lookahead` | frames | preset (40 at medium) | mb-tree propagation window, at most 64 frames. 0 turns the window off. |
-| `--no-mbtree` | | mb-tree on | Skip mb-tree propagation entirely. Constant QP already skips it, as x264 does. |
+| `--mbtree` / `--no-mbtree` | | preset (off at superfast and ultrafast) | Run or skip mb-tree propagation. Constant QP already skips it, as x264 does. |
 | `--ipratio`, `--pbratio` | float | 1.4, 1.3 | Two-pass only: the offline allocator's I-to-P and P-to-B qscale factors, with x264's names, numbers and defaults. The single-pass modes anchor I and B their own way and never read them. |
 | `--cplxblur` | float | 20 | Two-pass only: the width of the planner's complexity blur, a gaussian over neighboring frames' costs with sigma `--cplxblur`/2 frames. 0 turns it off. |
 
@@ -251,19 +251,18 @@ The ceiling applies to the coded QP after the frame-type offsets, as `--qpmax`
 does. A ceiling on the base QP would let every B frame step over it: on foreman
 at `--crf-max 34` that puts P frames at 34 and B frames at 37.
 
-### `--abr-model rf` matters only without mb-tree
+### `--abr-model rf`
 
-With mb-tree, which runs whenever there are B frames or a lookahead, ABR always
-uses the rate-factor ledger: P frames get a self-normalizing rate factor. I and
-B frames anchor to the running non-B QP track. `--abr-model` doesn't change
-that. A one-thread foreman encode at 500 kbit/s is byte-identical under
-`default` and `rf`, with or without `--no-mbtree`, which skips propagation but
-keeps the ledger.
+With mb-tree or B frames, ABR always uses the rate-factor ledger: P frames get a
+self-normalizing rate factor. I and B frames anchor to the running non-B QP
+track. `--abr-model` doesn't change that. A one-thread foreman encode at 500
+kbit/s is byte-identical under `default` and `rf`, with or without
+`--no-mbtree`, which skips propagation but keeps the ledger.
 
-At `--bframes 0 --rc-lookahead 0` there's no mb-tree. There `default` uses the
-per-frame model and `rf` keeps a rate factor on the blurred complexity. No
-current measurement compares them. `rf` is also accepted under its older
-spelling, `x264`.
+With neither (`--preset ultrafast`, or `--bframes 0` with `--no-mbtree` or
+`--rc-lookahead 0`), `default` uses the per-frame model and `rf` keeps a rate
+factor on the blurred complexity. No current measurement compares them. `rf` is
+also accepted under its older spelling, `x264`.
 
 ### When the command line names two rate-control modes
 
@@ -297,16 +296,16 @@ Two-pass CRF isn't implemented. A `--crf` beside it is dropped with a warning.
 | `--b-adapt` | N | 1 | Adaptive B placement. 0 codes a fixed cadence. |
 | `--b-bias` | -100..100 | 0 | Leans adaptive B placement toward more B frames (positive) or fewer (negative). Ignored at `--b-adapt 0`. It's a tuning dial: see [`--b-bias`](#--b-bias-is-a-tuning-dial). |
 | `--direct` | `auto`\|`spatial`\|`temporal` | `auto` | B direct MV derivation. `auto` lets each B slice pick by the running skippability score. |
-| `-r`, `--ref` | N | preset (3) | P-frame list-0 reference count, clamped to 16. At subme 7 (medium) under rate control, a picture 3840 or more on its longer side gets 2 unless you pass it. |
+| `-r`, `--ref` | N | preset (3) | P-frame list-0 reference count, clamped to 16. Medium's 3 becomes 2 under rate control on a picture 3840 or more on its longer side, unless you pass it. |
 
 `--bframes 2` or more turns on the B-pyramid, which changes
 `max_num_ref_frames` and so the auto-selected level.
 
-`--bframes 0` also turns mb-tree off unless the lookahead window is on. mb-tree
-runs when there are B frames, or when `--rc-lookahead` is above 0 and the IPPP
-path is enabled, as it is by default. So `--bframes 0 --rc-lookahead 0` changes
-more than the frame types. It's a different rate-control workload from the
-default.
+`--bframes 0` also turns mb-tree off unless the lookahead window is on. Where
+the preset or `--no-mbtree` hasn't turned it off, mb-tree runs when there are B
+frames or when `--rc-lookahead` is above 0. So `--bframes 0 --rc-lookahead 0`
+changes more than the frame types. It's a different rate-control workload from
+the default.
 
 #### `--open-gop`
 
@@ -497,12 +496,12 @@ suggests moving it from 0.
 | `--no-chroma-me` | | | Accepted and ignored. The motion search here scores luma only. |
 | `--psy-rd` | float | 2.0 | Psychovisual RD strength. 0 disables. |
 | `--psy-trellis` | float | 0.0 | Psy-trellis strength. Around 1.0 suits grain. |
-| `-t`, `--trellis` | 0..2 | 1 | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. |
+| `-t`, `--trellis` | 0..2 | 1 | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. At `--subme` 6 and below, a 16x16 B mode, or a P macroblock whose intra is screened out, is encoded once, as committed. A P macroblock that weighs intra still gets its trials and a second encode. |
 | `-A`, `--partitions` | list | preset (see below) | Partition shapes the mode decision may try: `p8x8`, `p4x4`, `b8x8`, `i8x8`, `i4x4`, `none`, `all`. See [What `--partitions` gates](#what---partitions-gates). |
 | `--p-part-gate` | lambdas | 400 | Skip the P splits where the 16x16 result costs under this many lambdas in a homogeneous neighborhood. See [the gates](#the-three-low-rate-decision-gates). |
-| `--b-preme-skip` | 0..4 | 0 (off); 2 at medium when the longer side is 1920 or more | End a B macroblock at skip before its motion search when no coded mode could beat it. See [the gates](#the-three-low-rate-decision-gates). |
-| `--rd-surv-rank` | count | 0 (off) | RD at most this many candidates per set in the B tournament, ranked by screening cost. 0 keeps the score threshold alone. |
-| `--lr-settle` | SAD/pixel | preset (1 at `faster` and below, 0 from `fast` up) | End the lookahead's lowres block search at its predictor when that leaves under this much SAD per pixel. See [The lookahead's own fixed cost](#the-lookaheads-own-fixed-cost). |
+| `--b-preme-skip` | 0..4 | 0 (off); 2 at medium and faster when the longer side is 1920 or more | End a B macroblock at skip before its motion search when no coded mode could beat it. See [the gates](#the-three-low-rate-decision-gates). |
+| `--rd-surv-rank` | count | 0 (off) | RD at most this many candidates per set in the B tournament, ranked by screening cost. 0 keeps the score threshold alone. No effect at `--subme` 6 and below, which encode one. |
+| `--lr-settle` | SAD/pixel | preset (1 at `faster` and below, 0 from `fast` up; 2 at medium and `fast` when the longer side is 3840 or more) | End the lookahead's lowres block search at its predictor when that leaves under this much SAD per pixel. See [The lookahead's own fixed cost](#the-lookaheads-own-fixed-cost). |
 | `--lr-subgate` | SATD/pixel | 0 (off) | Skip the lowres subpel refine when the whole-pel winner is already under this much SATD per lowres pixel. |
 | `--mbt-depfloor` | 256ths | 0 (off) | Refuse the macroblock tree's deposit where the block's own propagation fraction is under this many 256ths. |
 | `--b-intra-band` | 16ths | 0 (off) | Skip the B intra screen and trial in a row band whose lookahead intra cost exceeds this many 16ths of its inter cost. See [Band-level decisions](#band-level-decisions). |
@@ -540,11 +539,11 @@ set their option to 0.
 
 #### Flags with an environment variable behind them
 
-`--merange`, `--qcomp`, the deadzone pair, `--aq-mode`, `--no-mbtree`,
-`--no-dct-decimate`, `--no-fast-pskip`, `--no-asm`, the ratio pair and the blur
-pair set the `Y264_*` variable each was promoted from. If the environment
-already holds a different value, it wins and stderr says so, so sweep scripts
-that override arguments keep working and nothing beats a flag silently.
+`--merange`, `--qcomp`, the deadzone pair, `--aq-mode`, `--no-dct-decimate`,
+`--no-fast-pskip`, `--no-asm`, the ratio pair and the blur pair set the
+`Y264_*` variable each was promoted from. If the environment already holds a
+different value, it wins and stderr says so, so sweep scripts that override
+arguments keep working and nothing beats a flag silently.
 `--no-psy` has no variable and sets the psy fields directly.
 
 #### Where a same-named flag differs from x264
@@ -720,9 +719,9 @@ Each name gates a search, not a syntax element:
 A shape outside the list is never searched or coded, and the macroblock falls
 back to its whole form (P and B 16x16, intra I_16x16). `none` and `all` replace
 the list, so `p8x8,none` is empty. `p4x4` without `p8x8`, or `i8x8` without
-`--transform-8x8`, is an error naming the rule. At subme 7 (medium) under rate control,
-the default at 1920 or more on the longer side drops `p8x8` and `b8x8`, while a
-list you give is kept.
+`--transform-8x8`, is an error naming the rule. At subme 7 and below (medium and
+faster) under rate control, the default at 1920 or more on the longer side drops
+`p8x8` and `b8x8`, while a list you give is kept.
 
 Dropping a shape doesn't shrink the encode: the search gets cheaper and the
 residual pays for the worse prediction. `none` is a floor to measure against,
@@ -759,11 +758,11 @@ because a reference picture's errors travel:
 | --- | --- |
 | 0 | off |
 | 1 | non-reference B slices |
-| 2 | also the reference B slices a propagation guard admits |
+| 2 | also the reference B slices a propagation guard admits (none without mb-tree, so there it acts as 1) |
 | 3, 4 | modes 1 and 2 with the bound read as an absolute distortion instead of in lambdas |
 
-It's off below a longer side of 1920, at any subme but 7 and under CQP, and
-inert at `--subme` 9 and up. The bound is the problem below 1920: measured in
+It's off below a longer side of 1920, at subme 8 and under CQP, and inert at
+`--subme` 9 and up. The bound is the problem below 1920: measured in
 lambdas, it widens as the rate falls. The gate is then most generous where a
 wrong skip costs most. In BD-VMAF v1 against off:
 
@@ -780,10 +779,11 @@ the band's hardest 1080p clip. Modes 3 and 4 use an absolute bound that can't
 widen. They move the damage between clips without removing it, and stay
 reachable.
 
-Medium runs mode 2 anyway at 1920 or more on the longer side, over the same bar
-on sunflower_1080p (+0.86%), together with the partition default that drops the
-8x8 inter sub-partitions there. On a 1440-frame window of a 1080p title at
-`--threads 3`, the pair costs 1.1% at CRF and 1.3% at VBR in BD-VMAF v1.
+Medium and faster run mode 2 anyway at 1920 or more on the longer side,
+together with the partition default that drops the 8x8 inter sub-partitions
+there. At medium that's over the same bar on sunflower_1080p (+0.86%). On a
+1440-frame window of a 1080p title at `--threads 3`, the pair costs 1.1% at CRF
+and 1.3% at VBR in BD-VMAF v1.
 
 `--rd-surv-rank` RDs only the top-ranked candidates of each B set and costs
 +0.63% at the band median. Cutting by rank bounds what cutting by score could
@@ -821,9 +821,9 @@ At medium six of twelve clips are ahead or level, although the worst, a 1080p
 animation clip, is beyond anything the control does. That keeps it off there
 and at `fast`. At `faster` and `veryfast` the control alone reaches about +0.7%
 to +0.8% on single clips. The band can't resolve a 0.5% bar there. The setting
-stays on until a tighter null can read it. `superfast` and `ultrafast` run no
-lookahead window. At medium, a picture 3840 or more on its longer side gets 2
-unless the option is given.
+stays on until a tighter null can read it. `superfast` and `ultrafast` haven't
+been read on this band. At medium and `fast`, a picture 3840 or more on its longer
+side gets 2 unless the option is given.
 
 A cheaper lowres search doesn't pay: the plain from-zero diamond costs 9.4%
 more instructions at matched bytes on both cells, because a worse field costs
@@ -1245,12 +1245,14 @@ cost on threaded encodes.
 
 `--sync-lookahead` costs exactly that many frames of latency and changes no
 bits, since every lookahead decision reads only the `--rc-lookahead` window.
-Auto resolves to `bframes+1` once the frame-thread pool is wide enough to run a
-lookahead chain against, and to 0 otherwise. With B frames and a window shorter
-than `bframes+2`, even a lead of 0 buffers `bframes+2` frames, at most 9, so
-that each B gets its anchor's motion. At 1080p with `--rc-lookahead 1` that's
-about 21 MB at one thread and 47 MB at four. The CLI prints the resolved lead
-and its latency in milliseconds. `--tune zerolatency` turns it off.
+Auto resolves to 0 until the frame-thread pool is wide enough to run a
+lookahead chain against, and then to `bframes+1`. A window under `bframes+3`
+gets the least that lets the thread run ahead instead: 1 at `superfast` and 2
+at `ultrafast`. With B frames and a window shorter than `bframes+2`, even a
+lead of 0 buffers `bframes+2` frames, at most 9, so that each B gets its
+anchor's motion. At 1080p with `--rc-lookahead 1` that's about 21 MB at one
+thread. The CLI prints the resolved lead and its latency in milliseconds.
+`--tune zerolatency` turns it off.
 
 There's no `--frame-threads` flag. The wavefront share comes from `--threads`.
 
@@ -1260,8 +1262,8 @@ The ladder sets the columns below. Everything else is preset-independent.
 
 | Preset | subme | subpel | ref | rc-lookahead | cabac | 8x8 | bframes | lr-settle | partitions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ultrafast | 1 | 2 | 1 | 0 | off | off | 0 | 1 (inert) | p8x8,b8x8,i4x4 |
-| superfast | 1 | 2 | 1 | 0 | on | on | 3 | 1 (inert) | p8x8,b8x8,i8x8,i4x4 |
+| ultrafast | 1 | 2 | 1 | 1 | off | off | 0 | 1 | p8x8,b8x8,i4x4 |
+| superfast | 1 | 2 | 1 | 1 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
 | veryfast | 2 | 2 | 1 | 10 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
 | faster | 4 | 2 | 2 | 20 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
 | fast | 6 | 2 | 2 | 30 | on | on | 3 | 0 | p8x8,b8x8,i8x8,i4x4 |
@@ -1273,19 +1275,27 @@ The ladder sets the columns below. Everything else is preset-independent.
 
 Every column but lr-settle buys quality with time. lr-settle gives a little
 back for speed. It has to be argued against a bar: +0.2% per clip at medium and
-above, +0.5% below. `superfast` and `ultrafast` run no lookahead window, so
-their value changes no byte. It's written so the column never turns back on
-down the ladder.
+above, +0.5% below.
 
-Medium (subme 7 under rate control) has four more defaults that follow the
-picture's longer side. From 1920, auto partitions drop `p8x8` and `b8x8` and
-`--b-preme-skip` runs mode 2. From 3840, `--ref` 3 becomes 2 and an lr-settle
-of 0 becomes 2. An explicit value wins, and for partitions that means any list
-you give.
+`superfast` and `ultrafast` look one frame ahead and run without mb-tree. That
+one frame gives the hex search its lowres motion field, which it needs to
+follow a scroll or a pan. mb-tree would have almost no window to propagate
+over. With `--rc-lookahead 10` or more, add `--mbtree` to turn it back on. At
+the same `--crf`, superfast's files are usually 1 to 5% smaller than with
+`--mbtree`. The window holds a few frames back before the first one is coded,
+and `--tune zerolatency` turns it off.
+
+Medium and faster (subme 7 and below, under rate control) have four more
+defaults that follow the picture's longer side. From 1920, auto partitions drop
+`p8x8` and `b8x8` and `--b-preme-skip` runs mode 2. From 3840, medium's `--ref`
+3 becomes 2, and an lr-settle of 0, which medium and `fast` have, becomes 2. An
+explicit value wins, and for partitions that means any list you give.
 
 subpel 2 is a capped diamond, and -1 an 8-neighbor square iterated to
 convergence. subme 8 and below uses the fast SATD partition path, and 9 and
-above full RD per partition.
+above full RD per partition. subme 6 and below also encodes only SATD's pick
+of the 16x16 B modes, and of the P shapes when intra is screened out, and
+compares that one encode with skip.
 
 The partition column follows the resolved configuration, and `--log-level
 debug` prints it. The sub-8x8 P shapes come with the full-RD tier at subme 8,
@@ -1298,8 +1308,9 @@ With no `--me`, subme below 8 runs hex and 8 and above runs UMH, so `--preset
 slow` changes the search algorithm as well as its effort.
 
 Explicit flags override the preset regardless of order: `--ref`, `--bframes`,
-`--rc-lookahead`, `--cabac`/`--cavlc`, `--transform-8x8`/`--no-transform-8x8`,
-`--me` and `--partitions`. An unknown preset name is an error.
+`--rc-lookahead`, `--mbtree`/`--no-mbtree`, `--cabac`/`--cavlc`,
+`--transform-8x8`/`--no-transform-8x8`, `--me` and `--partitions`. An unknown
+preset name is an error.
 
 ## Tunes
 
@@ -1603,7 +1614,7 @@ ports unchanged:
 `--fake-interlaced`, `--open-gop`, `--tff`, `--bff`, `--no-interlaced`,
 `--seek`, `--crop-rect`, `--input-res`, `--input-csp`, `--fps`, `--quiet`,
 `--log-level`, `--no-progress`, `--no-psy`, `--no-dct-decimate`,
-`--no-fast-pskip`, `--no-mbtree`, `--no-asm`, `--deblock`, `--no-deblock`,
+`--no-fast-pskip`, `--mbtree`, `--no-mbtree`, `--no-asm`, `--deblock`, `--no-deblock`,
 `--no-weightb`, `--constrained-intra`, `--chroma-qp-offset`, `--qpmin`,
 `--qpmax`, `--qpstep`, `--vbv-init`, `--sps-id`, `--slices`, `--crf-max`,
 `--ratetol`, `--partitions`, `--b-bias`, `--longhelp`, `--fullhelp`, `-o`, and
@@ -1682,7 +1693,7 @@ x264 spells as zero:
 | Field | x264 spells off as | Zero here means | Off here is |
 | --- | --- | --- | --- |
 | `scenecut` | `--scenecut 0` | the default, **40**, which is x264's own aggressiveness | `YAH264_SCENECUT_OFF` |
-| `sync_lookahead` | `--sync-lookahead 0` | auto, a lead of `bframes+1` | `YAH264_SYNC_LOOKAHEAD_OFF` |
+| `sync_lookahead` | `--sync-lookahead 0` | [auto](#threading), usually a lead of `bframes+1` | `YAH264_SYNC_LOOKAHEAD_OFF` |
 | `filler` | n/a (x264 has no off switch) | follow `nal_hrd`: CBR pads, nothing else does | `YAH264_FILLER_OFF` |
 
 `filler` follows `nal_hrd` because a caller that memsets the struct and sets
@@ -1701,10 +1712,10 @@ param.scenecut = YAH264_SCENECUT_OFF; /* NOT 0 */
 Eighteen other fields depend on the convention, so two that read zero
 differently would trade a documented divergence for an inconsistency.
 
-Three defaults follow the picture size at `subme` 7 under rate control:
-`b_preme_skip`, `ref` and `lr_settle`. To keep a value you assigned to one of
-them, set its `YAH264_SET_*` bit in `explicit_set`. The CLI sets the bit for
-each of those flags you pass.
+Three defaults follow the picture size under rate control: `b_preme_skip` and
+`lr_settle` at `subme` 1 to 7, and `ref` at 7 only. To keep a value you
+assigned to one of them, set its `YAH264_SET_*` bit in `explicit_set`. The CLI
+sets the bit for each of those flags you pass.
 
 ### The enumerated fields carry x264's values
 
@@ -1721,7 +1732,7 @@ something else.
 | `csp` | I400 1, I420 2, I422 6, I444 12 | x264's **I420 2, I422 6, I444 12** |
 | `subme` | 0 = fastest | 0 = the library default 10, the slowest; see below |
 
-`YAH264_ABI_VERSION` is 5. Assert on it for a build-time tripwire, and
+`YAH264_ABI_VERSION` is 6. Assert on it for a build-time tripwire, and
 `#ifndef` it if you also build against headers that predate it.
 
 From ABI 3 on, the first field of `yah264_param_t` is `size`, which
@@ -1787,7 +1798,7 @@ people:
 
 [The knob census](knobs.md) lists the encoder's `Y264_*` environment variables,
 about 140, generated from the source. Only a `-Ddev_knobs=true` build reads
-them all. A default build reads the 16 the CLI sets to pass its own options
+them all. A default build reads the 15 the CLI sets to pass its own options
 down (`src/common/env.h`) and the two memory bounds. Its CLI refuses to encode
 when any other is set. Most are measurement scaffolding. If a variable isn't in
 the first table below, don't set it.
@@ -1814,10 +1825,10 @@ The rest need `-Ddev_knobs=true`.
 | `Y264_FAST_PSKIP` | 1 (on) | The cheap P_Skip pre-test at `--subme` 8 and below. Promoted to `--no-fast-pskip`, and still overrides it. |
 | `Y264_DCTDEC` | 1 (on) | Coefficient decimation. Promoted to `--no-dct-decimate`, and still overrides it. |
 | `Y264_2PASS_MT` | on | 0 forces two-pass onto the serial path, reproducing the serial output exactly. |
-| `Y264_MBTREE_OFF` | 0 (off) | Skip mb-tree entirely, for comparing `--qp` runs against x264. Changes bits. Promoted to `--no-mbtree`, and still overrides it. |
+| `Y264_MBTREE_OFF` | preset (1 at superfast and ultrafast, else 0) | 1 skips mb-tree entirely and 0 runs it. Changes bits. Overrides `--no-mbtree` and `--mbtree`, in a `-Ddev_knobs=true` build only. |
 | `Y264_MAX_INPUT_MB` | 50% of physical RAM | MiB the input window may take before the encode refuses instead of being OOM-killed. |
 | `Y264_STREAM_WINDOW` | `(--threads + 1) x --keyint` | Input frames held on the in-order reader (a pipe), at least `2 x --keyint` so a whole GOP is always dispatchable. Scheduling only. |
-| `Y264_LA_BUF` | auto = `bframes+1` (4 at medium) | Overrides `--sync-lookahead` either way. `=1` and `=0` cost 1-6% of wall and change no bits. |
+| `Y264_LA_BUF` | auto (4 at medium, 1 at superfast, 2 at ultrafast) | Overrides `--sync-lookahead` either way. `=1` and `=0` cost 1-6% of wall and change no bits. |
 | `Y264_CRF_CPLX` | 1 (on) | CRF content adaptation, which narrows the equal-CRF spread against x264 from 100 points to 41 (9 of 11 clips better at the tuned anchor, worst +1.54%). 0 turns it off. |
 | `Y264_CRF_LEVEL` | 2.3 | The level in the CRF base under mb-tree, `crf + level + 2.9 * log2(fps / 30)`, fitted against the reference CLI's bytes at equal `--crf`. |
 
