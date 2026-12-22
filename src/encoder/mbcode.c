@@ -5678,7 +5678,8 @@ struct bpred_cache { pixel l[2][256]; pixel c[2][2][256]; };
 /* Build a B prediction (bmode 0=L0, 1=L1, 2=Bi averaged) into pred/cpred.
  * `l0ref` selects the list-0 reference (and its implicit bipred weights). When
  * `bc` is non-NULL, bmode 0/1 stash their unipred block and bmode 2 averages the
- * stashed blocks instead of re-running motion compensation. */
+ * stashed blocks instead of re-running motion compensation. A NULL pred or
+ * cpred skips luma or chroma. */
 static void build_bpred(y264_frame_t *f, int mbx, int mby, int bmode, int l0ref,
                         int mvL0x, int mvL0y, int mvL1x, int mvL1y,
                         pixel pred[256], pixel cpred[2][256], struct bpred_cache *bc)
@@ -5693,8 +5694,9 @@ static void build_bpred(y264_frame_t *f, int mbx, int mby, int bmode, int l0ref,
         const pixel *const *ref = bmode ? f->ref1 : f->refs[l0ref];
         const int *rs = bmode ? f->ref1_stride : f->ref_stride;
         int vx = bmode ? mvL1x : mvL0x, vy = bmode ? mvL1y : mvL0y;
-        y264_me_mc_luma(pred, ref[0], rs[0], pw, ph, lx, ly, vx, vy, 16, 16);
-        for (int c = 0; c < 2; c++)
+        if (pred)
+            y264_me_mc_luma(pred, ref[0], rs[0], pw, ph, lx, ly, vx, vy, 16, 16);
+        for (int c = 0; cpred && c < 2; c++)
             if (c444)   /* 4:4:4: chroma = luma 6-tap, full-res */
                 y264_mc_luma_b(cpred[c], 16, ref[1 + c], rs[1 + c], pw, ph, lx, ly, vx, vy, 16, 16, Y264_CHROMA_BORDER);
             else
@@ -5702,22 +5704,24 @@ static void build_bpred(y264_frame_t *f, int mbx, int mby, int bmode, int l0ref,
                                cx, cy, vx, vy + (bmode ? f->cmv_l1 : f->cmv_l0[l0ref]),
                                cw, chh, sw, sh);
         if (bc) {           /* stash this unipred block for the Bi average */
-            memcpy(bc->l[bmode], pred, 256 * sizeof(pixel));
-            for (int c = 0; c < 2; c++) memcpy(bc->c[bmode][c], cpred[c], 256 * sizeof(pixel));
+            if (pred) memcpy(bc->l[bmode], pred, 256 * sizeof(pixel));
+            for (int c = 0; cpred && c < 2; c++) memcpy(bc->c[bmode][c], cpred[c], 256 * sizeof(pixel));
         }
     } else if (bc) {        /* Bi = weighted average of the cached L0 / L1 blocks */
         int w0, w1; bipred_weights(f, l0ref, &w0, &w1);
-        bipred_avg(pred, bc->l[0], bc->l[1], 256, w0, w1);
-        for (int c = 0; c < 2; c++)
+        if (pred) bipred_avg(pred, bc->l[0], bc->l[1], 256, w0, w1);
+        for (int c = 0; cpred && c < 2; c++)
             bipred_avg(cpred[c], bc->c[0][c], bc->c[1][c], c444 ? 256 : cn, w0, w1);
     } else {
         int w0, w1; bipred_weights(f, l0ref, &w0, &w1);
         const pixel *const *r0 = f->refs[l0ref];
         pixel p0[256], p1[256], c0[2][256], c1[2][256];
-        y264_me_mc_luma(p0, r0[0], f->ref_stride[0], pw, ph, lx, ly, mvL0x, mvL0y, 16, 16);
-        y264_me_mc_luma(p1, f->ref1[0], f->ref1_stride[0], pw, ph, lx, ly, mvL1x, mvL1y, 16, 16);
-        bipred_avg(pred, p0, p1, 256, w0, w1);
-        for (int c = 0; c < 2; c++) {
+        if (pred) {
+            y264_me_mc_luma(p0, r0[0], f->ref_stride[0], pw, ph, lx, ly, mvL0x, mvL0y, 16, 16);
+            y264_me_mc_luma(p1, f->ref1[0], f->ref1_stride[0], pw, ph, lx, ly, mvL1x, mvL1y, 16, 16);
+            bipred_avg(pred, p0, p1, 256, w0, w1);
+        }
+        for (int c = 0; cpred && c < 2; c++) {
             if (c444) {
                 y264_mc_luma_b(c0[c], 16, r0[1 + c], f->ref_stride[1 + c], pw, ph, lx, ly, mvL0x, mvL0y, 16, 16, Y264_CHROMA_BORDER);
                 y264_mc_luma_b(c1[c], 16, f->ref1[1 + c], f->ref1_stride[1 + c], pw, ph, lx, ly, mvL1x, mvL1y, 16, 16, Y264_CHROMA_BORDER);
@@ -8116,7 +8120,12 @@ static double rd_b_direct(y264_frame_t *f, int mbx, int mby,
     double j;
     ir->part = 0;
     ir->bpart = 0;
+    f->rd_aborted = 0;
     encode_inter_res_tp(f, mbx, mby, pred, cpred, 1, ir, lam, 0, trpre);
+    if (f->rd_aborted) {
+        qp_load(f, &qc);
+        return DBL_MAX;
+    }
     if (f->cabac) {
         j = dist_mb_trial(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, ir, 1) / 256.0);
         escr(4, f, mbx, mby, dist_mb(f, mbx, mby), j,
@@ -9130,7 +9139,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         int bd_d[3];
         for (int bm = 0; bm < 3; bm++) {
             build_bpred(f, mbx, mby, bm, r0, mvL0[0], mvL0[1], mvL1[0], mvL1[1],
-                        p16[bm], c16[bm], &bpc);
+                        p16[bm], satd_pick ? NULL : c16[bm], &bpc);
             /* the L0 / L1 searches already scored these exact predictions */
             int d = (bm == 0 && satd_l0 >= 0) ? satd_l0
                   : (bm == 1 && satd_l1 >= 0) ? satd_l1
@@ -9187,6 +9196,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
  * the default is byte-identical. */
         int rdord[3] = { 0, 1, 2 };
         int surv_rank = f->rd_surv_rank;
+        int b8_want = b_8x8_on() && (f->partitions & YAH264_PART_B8X8);
         if (f->dark_surv > 0 && (!surv_rank || f->dark_surv < surv_rank) &&
             mb_dark_smooth(f, mbx, mby))
             surv_rank = f->dark_surv;
@@ -9194,7 +9204,12 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
             surv_rank = 1;
             thresh16 = INT_MAX;
             if (direct_ok && dsatd <= rank16min) {
+                f->rd_abort = best < DBL_MAX / 2 ? best : -1.0;
+                f->rd_hdr_lb = 0;
+                f->c4_pred = dp; f->c4_val = dsatd;
                 j = rd_b_direct(f, mbx, mby, dp, dcp, lam, &idir, tp);
+                f->c4_pred = NULL;
+                f->rd_abort = -1.0;
                 if (j < best) { best = j; mode = 1; save_mb_rec(f, mbx, mby, snap_best); }
                 thresh16 = 0;           /* no searched mode is encoded */
             }
@@ -9208,7 +9223,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
  * screen's winning prediction (its SATD is already paid; one SA8D more),
  * direct keeping its own: HD band median +0.04 at t1 and +0.06 at t8 for
  * -0.3% / -0.14% of the instructions at 1080p / 4K. */
-        if (f->transform8x8 && tr_pre_on(f->subme)) {
+        if (f->transform8x8 && tr_pre_on(f->subme) && (thresh16 > 0 || b8_want)) {
             int c4 = bd_d[bw16];
             int c8 = y264_dsp.sa8d16x16(src, ss, p16[bw16], 16);
             trpre_mb = ((long)c8 * 2 * 100 < (long)c4 * tr_pre_bias()) ? 1 : 0;
@@ -9230,9 +9245,13 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
             if (f->rd_abort >= 0.0 &&
                 Y264_LAMJD(lam, f->rd_hdr_lb / 256.0) >= f->rd_abort) {
                 j = DBL_MAX;                /* the header alone cannot win */
-            } else
+            } else {
+                if (satd_pick)
+                    build_bpred(f, mbx, mby, bm, r0, mvL0[0], mvL0[1], mvL1[0], mvL1[1],
+                                NULL, c16[bm], NULL);
                 j = rd_b_mode(f, mbx, mby, bm, r0, mvL0, mvL1, pL0, pL1,
                               p16[bm], c16[bm], lam, &tmp, tp);
+            }
             f->rd_abort = -1.0;
             f->c4_pred = NULL;
             if (j < best) { best = j; mode = 2; IRES_TAKE_TMP(); save_mb_rec(f, mbx, mby, snap_best); }
@@ -9258,7 +9277,6 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         }
 
         BPCUT(3);
-        int b8_want = b_8x8_on() && (f->partitions & YAH264_PART_B8X8);
         /* Band-level decline (stage 4, candidate C). The quadrant gate below
  * spends four satd8x8 of THIS macroblock's own winning prediction to
  * decide eight motion searches; what it measures is whether the residual
@@ -12558,7 +12576,7 @@ decided:
         if (mode == 1) {
             inter_commit(f, mbx, mby, ires.part, ires.mvx, ires.mvy,
                          ires.pmvx, ires.pmvy, ires.ref, ires.sub, &ires, lam);
-            save_mb_rec(f, mbx, mby, snap_inter);
+            in_rec = 1;
         } else if (mode == 2) {
             NLED_SITE(Y264_LED_SITE_PINTRA);
             if (intra_commit_size_on(f))
