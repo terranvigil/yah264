@@ -199,7 +199,8 @@ int y264_cgroup1_cpus(const char *cfs_quota, const char *cfs_period);
  * encoders) would otherwise stack on one domain. Returns the mask's
  * domain count, or 1 (dom untouched) when there is only one domain, a domain
  * would hold fewer than 2 CPUs, the platform can't say, or the pool is
- * narrower than the mask and not alone or needs every domain.
+ * narrower than the mask and not alone, wider than half of it, or needs
+ * every domain.
  * Y264_L3_FAKE=N splits the mask into N domains for testing. */
 #define Y264_L3_MAXCPU 1024
 #define Y264_L3_MAXDOM 127

@@ -531,6 +531,8 @@ int y264_l3_domains(signed char dom[Y264_L3_MAXCPU], int nthreads, int alone)
     for (int c = 0; c < Y264_L3_MAXCPU; c++)
         if (d[c] >= 0) { cnt[d[c]]++; ncpu++; }
     if (nthreads < ncpu) {
+        if (2 * nthreads > ncpu)        /* binding these costs time at veryfast */
+            return 1;
         /* narrow pool: whole domains from the current CPU's, enough for the pool */
         int first = 0, keep[Y264_L3_MAXDOM] = {0}, n = 0, k = 0;
 #if defined(__linux__)

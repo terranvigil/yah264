@@ -371,10 +371,10 @@ static int test_l3_narrow(int ncpu, int nfake)
         memset(dom, 0, sizeof dom);
         int nd = y264_l3_domains(dom, w, 1), ok;
         if (nd == 1) {
-            ok = ncpu - hi < w;             /* only when every domain is needed */
+            ok = 2 * w > ncpu || ncpu - hi < w;     /* over half, or every domain is needed */
         } else {
             int keep[Y264_L3_MAXDOM] = {0}, kept = 0, nkeep = 0, first = -1;
-            ok = nd == nfake && ncpu - lo >= w;
+            ok = nd == nfake && ncpu - lo >= w && 2 * w <= ncpu;
             for (int c = 0; c < Y264_L3_MAXCPU; c++) {
                 if (dom[c] >= 0 && dom[c] != full[c]) ok = 0;
                 if (dom[c] >= 0 && !keep[dom[c]]) { keep[dom[c]] = 1; nkeep++; }
