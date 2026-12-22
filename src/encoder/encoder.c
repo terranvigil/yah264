@@ -1647,15 +1647,7 @@ static void l0_dup(const pixel *l0p[16][3], int *l0poc, int *l0fn, int *l0par,
  * region), cached per anchor for the v3 depth wp substitute. */
 static uint64_t src_luma_sum(const yah264_encoder_t *e, const pixel *src)
 {
-    uint64_t sum = 0;
-    int W = e->width, H = e->height, ss = e->pstride[0];
-    for (int y = 0; y < H; y++) {
-        uint32_t row = 0;           /* vectorises; a 64-bit sum doesn't */
-        for (int x = 0; x < W; x++)
-            row += src[y * ss + x];
-        sum += row;
-    }
-    return sum;
+    return plane_sum(src, e->width, e->height, e->pstride[0]);
 }
 
 /* The POC no reference of the picture being coded may sit below, or -1 for no
@@ -3159,16 +3151,16 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.psy_lattice = 0;
     f.psy_trellis = e->param.psy_trellis;
     f.mbvar = NULL;
-    {
+    /* a frame picture's blocks are the AQ pass's blocks: keep the sums
+     * (one encoding thread, so no other prep can overwrite them mid-read) */
+    uint32_t *keep = (e->mbvar && !e->fld_pic && e->param.threads == 1)
+                   ? e->mbvar : NULL;
+    if (keep || e->param.trellis || psy_flat_log()) {     /* the flat share sets psy-trellis */
         int wmb = e->width_in_mbs, hmb = e->height_in_mbs, flat = 0, tex = 0;
         /* var*256^2 domain, on the coded samples: the 8-bit limit times
          * 4^(depth - 8) (y264_aq_vscale) */
         int64_t t = psy_flat_limit();
         int64_t tv = (int64_t)(64 / y264_aq_vscale()) << 16;  /* textured, for the log */
-        /* a frame picture's blocks are the AQ pass's blocks: keep the sums
-         * (one encoding thread, so no other prep can overwrite them mid-read) */
-        uint32_t *keep = (e->mbvar && !e->fld_pic && e->param.threads == 1)
-                       ? e->mbvar : NULL;
         /* the lookahead counted the frame's flat blocks already */
         int counted = e->cur_flat >= 0 && !keep && !e->fields && !psy_flat_log();
         if (counted) flat = e->cur_flat;
