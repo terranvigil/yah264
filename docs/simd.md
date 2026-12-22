@@ -255,7 +255,7 @@ use spot instances under a price cap.
 |---|---|
 | `bootstrap.sh` | builds a bare instance into a measurable state and writes `bootstrap.ok` with the CPU name, flags, kernel and compiler |
 | `campaign.sh` | reads that file and runs the boards at one pinned core and at full threads, the parity rows (G1, pinned 2/4/8 threads, G2, G3 and the whole box, at a matched size per clip, optionally interleaving two yah264 refs), per-tier checkasm timings, instruction counts, identity md5s and the AVX-512 against AVX2 A/B on one binary |
-| `scaling.py` | after `bootstrap.sh`, times both encoders at 1 to 16 vCPUs and on the whole machine, and splits what each loses per added vCPU into instructions, cycles per instruction, clock and idle time. `scaling.py report A.json B.json` compares two machines |
+| `scaling.py` | after `bootstrap.sh`, times both encoders at 1 to 16 vCPUs and on the whole machine, and splits what each loses per added vCPU into instructions, cycles per instruction, clock, kernel and idle time. `scaling.py report A.json B.json` compares two machines |
 | `lib.sh` | what `bootstrap.sh` and `campaign.sh` share: the PASS/SKIP/FAIL stage table, the bucket location, when a clock may be read and the wall-time budget |
 
 CI builds `-Dsimd=auto` and `-Dsimd=sse4` on Ubuntu on every push that touches

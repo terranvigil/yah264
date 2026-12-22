@@ -47,8 +47,10 @@ tree already under a name nobody remembered. Feature knobs live in
 - `Y264_NTP_PROF=1`, the idle split: busy, midrow, gate, ramp, tail and nojob
   per worker, against the pool's empty clock.
 - `scripts/cloud/scaling.py` (Linux): why a machine loses speed as vCPUs are
-  added, split into instructions, CPI, clock and idle time, with the idle
-  split above per row. Its A/A column is the noise.
+  added, split into instructions, CPI, clock, kernel and idle time, with the
+  idle split above per row. Its A/A column is the noise. It needs
+  `kernel.perf_event_paranoid=0`, because it counts per CPU: counting per task
+  slows threaded encodes on virtual machines.
 - `-Dc_args=-DY264_OP_LEDGER` (own build dir): counts real operations (SATD
   calls by site, early exits, skips, intra admits) as `Y264LED` lines. Use it
   when a sampled profile is suspect.

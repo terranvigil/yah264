@@ -11,12 +11,17 @@ Run it on each rented box after bootstrap.sh, then compare the boxes:
 Every cell runs the same frames at the same CRF, interleaved, so its time on N
 vCPUs splits exactly into factors against one vCPU:
 
-    N x wall(N) / wall(1) = instructions x CPI x clock x idle
+    N x wall(N) / wall(1) = instructions x CPI x clock x kernel x idle
 
-  instr  more instructions retired: spinning, or work that depends on threads
-  CPI    more cycles per instruction: cache, memory or cross-L3 traffic
-  clock  a lower core clock with more cores busy
-  idle   cores waiting: wavefront stalls and serial stages
+  instr   more user instructions: spinning, or work that depends on threads
+  CPI     more cycles per user instruction: cache, memory or cross-L3 traffic
+  clock   a lower core clock with more cores busy
+  kernel  a larger share of CPU time in the kernel: wakeups, page faults
+  idle    cores waiting: wavefront stalls and serial stages
+
+The counters run per CPU, which needs kernel.perf_event_paranoid=0. Counting
+per task reprograms them at every context switch, which made threaded encodes
+up to 19% slower on virtual machines and read as a lower clock.
 
 1.00 means no loss. The A/A column runs one binary twice; read nothing smaller
 than its spread. A separate profiled run per cell gives the pool's own idle
@@ -32,6 +37,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import statistics as st
 import subprocess
 import sys
@@ -40,8 +46,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 TREE = os.path.dirname(os.path.dirname(HERE))
 SYS = os.environ.get("SCALING_SYSFS", "/sys/devices/system/cpu")
-EVENTS = "instructions,cycles,task-clock,context-switches,cpu-migrations,page-faults"
-FACTORS = ("instr", "CPI", "clock", "idle")
+EVENTS = "instructions:u,cycles:u,duration_time"
+FACTORS = ("instr", "CPI", "clock", "kernel", "idle")
 
 
 def cpu_list(text):
@@ -93,6 +99,10 @@ def pin(cpus):
     return ["taskset", "-c", ",".join(map(str, cpus))] if cpus else []
 
 
+def perf_stat(cpus):
+    return ["perf", "stat", "-x,", "-e", EVENTS] + (["-C", ",".join(map(str, cpus))] if cpus else ["-a"])
+
+
 def encode(args, src, nbytes, enc, feed, tmp, env=None, perf=True):
     """one piped encode: wall, CPU and counters, plus stderr"""
     stats = tmp + ".perf"
@@ -100,7 +110,7 @@ def encode(args, src, nbytes, enc, feed, tmp, env=None, perf=True):
     for f in (stats, out):
         if os.path.exists(f):
             os.remove(f)
-    cmd = pin(enc) + (["perf", "stat", "-x,", "-e", EVENTS, "-o", stats, "--"] if perf else []) \
+    cmd = pin(enc) + (perf_stat(enc) + ["-o", stats, "--"] if perf else []) \
         + args + ["-o", out]
     with open(tmp + ".err", "wb") as err:
         feeder = subprocess.Popen(pin(feed) + ["head", "-c", str(nbytes), src],
@@ -118,6 +128,7 @@ def encode(args, src, nbytes, enc, feed, tmp, env=None, perf=True):
     if p.returncode or not os.path.exists(out) or not os.path.getsize(out):
         sys.exit(f"scaling: failed ({p.returncode}): {' '.join(cmd)}\n{text[-2000:]}")
     r = {"wall": wall, "cpu": ru.ru_utime + ru.ru_stime, "sys": ru.ru_stime,
+         "user": ru.ru_utime, "faults": ru.ru_minflt, "switches": ru.ru_nvcsw + ru.ru_nivcsw,
          "rss": ru.ru_maxrss, "bytes": os.path.getsize(out)}
     if perf:
         with open(stats) as f:
@@ -125,6 +136,7 @@ def encode(args, src, nbytes, enc, feed, tmp, env=None, perf=True):
                 c = line.split(",")
                 if len(c) > 2 and re.match(r"[\d.]+$", c[0]):
                     r[c[2].strip().split(":")[0]] = float(c[0])
+        r["wall"] = r.pop("duration_time") / 1e9            # without perf's own setup
     return r, text
 
 
@@ -198,11 +210,12 @@ def run(a):
         sys.exit("scaling: no CPU topology in sysfs")
     os.makedirs(a.work, exist_ok=True)
     tmp = os.path.join(a.work, "cell")
-    perf = subprocess.run(["perf", "stat", "-x,", "-e", "instructions,cycles", "true"],
-                          capture_output=True, text=True)
-    use_perf = perf.returncode == 0 and "not" not in perf.stderr
+    use_perf = False
+    if shutil.which("perf"):
+        perf = subprocess.run(perf_stat([]) + ["true"], capture_output=True, text=True)
+        use_perf = perf.returncode == 0 and "not" not in perf.stderr
     if not use_perf:
-        print("scaling: no hardware counters (try: sudo sysctl kernel.perf_event_paranoid=1);"
+        print("scaling: no perf or no hardware counters (try: sudo sysctl kernel.perf_event_paranoid=0);"
               " instr, CPI and clock will be missing")
     corpus = os.path.join(ok.get("Y264_SRC") or TREE, "tests/corpus")
     clips = [c if os.path.isfile(c) else os.path.join(corpus, c + ".y4m") for c in a.clips.split()]
@@ -256,12 +269,13 @@ def med(runs, key):
 
 def factors(runs, base, n):
     """how each factor grew against one vCPU"""
-    m = {k: (med(runs, k), med(base, k)) for k in ("wall", "cpu", "instructions", "cycles")}
+    m = {k: (med(runs, k), med(base, k)) for k in ("wall", "cpu", "user", "instructions", "cycles")}
     out = {"loss": n * m["wall"][0] / m["wall"][1],
+           "kernel": (m["cpu"][0] / m["user"][0]) / (m["cpu"][1] / m["user"][1]),
            "idle": (n * m["wall"][0] / m["cpu"][0]) / (m["wall"][1] / m["cpu"][1])}
     if all(m["instructions"]) and all(m["cycles"]):
         cpi = [m["cycles"][i] / m["instructions"][i] for i in (0, 1)]
-        sec = [m["cpu"][i] / m["cycles"][i] for i in (0, 1)]
+        sec = [m["user"][i] / m["cycles"][i] for i in (0, 1)]
         out.update(instr=m["instructions"][0] / m["instructions"][1], CPI=cpi[0] / cpi[1],
                    clock=sec[0] / sec[1])
     return out
@@ -288,7 +302,7 @@ def table(res):
             print(f"{c['clip'][:17]:<18}{c['row']:<8}{arm:<13}{med(runs, 'wall'):>7.2f}{num(f.get('loss'))}"
                   + "".join(num(f.get(k)) for k in FACTORS)
                   + f"{100 * med(runs, 'sys') / med(runs, 'cpu'):>6.1f}"
-                  + num(med(runs, "page-faults"), "8.0f") + f"{med(runs, 'bytes') / 1e6:>7.2f}")
+                  + num(med(runs, "faults"), "8.0f") + f"{med(runs, 'bytes') / 1e6:>7.2f}")
     print("\nyah264 wall over each arm's wall, median over clips (A/A = the noise; x264 is at the same CRF, not size matched)")
     rows = list(dict.fromkeys(c["row"] for c in res["cells"]))
     for row in rows:
@@ -371,6 +385,8 @@ def main():
     for f in a.files:
         with open(f) as h:
             files.append(json.load(h))
+        if any("user" not in r for c in files[-1]["cells"] for v in c["runs"].values() for r in v):
+            sys.exit(f"scaling: {f} comes from an older scaling.py; run it again")
     report(files)
 
 
