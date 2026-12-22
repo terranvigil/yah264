@@ -461,6 +461,7 @@
 #define y264_quant_dc_chroma            y264_quant_dc_chroma_10
 #define y264_quant_dc_chroma422         y264_quant_dc_chroma422_10
 #define y264_quant_dc_luma              y264_quant_dc_luma_10
+#define y264_quant_inter_bias           y264_quant_inter_bias_10
 #define y264_rb_trace_on                y264_rb_trace_on_10
 #define y264_recs_cache_ref             y264_recs_cache_ref_10
 #define y264_sa8d_16x16_avx2            y264_sa8d_16x16_avx2_10

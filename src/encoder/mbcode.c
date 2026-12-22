@@ -11190,7 +11190,8 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
  *
  * Proof (flat matrices), for a block of residual energy E at quantizer qp:
  *  - Luma and chroma AC. coef_signif calls c_k significant iff |c_k|*mf_k >=
- *    2^(14+qp/6), i.e. iff |c_k| >= T_k = ceil(2^(14+qp/6) / mf_k).
+ *    2^(14+qp/6), i.e. iff |c_k| >= T_k = ceil(2^(14+qp/6) / mf_k). The plain
+ *    probe's T_k comes from the inter deadzone instead (bss_level1).
  *    c_k = sum_ij A[u][i]*A[v][j]*r_ij for the integer core matrix A (rows
  *    1 1 1 1 / 2 1 -1 -2 / 1 -1 -1 1 / 1 -2 2 -1, squared norms n = 4 10 4 10),
  *    so Cauchy-Schwarz gives |c_k| <= sqrt(n_u*n_v*E), and n_k*E < T_k^2 for
@@ -11225,15 +11226,23 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
 /* The largest |sum| of an 8x8's residual, in steps: what the 8x8 transform's
  * deadzone drops. The 4x4 test alone lets a smooth gradient drift. */
 #define PLAIN_SKIP_S8       (8 * 5 / 6.0)
-static long bss_ly[BSS_QPS], bss_lc[BSS_QPS], bss_ldc420[BSS_QPS], bss_ldc422[BSS_QPS];
-static long bss_ac[BSS_QPS];
+/* [0] round-to-nearest, [1] the plain inter quantiser */
+static long bss_ly[2][BSS_QPS], bss_lc[2][BSS_QPS], bss_ac[2][BSS_QPS];
+static int32_t bss_thr[2][BSS_QPS];
+static long bss_ldc420[BSS_QPS], bss_ldc422[BSS_QPS];
 static long bss_e8[2][BSS_QPS], bss_e4[BSS_QPS], bss_s8[BSS_QPS];   /* the PLAIN_SKIP limits; e8[1] in a reference */
 static pthread_once_t bss_once = PTHREAD_ONCE_INIT;
-static long bss_plane_bound(int qp, int k0)
+/* the smallest |c| * mf that keeps a level */
+static long bss_level1(int qp, int plain)
+{
+    int q = 15 + qp / 6;
+    return (1L << q) - (plain ? y264_quant_inter_bias(q) : 1L << (q - 1));
+}
+static long bss_plane_bound(int qp, int k0, int plain)
 {
     static const int n[4] = { 4, 10, 4, 10 };
     const int *mfr = y264_mf4_row(qp);
-    long thr = 1L << (15 + qp / 6 - 1), best = LONG_MAX;
+    long thr = bss_level1(qp, plain), best = LONG_MAX;
     for (int k = k0; k < 16; k++) {
         long t = (thr + mfr[k] - 1) / mfr[k];       /* smallest significant |c| */
         long l = (t * t - 1) / (n[k >> 2] * n[k & 3]);
@@ -11248,11 +11257,11 @@ static long bss_plane_bound(int qp, int k0)
  * integers, with D = 16E - S^2: n_k * D <= 16 (T_k^2 - 1) proves c_k
  * insignificant. The table holds the largest D passing for every k >= 1. The
  * DC coefficient is S itself and is tested exactly. */
-static long bss_ac_bound(int qp)
+static long bss_ac_bound(int qp, int plain)
 {
     static const int n[4] = { 4, 10, 4, 10 };
     const int *mfr = y264_mf4_row(qp);
-    long thr = 1L << (15 + qp / 6 - 1), best = LONG_MAX;
+    long thr = bss_level1(qp, plain), best = LONG_MAX;
     for (int k = 1; k < 16; k++) {
         long t = (thr + mfr[k] - 1) / mfr[k];
         long l = 16 * (t * t - 1) / (n[k >> 2] * n[k & 3]);
@@ -11289,9 +11298,12 @@ static void bss_build(void)
 {
     for (int qp = 0; qp < BSS_QPS; qp++) {
         int q = qp < 52 + Y264_QP_BD_OFFSET ? qp : 51 + Y264_QP_BD_OFFSET;
-        bss_ly[qp] = bss_plane_bound(q, 0);
-        bss_ac[qp] = bss_ac_bound(q);
-        bss_lc[qp] = bss_plane_bound(q, 1);
+        for (int plain = 0; plain < 2; plain++) {
+            bss_ly[plain][qp] = bss_plane_bound(q, 0, plain);
+            bss_ac[plain][qp] = bss_ac_bound(q, plain);
+            bss_lc[plain][qp] = bss_plane_bound(q, 1, plain);
+            bss_thr[plain][qp] = (int32_t)bss_level1(q, plain);
+        }
         double step = 0.625 * pow(2.0, q / 6.0);
         bss_e8[0][qp] = (long)(PLAIN_SKIP_E8 * plain_skip_share(q, PLAIN_SKIP_QP) * step * step);
         bss_e8[1][qp] = (long)(PLAIN_SKIP_E8_REF * plain_skip_share(q, PLAIN_SKIP_QP_REF) * step * step);
@@ -11402,9 +11414,9 @@ static int probe_first_block(const uint32_t *e4, unsigned lskip)
 
 /* The screen's verdict on a candidate: luma 4x4 blocks (bit by4*4+bx4) and
  * both chroma planes proven to have no coefficient significant under
- * round-to-nearest, so none under the wider inter deadzone. The caller checks
- * the preconditions (flat matrices, a chroma format, the map). */
-static void bss_screen(y264_frame_t *f, const struct skip_stats *st,
+ * round-to-nearest, or with `plain` under the inter deadzone. The caller
+ * checks the preconditions (flat matrices, a chroma format, the map). */
+static void bss_screen(y264_frame_t *f, const struct skip_stats *st, int plain,
                        unsigned *lskip_out, int *cskip_out)
 {
     pthread_once(&bss_once, bss_build);
@@ -11414,11 +11426,11 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st,
     unsigned lskip = 0;
     int cskip = 0;
     if (qp >= 0 && qp < BSS_QPS) {
-        long ly = bss_ly[qp];
+        long ly = bss_ly[plain][qp];
         /* int32 throughout (16E and S^2 stay under 2^25, |S|*mf under 2^26),
          * branch-free so the loop vectorises */
-        int32_t lac = (int32_t)(bss_ac[qp] < INT32_MAX ? bss_ac[qp] : INT32_MAX);
-        int32_t thr = 1 << (15 + qp / 6 - 1), mf0 = y264_mf4_row(qp)[0];
+        int32_t lac = (int32_t)(bss_ac[plain][qp] < INT32_MAX ? bss_ac[plain][qp] : INT32_MAX);
+        int32_t thr = bss_thr[plain][qp], mf0 = y264_mf4_row(qp)[0];
         uint32_t lyu = (uint32_t)(ly < (long)UINT32_MAX ? ly : (long)UINT32_MAX);
         for (int k = 0; k < 16; k++)
             lskip |= (unsigned)(e4[k] <= lyu) << k;
@@ -11431,10 +11443,10 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st,
         if (f->cf_idc == 3) {
             /* luma's proof at the chroma qp, round-to-nearest as every probe
              * tests this chroma */
-            long lc = cqp >= 0 && cqp < BSS_QPS ? bss_ly[cqp] : -1;
+            long lc = cqp >= 0 && cqp < BSS_QPS ? bss_ly[0][cqp] : -1;
             cskip = pl[1] <= lc && pl[2] <= lc;
         } else if (cqp >= 0 && cqp < BSS_QPS) {
-            long lc = bss_lc[cqp];
+            long lc = bss_lc[plain][cqp];
             long ld = f->cf_idc == 2 ? bss_ldc422[cqp] : bss_ldc420[cqp];
             if (ld < lc) lc = ld;
             cskip = pl[1] <= lc && pl[2] <= lc;
@@ -11442,7 +11454,7 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st,
                 /* per block: the mean-removed AC proof, and the plane's DC
                  * levels computed exactly from the four block sums (each
                  * block's DC coefficient is its sum) */
-                long cac = bss_ac[cqp];
+                long cac = bss_ac[plain][cqp];
                 int ok = 1;
                 for (int c = 0; c < 2 && ok; c++) {
                     for (int b = 0; b < 4 && ok; b++) {
@@ -11637,7 +11649,7 @@ static int probe_plain(y264_frame_t *f, int mbx, int mby, const struct skip_stat
     unsigned lskip = 0;
     int cskip = 0;
     if (f->bskip_screen && !f->cqm && f->cf_idc != 0)
-        bss_screen(f, st, &lskip, &cskip);
+        bss_screen(f, st, 1, &lskip, &cskip);
     int r = (lskip == 0xffffu && cskip) ||
             probe_skip_gs(f, mbx, mby, 0, 1, lskip, cskip, probe_first_block(e4, lskip));
     if (f->bskip_screen >= 2) {
@@ -11661,7 +11673,7 @@ static int probe_bskip_strict_in(y264_frame_t *f, int mbx, int mby,
     const uint32_t *e4 = st->e4;
     unsigned lskip;
     int cskip;
-    bss_screen(f, st, &lskip, &cskip);
+    bss_screen(f, st, 0, &lskip, &cskip);
     int r = (lskip == 0xffffu && cskip) ? 1
           : probe_strict_rest(f, mbx, mby, lskip, cskip, NULL, probe_first_block(e4, lskip));
     if (mode >= 2) {
@@ -11789,7 +11801,7 @@ static int probe_pskip(y264_frame_t *f, int mbx, int mby, int smvx, int smvy,
     struct cqp_save sv;
     skip_clift_on(f, mbx, mby, &sv);
     if (!plain && f->bskip_screen && st && !f->cqm && f->cf_idc != 0 && s64 >= 0 && s64 <= 32)
-        bss_screen(f, st, &lskip, &cskip);
+        bss_screen(f, st, 0, &lskip, &cskip);
     int r = plain ? probe_plain(f, mbx, mby, st)
                   : probe_skip_gs(f, mbx, mby, 0, 0, lskip, cskip, probe_first_block(e4, lskip));
     skip_clift_off(f, &sv);

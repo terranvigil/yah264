@@ -850,6 +850,12 @@ static int dz64_of(int intra)
     return intra ? vi : vp;
 }
 
+int y264_quant_inter_bias(int qbits)
+{
+    int dz = dz64_of(0);
+    return dz >= 0 ? (int)(((int64_t)dz << qbits) >> 6) : (1 << qbits) / 6;
+}
+
 /* The 4x4 luma DC levels of an Intra16x16 (and 4:4:4 chroma-as-luma)
  * macroblock. The DC Hadamard above is unnormalised (a flat block's DC sum
  * comes out 16 times the block DC), and the decoder's DC scaling expects
