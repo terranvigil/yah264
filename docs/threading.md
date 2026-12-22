@@ -152,18 +152,27 @@ domain uses that part. It does nothing with one domain, on systems without
 sysfs, or when a domain holds only one CPU of the mask (binding would pin a
 worker to that CPU).
 
-A pool narrower than the mask, such as auto threads on a whole machine or a
-container held back only by a CPU quota, binds only when it opens as the only
-live pool of the library, and lets go when a second one opens. It takes the whole domains that cover its width,
-starting at the domain of the CPU the creating thread runs on. It can't see
-which domains other processes picked, so it watches for the result: each
-worker reads from `/proc/thread-self/schedstat` how long it waited for a CPU.
-When the workers of a domain spend over 30% of their runnable time waiting,
-twice in a row, the pool gives the binding up for good and the kernel spreads
-it. That takes a few tens of milliseconds, and works across processes and
-containers. A quota that throttles the encode counts as waiting too. Where the
-kernel doesn't report the wait, a narrow pool never binds. Output doesn't
-change, because the domain only decides which worker runs a row.
+A pool narrower than the mask, such as an 8-thread encode on a large machine or
+a container held back only by a CPU quota, binds only when it opens as the only
+live pool in the process and needs at most half of the mask's CPUs. It takes the
+whole domains that cover its width, starting at the domain of the CPU the
+creating thread runs on. It lets go for good, and the kernel spreads it, in two
+cases:
+
+- **A second pool opens in the process.** Two GOP encoders side by side do that.
+  The 8-bit and 10-bit builds each count only their own pools, so one encoder
+  of each doesn't.
+- **Its CPUs are contended.** The pool can't see which domains other processes
+  picked, so each worker reads from `/proc/thread-self/schedstat` how long it
+  waited for a CPU, about every 20 ms. The pool lets go when the workers of a
+  domain spend over 30% of their runnable time waiting, twice in a row. On the
+  EPYC, 8-thread encodes alone stayed at 14% or less by that measure. Encodes
+  that shared a domain reached 36% to 52%. It works across processes and
+  containers. A quota that throttles the encode counts as waiting too.
+
+A thread whose CPU mask something else has changed since keeps that mask. Where
+the kernel doesn't report the wait, a narrow pool doesn't stay bound. Output
+doesn't change, because the domain only decides which worker runs a row.
 
 ### Frames overlapping inside a GOP
 
@@ -390,6 +399,7 @@ compensation.
 | per-frame input retirement | Fewer page faults. | Holds 17 frames against 300 for whole-GOP retirement, on 300 frames at 18 threads. About 3% faster |
 | seek reader for files | The store is bounded by construction. The in-order reader let a starving worker drag it far ahead. | 0.6 GiB of store on a ten-minute title against 6.6 GiB for the in-order reader |
 | workers bound to their L3 domain, rows kept in the domain of the row above | Row r reads what row r-1 just wrote. | On the EPYC at 16 threads: 3.4% less wall on pedestrian and 2.7% on riverbed, 3% to 5% less CPU. At 8 threads over two domains: 6.6% and 6.0% less wall. Binding alone was within noise at 16 threads. Machines with one L3 don't change |
+| a pool narrower than its CPU mask bound to L3 domains until its CPUs are contended | Its rows stay in one cache, and encodes that land on the same domain separate again. | On the EPYC with 32 vCPUs, one 8-thread encode alone: 9% less wall on riverbed and 6% less on pedestrian at medium, 10% less on riverbed at veryfast. Under an 8-CPU quota at medium: 8% and 7% less. Four at once on riverbed: 13% less at medium, 11% less at veryfast. An encode that runs as two GOP encoders lets go and doesn't change |
 | a row starts several cells behind the row above | It stalls less often behind a slightly slower row above. | 2.1% to 2.4% less wall with 4 threads at veryfast, and 0.5% to 1.4% less with 8 at veryfast and medium. No gain with 16 |
 | the worker that finishes a row deblocks and publishes it | A separate thread for that had to be woken for every row, on CPUs the workers already fill. | 0.7% to 1.5% less wall with 8 threads at veryfast, and 1.6% to 3.2% less with 16. No gain with 4 |
 | a published row wakes one worker | Waking every idle worker for one ready row sends the rest back to sleep, on CPUs the running rows need. | At veryfast on the EPYC and Graviton4, 4% less wall with 16 threads and 6% to 9% less with 24. No gain with 8, or on the Xeon with 16 |
@@ -410,7 +420,9 @@ compensation.
 | waiting on a pipe for the GOP count | A serial read of the whole window before any GOP starts. Early dispatch is the default above one thread. One thread still waits. |
 | 128-byte progress counters | No change, which rules out false sharing on the row counters. |
 | malloc tunables against TLB shootdowns | Cut the shootdown interrupts by 66% to 78%. Wall time stayed flat. |
-| binding a narrow pool to its L3 domains for good | One encode alone gained 8% to 13% in most cases, but four encodes sharing an EPYC often picked the same domain and took about 40% longer. The pool now gives the binding up when its CPUs are contended. |
+| binding a narrow pool to its L3 domains for good | One encode alone gained 8% to 13% in most cases, but four encodes sharing an EPYC often picked the same domain and took about 40% longer. |
+| binding a pool wider than half its CPU mask | 24 threads on 32 vCPUs took 8% less wall on riverbed at medium, but 0.6% more at veryfast. |
+| using the lost time of the rows to tell when a bound pool's CPUs are contended | An encode alone under a CPU quota lost as much as encodes that shared a domain. |
 | spinning an idle worker, or signaling it after the pool lock is dropped | Together they cut futex calls by 62% on a Zen 4 mini PC. Wall time stayed within noise there, on the EPYC and on Graviton4. |
 | thread priorities, or pinning each worker to one CPU | Neither helped on the EPYC. |
 | the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
