@@ -1328,6 +1328,17 @@ print(sum(n['type'] == 5 for n in H.split_nals(H.read_stream('$p.264'))))" 2>/de
     echo "SUMMARY 1 $f"
 }
 
+# recon match under rate control at two threads, where sibling B leaves are
+# coded side by side; check_clip and check_rc match one-thread streams only
+check_rc_mt() {   # check_rc_mt <name> <src> <spec>
+    local name="$1" src="$2" spec="$3" p="$work/rcmt.$1"
+    # shellcheck disable=SC2086
+    "$enc" --input-y4m "$src" $spec --threads 2 -o "$p.264" --dump-recon "$p.rec.y4m" 2>/dev/null || true
+    recon_match "rc_mt $name" "$p.rec.y4m" "$p.264" "$p"
+    [ "$RM_F" -eq 0 ] && [ "$RM_T" -gt 0 ] && echo "  ok   recon-match at 2 threads ($spec)"
+    echo "SUMMARY $RM_T $RM_F"
+}
+
 # A --qpfile force the encoder refuses only once the frames behind it are
 # coded surfaces in a GOP worker's flush. That GOP's output stops there, so
 # the run must either fail or deliver every frame: an exit 0 with a short
@@ -2211,6 +2222,8 @@ add "slices" check_clip slices_row      "$S/syn_320x240.y4m" "--cabac --bframes 
 add "slices" check_clip slices4_422     "$S/syn_422.y4m"     "--cabac --bframes 2 --slices 4" "26"
 add "slices" check_clip slices4_444     "$S/syn_444_16.y4m"  "--cabac --bframes 1 --slices 4" "26"
 add "slices" check_threading slices4 "$S/syn_320x240.y4m" "--cabac --bframes 2 --slices 4"
+add "slices" check_rc_mt slices2_b7     "$S/syn_shots.y4m"   "--cabac --bframes 7 --bitrate 500 --slices 2"
+add "slices" check_rc_mt slices4_b7_cav "$S/syn_shots.y4m"   "--cavlc --bframes 7 --bitrate 500 --slices 4"
 add "slices" check_determinism slices4 "$S/syn_320x240.y4m" "--qp 26 --cabac --bframes 2 --slices 4"
 
 # --profile writes a profile_idc and a constraint_set byte the stream was
