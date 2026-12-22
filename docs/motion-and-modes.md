@@ -97,8 +97,8 @@ At `--subme 8` and below, a P macroblock goes through these steps:
    against over-splitting at low rates, the 16x16. That's one or two RD
    encodes instead of four.
 7. **Intra screen.** I_16x16 modes are scored by SATD without a transform.
-   Intra gets an RD trial only under 1.5x the inter winner's SATD, or 0.75x
-   on B macroblocks.
+   Intra gets an RD trial only under 1.5x the inter winner's SATD (1x at
+   `--subme 6` and below), or 0.75x on B macroblocks.
 
 With [`--weightp`](options.md), a slice can hold a plain copy of reference 0
 for letterbox bars. At any `--subme`, a macroblock that reaches into the bars

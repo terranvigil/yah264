@@ -3714,7 +3714,8 @@ static int intra_admit_g(y264_frame_t *f, int mbx, int mby, long inter_satd, int
     intra_nb_t nb = intra_nb(f, mbx, mby);
     int i16mode;
     long i16 = i16_screen_satd(f, mbx, mby, nb.top, nb.left, nb.topleft, &i16mode);
-    int m16 = isb ? intra_admit_m16_b() : intra_admit_m16();
+    int m16 = isb ? intra_admit_m16_b()
+            : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
     if (f->uhdlite)                 /* the 2160p tier's margins */
         m16 = isb ? 8 : 16;
     if (f->dark_iadmit > 0 && m16 > f->dark_iadmit && mb_dark_smooth(f, mbx, mby))
