@@ -817,6 +817,125 @@ int y264_me_search_satd(const pixel *src, int ss,
                           seeds, nseeds, out_mvx, out_mvy, out_satd);
 }
 
+/* --- the 16x16 search of subme 1 ---
+ *
+ * The aligned starts by SAD, a one-pel diamond, one half-pel diamond by SAD
+ * and, in P only, one quarter-pel diamond by SATD. Every probe stays where the
+ * planes and the rate table can be read without a check, so a block outside
+ * that area takes me_search_core. */
+#define QUICK_DIA_MOVES 8
+
+static int me_quick_on(int w, int h, int lambda)
+{
+    int m = s_met.method;
+    return s_met.subme == 1 &&
+           (m == YAH264_ME_AUTO || m == YAH264_ME_HEX) && subpel_mode() == 2 &&
+           w == 16 && h == 16 && !s_met.qpo && s_met.me_xmax == INT_MAX &&
+           lambda > 0 && lambda <= ME_LAMBDA_MAX;
+}
+
+/* The [lo, hi] of one component: a diamond around any point of it reads inside
+ * the border, the level's range and the rate table. 0 when nothing is left. */
+static int quick_range(int pos, int size, int lim, int pmv, int *lo, int *hi)
+{
+    const int B = Y264_LUMA_BORDER, reach = MVBITS_N - 8;
+    *lo = 4 * (-B - pos);
+    *hi = 4 * (size + B - 17 - pos);
+    if (lim > 0 && *lo < -lim) *lo = -lim;
+    if (lim > 0 && *hi > lim - 4) *hi = lim - 4;
+    if (*lo < pmv - reach) *lo = (pmv - reach + 3) & ~3;
+    if (*hi > pmv + reach) *hi = (pmv + reach) & ~3;
+    *lo += 4;
+    *hi -= 4;
+    return *lo <= *hi;
+}
+
+/* -1 when the search can't run here */
+static int me_quick16(const pixel *src, int ss, int rs, const pixel *const hp[4],
+                      int pw, int ph, int bx, int by, int pmvx, int pmvy, const uint16_t *cmv,
+                      const int *seeds, int nseeds, int *out_mvx, int *out_mvy, int *out_satd)
+{
+    int xlo, xhi, ylo, yhi;
+    if (!quick_range(bx, pw, s_met.mv_xlim, pmvx, &xlo, &xhi) ||
+        !quick_range(by, ph, s_met.mv_ylim, pmvy, &ylo, &yhi))
+        return -1;
+    if (s_met.me_ymax != INT_MAX && yhi > (s_met.me_ymax & ~3) - 4)
+        yhi = (s_met.me_ymax & ~3) - 4;
+    if (yhi < ylo) return -1;
+
+    const y264_sad_quad_fn sad4 = y264_dsp.sad_quad[Y264_PU_16x16];
+    const uint16_t *tx = cmv - pmvx, *ty = cmv - pmvy;      /* rate by vector */
+    const pixel *pl[4];
+    for (int k = 0; k < 4; k++) pl[k] = hp[k] + (ptrdiff_t)by * rs + bx;
+#define AT(k, mx, my) (pl[k] + (ptrdiff_t)((my) >> 2) * rs + ((mx) >> 2))
+
+    /* distinct whole-pel starts: the predictor, zero, the seeds */
+    int mv[10][2], n = 0;
+    for (int k = -2; k < nseeds && n < 10; k++) {
+        int x = k == -2 ? pmvx : k < 0 ? 0 : seeds[2 * k];
+        int y = k == -2 ? pmvy : k < 0 ? 0 : seeds[2 * k + 1];
+        x = clampi(((x + 2) >> 2) * 4, xlo, xhi);
+        y = clampi(((y + 2) >> 2) * 4, ylo, yhi);
+        int d = 0;
+        while (d < n && (mv[d][0] != x || mv[d][1] != y)) d++;
+        if (d == n) { mv[n][0] = x; mv[n][1] = y; n++; }
+    }
+    int sc[12], x = 0, y = 0, best = INT_MAX;
+    for (int k = 0; k < n; k += 4) {
+        const pixel *r[4];
+        for (int j = 0; j < 4; j++) r[j] = AT(0, mv[k + j < n ? k + j : k][0], mv[k + j < n ? k + j : k][1]);
+        if (n - k == 1) sc[k] = y264_dsp.sad[Y264_PU_16x16](src, ss, r[0], rs);
+        else            sad4(src, ss, r[0], r[1], r[2], r[3], rs, sc + k);
+    }
+    for (int k = 0; k < n; k++) {
+        int c = sc[k] + tx[mv[k][0]] + ty[mv[k][1]];
+        if (c < best) { best = c; x = mv[k][0]; y = mv[k][1]; }
+    }
+
+    static const int8_t dx[4] = { 1, -1, 0, 0 }, dy[4] = { 0, 0, 1, -1 };
+#define DIA_TAKE(step) do { \
+        int cx_ = x, cy_ = y; \
+        for (int k = 0; k < 4; k++) { \
+            int mx_ = cx_ + dx[k] * (step), my_ = cy_ + dy[k] * (step); \
+            int c_ = sc[k] + tx[mx_] + ty[my_]; \
+            if (c_ < best) { best = c_; x = mx_; y = my_; } \
+        } } while (0)
+    for (int moves = 0; moves < QUICK_DIA_MOVES; moves++) {
+        const int ox = x, oy = y;
+        const pixel *c = AT(0, x, y);
+        sad4(src, ss, c + 1, c - 1, c + rs, c - rs, rs, sc);
+        DIA_TAKE(4);
+        if ((x == ox && y == oy) || x < xlo || x > xhi || y < ylo || y > yhi) break;
+    }
+    const int inside = x >= xlo && x <= xhi && y >= ylo && y <= yhi;
+    if (inside) {
+        const pixel *h = AT(1, x, y), *v = AT(2, x, y);
+        sad4(src, ss, h, h - 1, v, v - rs, rs, sc);
+        DIA_TAKE(2);
+    }
+#undef DIA_TAKE
+
+    int sd = y264_dsp.satd16x16(src, ss, AT(y264_qpel_plane_a[(y & 3) * 4 + (x & 3)], x, y), rs);
+    int rate = tx[x] + ty[y];
+    /* the cheap-residual rule of me_search_core's quarter-pel level */
+    int settled = !((x | y) & 2) && (long)best <= (long)qpel_skipq() * tx[pmvx];
+    if (inside && !s_met.noqpel && !s_met.me_isb && !settled) {
+        const int cx = x, cy = y;
+        for (int k = 0; k < 4; k++) {
+            int mx = cx + dx[k], my = cy + dy[k], qi = (my & 3) * 4 + (mx & 3);
+            const pixel *a = AT(y264_qpel_plane_a[qi], mx, my) + ((my & 3) == 3 ? rs : 0);
+            const pixel *b = AT(y264_qpel_plane_b[qi], mx, my) + ((mx & 3) == 3 ? 1 : 0);
+            int d = y264_dsp.satd_avg[Y264_PU_16x16](src, ss, a, b, rs), r = tx[mx] + ty[my];
+            if (d + r < sd + rate) { sd = d; rate = r; x = mx; y = my; }
+        }
+    }
+#undef AT
+    *out_mvx = x;
+    *out_mvy = y;
+    if (out_satd) *out_satd = sd;
+    return sd + rate;
+}
+
 static int me_search_core(const pixel *src, int ss,
                           const pixel *ref, int rs, int pw, int ph,
                           int bx, int by, int w, int h,
@@ -834,6 +953,13 @@ static int me_search_core(const pixel *src, int ss,
                 hp_h = s_met.hpel[i].h; hp_v = s_met.hpel[i].v; hp_c = s_met.hpel[i].c;
                 break;
             }
+    }
+    if (hp_h && me_quick_on(w, h, lambda)) {
+        const uint16_t *lt = atomic_load_explicit(&s_cmv_tab[lambda], memory_order_acquire);
+        const pixel *const hp[4] = { ref, hp_h, hp_v, hp_c };
+        int c = lt ? me_quick16(src, ss, rs, hp, pw, ph, bx, by, pmvx, pmvy, lt + (MVBITS_N - 1),
+                                seeds, nseeds, out_mvx, out_mvy, out_satd) : -1;
+        if (c >= 0) return c;
     }
 
     /* Fullpel-align a qpel MV before probing it as an integer start. The default

@@ -295,7 +295,7 @@ def main():
                 ("texture, buffer carried", hard, ["--threads", "1", "--keyint", "24", "--min-keyint", "24",
                                                     "--preset", "superfast", "--bframes", "6"], 1300, 1300, 36, 8),
                 ("bursts, one buffer", flick, ["--threads", "1", "--keyint", "30", "--scenecut", "40",
-                                               "--preset", "superfast", "--bframes", "6"], 60, 60, 51, 0),
+                                               "--preset", "superfast", "--subme", "2", "--bframes", "6"], 60, 60, 51, 0),
                 ("strokes, short buffer", thin, single + ["1", "--keyint", "250"], 300, 150, 47, 6),
                 ("strokes, no lookahead", thin, gops(24, "--preset", "superfast"), 200, 400, 50, 0),
                 ("bursts in GOPs", flick, gops(24, "--preset", "superfast"), 1000, 500, 51, 0)):
