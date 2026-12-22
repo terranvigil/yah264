@@ -159,6 +159,30 @@ convergence at `--subme 9` and up.
 of a step on intra blocks and a sixth on inter. Because the pick is encoded
 once, there's no second encode at the commit.
 
+### Shortcuts at `--subme 1`
+
+`superfast` and `ultrafast` run `--subme 1`, which gives up most of what the
+steps above weigh:
+
+- **One encode per P macroblock.** At `--trellis 0`, a macroblock the skip
+  probe refuses is never compared with skip. SATD picks intra or inter, and
+  intra needs less than 14/16 of the inter SATD. Above QP 44 the comparisons
+  come back, because headers are most of the rate there and faint moving text
+  would take half as many bits again.
+- **A short 16x16 search.** The best whole-pel start goes through a one-pel
+  diamond, one round of half-pel in SAD and, in P only, one round of
+  quarter-pel in SATD. B vectors stay on half-pel. Another `--subpel`,
+  or `--me` other than `hex`, still runs the longer search.
+- **No psy-RD.** `--psy-rd` is ignored, with a warning, except that 0 still
+  turns off the size-based chroma QP and deblocking offsets.
+- **Spatial direct** when `--direct` is `auto`.
+- **No deblocking of frames that nothing predicts from**, most B frames and
+  P frames coded in a B's place before an IDR. The decoder does that, so the stream is the same.
+  `--dump-recon` gets it done here too.
+
+The lookahead does less as well. See
+[lookahead](lookahead-and-aq.md#how-it-works).
+
 Because RDOQ seeds from round-to-nearest, a marginal coefficient always
 enters as {q-1, q}. RD decides whether it stays.
 

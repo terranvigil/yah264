@@ -27,9 +27,8 @@ figures.
 **The shot table.** For each shot the scan gives the first and last frame, the
 mean and peak lowres intra cost, the mean inter cost and the ratio of the two.
 `--shot-table` prints it as JSON on stderr. `--scan-out FILE` saves the scan
-and `--scan-in FILE` reuses it. The scan depends on the frames and a few scan
-settings. Since rate control doesn't affect it, one scan serves every CRF of a
-ladder. A saved scan is refused unless the frame count, geometry, scan
+and `--scan-in FILE` reuses it. The scan depends on the frames, the CRF or QP
+and a few scan settings, so each CRF of a ladder needs its own. A saved scan is refused unless the frame count, geometry, scan
 settings and a hash of three frames' luma all match.
 
 **`--cut-split`.** The threaded encoder already codes each GOP on its own
