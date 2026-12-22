@@ -495,14 +495,14 @@ suggests moving it from 0.
 | `--no-mixed-refs` | | mixed | P partitions search only the reference the 16x16 search chose. Cheaper with several references, and costs bits. B macroblocks already take the 16x16's list-0 reference, so it changes P only. |
 | `--no-chroma-me` | | | Accepted and ignored. The motion search here scores luma only. |
 | `--psy-rd` | float | 2.0 | Psychovisual RD strength. 0 disables. |
-| `--psy-trellis` | float | 0.0 | Psy-trellis strength. Around 1.0 suits grain. |
-| `-t`, `--trellis` | 0..2 | 1 | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. At `--subme` 6 and below, a 16x16 B mode, or a P macroblock whose intra is screened out, is encoded once, as committed. A P macroblock that weighs intra still gets its trials and a second encode. |
+| `--psy-trellis` | float | 0.0 | Psy-trellis strength. Around 1.0 suits grain. It works inside RDOQ, so it does nothing at `--trellis 0`, the default at `veryfast` and below. |
+| `-t`, `--trellis` | 0..2 | preset (1; 0 at `veryfast` and below) | RDOQ placement on x264's scale: 0 off, 1 the committed macroblock only, 2 every mode decision. At `--subme` 6 and below, a 16x16 B mode, or a P macroblock whose intra is screened out, is encoded once, as committed. A P macroblock that weighs intra still gets its trials, and a second encode at level 1. |
 | `-A`, `--partitions` | list | preset (see below) | Partition shapes the mode decision may try: `p8x8`, `p4x4`, `b8x8`, `i8x8`, `i4x4`, `none`, `all`. See [What `--partitions` gates](#what---partitions-gates). |
 | `--p-part-gate` | lambdas | 400 | Skip the P splits where the 16x16 result costs under this many lambdas in a homogeneous neighborhood. See [the gates](#the-three-low-rate-decision-gates). |
 | `--b-preme-skip` | 0..4 | 0 (off); 2 at medium and faster when the longer side is 1920 or more | End a B macroblock at skip before its motion search when no coded mode could beat it. See [the gates](#the-three-low-rate-decision-gates). |
 | `--rd-surv-rank` | count | 0 (off) | RD at most this many candidates per set in the B tournament, ranked by screening cost. 0 keeps the score threshold alone. No effect at `--subme` 6 and below, which encode one. |
-| `--lr-settle` | SAD/pixel | preset (1 at `faster` and below, 0 from `fast` up; 2 at medium and `fast` when the longer side is 3840 or more) | End the lookahead's lowres block search at its predictor when that leaves under this much SAD per pixel. See [The lookahead's own fixed cost](#the-lookaheads-own-fixed-cost). |
-| `--lr-subgate` | SATD/pixel | 0 (off) | Skip the lowres subpel refine when the whole-pel winner is already under this much SATD per lowres pixel. |
+| `--lr-settle` | SAD/pixel | preset (1 at `faster` and below, 0 from `fast` up; 2 at medium and `fast` when the longer side is 3840 or more) | End the lookahead's lowres block search at its predictor when that leaves under this much SAD per pixel. See [The lookahead's own fixed cost](#the-lookaheads-own-fixed-cost). At `--subme 4` and below, a B frame's search against its two anchors ignores it. |
+| `--lr-subgate` | SATD/pixel | 0 (off) | Skip the lowres subpel refine when the whole-pel winner is already under this much SATD per lowres pixel. At `--subme 4` and below, a B frame's search against its two anchors ignores it. |
 | `--mbt-depfloor` | 256ths | 0 (off) | Refuse the macroblock tree's deposit where the block's own propagation fraction is under this many 256ths. |
 | `--b-intra-band` | 16ths | 0 (off) | Skip the B intra screen and trial in a row band whose lookahead intra cost exceeds this many 16ths of its inter cost. See [Band-level decisions](#band-level-decisions). |
 | `--b8-band` | CoV^2 x100 | 0 (off) | Skip the B_8x8 quadrant gate and its eight searches in a row band whose lookahead pair-leg cost has a squared coefficient of variation under this many hundredths. |
@@ -561,9 +561,9 @@ arguments keep working and nothing beats a flag silently.
   --deadzone-intra 11` measures +0.23% on foreman instead of 0. The 0-32 scale
   is the reference option's, so values carry over.
 
-`--trellis` defaults to 1, as in x264. Level 0 quantizes with the plain
-deadzone, 1 quantizes the trials with the deadzone and re-encodes the winner
-with RDOQ, and 2 runs RDOQ in every mode decision.
+`--trellis` defaults to 1, and to 0 at `veryfast` and below. Level 0 quantizes
+with the plain deadzone, 1 quantizes the trials with the deadzone and re-encodes
+the winner with RDOQ, and 2 runs RDOQ in every mode decision.
 
 ### Custom quantization matrices
 
@@ -1260,18 +1260,18 @@ There's no `--frame-threads` flag. The wavefront share comes from `--threads`.
 
 The ladder sets the columns below. Everything else is preset-independent.
 
-| Preset | subme | subpel | ref | rc-lookahead | cabac | 8x8 | bframes | lr-settle | partitions |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| ultrafast | 1 | 2 | 1 | 1 | off | off | 0 | 1 | p8x8,b8x8,i4x4 |
-| superfast | 1 | 2 | 1 | 1 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
-| veryfast | 2 | 2 | 1 | 10 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
-| faster | 4 | 2 | 2 | 20 | on | on | 3 | 1 | p8x8,b8x8,i8x8,i4x4 |
-| fast | 6 | 2 | 2 | 30 | on | on | 3 | 0 | p8x8,b8x8,i8x8,i4x4 |
-| **medium** | 7 | 2 | 3 | 40 | on | on | 3 | 0 | p8x8,b8x8,i8x8,i4x4 |
-| slow | 8 | -1 | 5 | 50 | on | on | 3 | 0 | all |
-| slower | 9 | -1 | 8 | 60 | on | on | 3 | 0 | all |
-| veryslow | 10 | -1 | 16 | 60 | on | on | 3 | 0 | all |
-| placebo | 11 | -1 | 16 | 60 | on | on | 3 | 0 | all |
+| Preset | subme | subpel | ref | rc-lookahead | cabac | 8x8 | bframes | lr-settle | trellis | partitions |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ultrafast | 1 | 2 | 1 | 1 | off | off | 0 | 1 | 0 | p8x8,b8x8,i4x4 |
+| superfast | 1 | 2 | 1 | 1 | on | on | 3 | 1 | 0 | p8x8,b8x8,i8x8,i4x4 |
+| veryfast | 2 | 2 | 1 | 10 | on | on | 3 | 1 | 0 | p8x8,b8x8,i8x8,i4x4 |
+| faster | 4 | 2 | 2 | 20 | on | on | 3 | 1 | 1 | p8x8,b8x8,i8x8,i4x4 |
+| fast | 6 | 2 | 2 | 30 | on | on | 3 | 0 | 1 | p8x8,b8x8,i8x8,i4x4 |
+| **medium** | 7 | 2 | 3 | 40 | on | on | 3 | 0 | 1 | p8x8,b8x8,i8x8,i4x4 |
+| slow | 8 | -1 | 5 | 50 | on | on | 3 | 0 | 1 | all |
+| slower | 9 | -1 | 8 | 60 | on | on | 3 | 0 | 1 | all |
+| veryslow | 10 | -1 | 16 | 60 | on | on | 3 | 0 | 1 | all |
+| placebo | 11 | -1 | 16 | 60 | on | on | 3 | 0 | 1 | all |
 
 Every column but lr-settle buys quality with time. lr-settle gives a little
 back for speed. It has to be argued against a bar: +0.2% per clip at medium and
@@ -1309,13 +1309,14 @@ slow` changes the search algorithm as well as its effort.
 
 Explicit flags override the preset regardless of order: `--ref`, `--bframes`,
 `--rc-lookahead`, `--mbtree`/`--no-mbtree`, `--cabac`/`--cavlc`,
-`--transform-8x8`/`--no-transform-8x8`, `--me` and `--partitions`. An unknown
-preset name is an error.
+`--transform-8x8`/`--no-transform-8x8`, `--trellis`, `--me` and `--partitions`. An
+unknown preset name is an error.
 
 ## Tunes
 
 `--tune` sets content-adaptive defaults. An explicit `--psy-rd` or
-`--psy-trellis` overrides whatever the tune chose.
+`--psy-trellis` overrides whatever the tune chose. At `veryfast` and below the
+psy-trellis part of `grain`, `film` and `stillimage` needs `--trellis 1` too.
 
 | Tune | Effect |
 | --- | --- |

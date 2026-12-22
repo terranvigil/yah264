@@ -174,7 +174,7 @@ int yah264_param_apply_preset(yah264_param_t *param, const char *preset)
  * field + terminal square refine -- matching the reference encoder's
  * medium=hex. Measured -0.48% VMAF-NEG against it. --me umh selects the wide-grid search at
  * any tier; --me hex/dia force hex regardless of subme.
- * bframes/b-adapt/trellis-level/direct-auto are not tiered.
+ * b-adapt/direct-auto are not tiered.
  * -1 lookahead = "leave default"; explicit CLI --ref/--rc-lookahead override. */
     /* The preset OWNS the full tool-set so it is self-contained: cabac/tr8/bframes
  * are set here (not just search knobs), matching the reference encoder's
@@ -185,19 +185,19 @@ int yah264_param_apply_preset(yah264_param_t *param, const char *preset)
      * accepted at faster and below, +0.2% at medium. */
     static const struct {
         const char *name; int subme, subpel, ref, lookahead, cabac, tr8, bframes,
-                           lr_settle, no_mbtree;
+                           lr_settle, no_mbtree, trellis;
     } P[] = {
-        {"ultrafast", 1,  2,  1,  1, 0, 0, 0, 1, 1},  /* stripped: CAVLC, no-8x8, no-B */
-        {"superfast", 1,  2,  1,  1, 1, 1, 3, 1, 1},
-        {"veryfast",  2,  2,  1, 10, 1, 1, 3, 1, 0},
-        {"faster",    4,  2,  2, 20, 1, 1, 3, 1, 0},
-        {"fast",      6,  2,  2, 30, 1, 1, 3, 0, 0},
-        {"medium",    7,  2,  3, 40, 1, 1, 3, 0, 0},
-        {"slow",      8, -1,  5, 50, 1, 1, 3, 0, 0},
-        {"slower",    9, -1,  8, 60, 1, 1, 3, 0, 0},
-        {"veryslow", 10, -1, 16, 60, 1, 1, 3, 0, 0},
-        {"placebo",  11, -1, 16, 60, 1, 1, 3, 0, 0},
-        {NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+        {"ultrafast", 1,  2,  1,  1, 0, 0, 0, 1, 1, 0},  /* stripped: CAVLC, no-8x8, no-B */
+        {"superfast", 1,  2,  1,  1, 1, 1, 3, 1, 1, 0},
+        {"veryfast",  2,  2,  1, 10, 1, 1, 3, 1, 0, 0},
+        {"faster",    4,  2,  2, 20, 1, 1, 3, 1, 0, 1},
+        {"fast",      6,  2,  2, 30, 1, 1, 3, 0, 0, 1},
+        {"medium",    7,  2,  3, 40, 1, 1, 3, 0, 0, 1},
+        {"slow",      8, -1,  5, 50, 1, 1, 3, 0, 0, 1},
+        {"slower",    9, -1,  8, 60, 1, 1, 3, 0, 0, 1},
+        {"veryslow", 10, -1, 16, 60, 1, 1, 3, 0, 0, 1},
+        {"placebo",  11, -1, 16, 60, 1, 1, 3, 0, 0, 1},
+        {NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
     };
     if (!param || !preset)
         return -1;
@@ -212,6 +212,7 @@ int yah264_param_apply_preset(yah264_param_t *param, const char *preset)
             param->bframes = P[i].bframes;
             param->lr_settle = P[i].lr_settle;
             param->no_mbtree = P[i].no_mbtree;
+            param->trellis = P[i].trellis;
             return 0;
         }
     return -1;

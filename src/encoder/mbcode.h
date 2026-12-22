@@ -217,7 +217,7 @@ typedef struct {
     int trellis;                /* 0 = deadzone only (no RDOQ anywhere), 1 = at
  * commit (our default),
  * 2 = in every RD trial. */
-    /* Exact zero-block screen in front of the strict B skip probe: 1 on (the
+    /* Exact zero-block screen in front of the skip probes: 1 on (the
  * default), 0 off, 2 on and cross-checked against the full probe (aborts on
  * a disagreement, prints fire counts at exit). Same output at every value. */
     int bskip_screen;

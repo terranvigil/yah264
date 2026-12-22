@@ -39,9 +39,11 @@ At `--subme 8` and below, a B macroblock goes through these steps:
    derives a vector pair. A macroblock that temporal refuses has no direct
    mode.
 2. **Early B_Skip.** If the direct residual quantizes to nothing under a
-   strict round-to-nearest probe (the P probe uses a deadzone), the
-   macroblock skips before any search. An exact SSD screen
-   (`Y264_BSKIP_SCREEN`) settles most answers without transforms.
+   strict round-to-nearest probe, the macroblock skips before any search. An
+   exact SSD screen (`Y264_BSKIP_SCREEN`) settles most answers without
+   transforms. At `--trellis 0` and `--subme 6` or below, B uses [the same
+   probe as P](motion-and-modes.md#p-macroblock-decision), and the screen covers
+   both.
 3. **Searches.** List 0 searches all active references, counting reference
    bits. List 1 searches one. Bi reuses the list-0 winner's. Seeds are the
    spatial neighbors' vectors, the lowres pair vectors and, when derived, the
@@ -51,7 +53,7 @@ At `--subme 8` and below, a B macroblock goes through these steps:
    psy-rd, go to full RD, usually two to four RD trials. Bi and uni both stay
    in when they're close. At `--subme 6` and below (fast and faster presets)
    the ranking adds the mode's type bits and only the cheapest is encoded,
-   once, with RDOQ. Its RD cost is then compared with skip's.
+   once, with the final quantizer. Its RD cost is then compared with skip's.
 5. **Mid-tournament skip exit** (`Y264_B_SKIP_EXIT=1`). After the 16x16 RD
    trials, a non-reference B commits skip when skip still has the best cost
    and direct's SATD is within 33/32 of the best searched 16x16.
@@ -59,7 +61,7 @@ At `--subme 8` and below, a B macroblock goes through these steps:
 7. **Intra screen.** Intra gets an RD trial only when I_16x16 SATD is under
    0.75x the best inter SATD.
 8. **Commit.** The winner is re-encoded with RDOQ (`--trellis 1`). At
-   `--subme 6` and below every encode above already ran RDOQ, so there's no
+   `--subme 6` and below every B encode above is already final, so there's no
    second one.
 
 `--subme 9` and up skip these gates, screens and exits. Every 16x16 mode gets
@@ -78,7 +80,7 @@ to spatial.
 
 Auto picks each slice's mode by vote. On a diagonal sample of one macroblock
 in eight, the encoder derives both modes and counts how many macroblocks each
-would make skippable under the strict probe. The counts fold into a running
+would make skippable under the B skip probe in use. The counts fold into a running
 score in coding order, decaying by 9/10 whenever the total passes the sampled
 count. Each new B slice takes the higher score, deterministically at any thread
 count.

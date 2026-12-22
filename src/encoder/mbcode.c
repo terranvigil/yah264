@@ -1770,12 +1770,35 @@ static int satd_pick_on(int subme)
     return (subme > 0 ? subme : 10) <= 6;
 }
 
+/* the pick is quantised with the plain deadzone */
+static int plain_quant(const y264_frame_t *f)
+{
+    return f->trellis == 0 && satd_pick_on(f->subme);
+}
+
+/* The P intra screen's margin under plain_quant, in sixteenths of the inter
+ * SATD: at 16 the deadzone refuses intra that would win. */
+#define PLAIN_INTRA_M16 18
+
+/* The flat bit counts plain_quant's trials price: per coefficient, and per
+ * macroblock header without its references and vectors. */
+#define ROUGH_COEF_BITS   5
+#define ROUGH_INTER_BITS  3     /* mb_type, cbp and qp delta */
+#define ROUGH_B_MODE_BITS 2     /* the list choice, per partition */
+#define ROUGH_INTRA_BITS  12    /* the same and the chroma mode */
+#define ROUGH_I8_BITS     12    /* 4 prediction modes at 3 */
+#define ROUGH_I4_BITS     40    /* 16 at 2.5 */
+static int rough_rate(const y264_frame_t *f)
+{
+    return plain_quant(f) && f->cf_idc != 3;
+}
+
 static int trellis_commit_on(int subme, int trellis)
 {
     /* trellis 2 = RDOQ in every mode decision, so the commit-only placement is
- * exactly what it turns off. Level 0 never reaches here (the quantiser
- * short-circuits), and level 1 is the shipped default. */
-    if (trellis >= 2) return 0;
+ * exactly what it turns off. Where SATD picks the mode, level 0's trials
+ * already are what a commit would code. */
+    if (trellis >= 2 || (trellis == 0 && satd_pick_on(subme))) return 0;
     return (subme > 0 ? subme : 10) <= 8;
 }
 
@@ -2890,6 +2913,7 @@ static inline int intra_mode_bits(int hit)
 static long encode_luma4x4(y264_frame_t *f, int mbx, int mby, struct i4_result *r,
                            long lam, long jlim, long *dist_out)
 {
+    const int rough = rough_rate(f) && f->slice_type != 0;
     const int trel = rd_trellis(f);   /* hoisted: one TLS walk per block loop */
     int ss = f->src_stride[0], rs = f->rec_stride[0];
     int ms = f->i4mode_stride;
@@ -2968,7 +2992,7 @@ static long encode_luma4x4(y264_frame_t *f, int mbx, int mby, struct i4_result *
             dist += ssd_block(f->src[0] + qy * ss + qx, ss, f->rec[0] + qy * rs + qx, rs, 8, 8);
         }
         bits += intra_mode_bits(best_mode == pred_mode);
-        if (nz) bits += block_bits(r->lev[blk], 16);
+        if (nz) bits += rough ? ROUGH_COEF_BITS * nz : block_bits(r->lev[blk], 16);
         if (blk < 15 && dist + Y264_LAMJ(lam, bits) >= jlim)
             return -1;
     }
@@ -3008,6 +3032,7 @@ static int topright8_avail(const intra_nb_t *nb, int blk)
 static long encode_luma8x8(y264_frame_t *f, int mbx, int mby, struct i8_result *r,
                            long lam, long jlim, long *dist_out)
 {
+    const int rough = rough_rate(f) && f->slice_type != 0;
     const int trel = rd_trellis(f);   /* hoisted: one TLS walk per block loop */
     int ss = f->src_stride[0], rs = f->rec_stride[0];
     int ms = f->i4mode_stride;
@@ -3105,7 +3130,9 @@ static long encode_luma8x8(y264_frame_t *f, int mbx, int mby, struct i8_result *
         }
         dist += ssd_block(src, ss, rec, rs, 8, 8);
         bits += intra_mode_bits(best_mode == pred_mode);
-        if (nz) {
+        if (rough) {
+            bits += ROUGH_COEF_BITS * nz;
+        } else if (nz) {
             /* the four interleaved sub-blocks priced in place, off the
              * scan-order mask the quantiser handed back */
             NLED(cavlc_scratch, 4);
@@ -3559,8 +3586,16 @@ struct intra_mb {
  * side-info penalty. Chroma is identical across luma modes and cancels. The
  * I_NxN twins are summed inside encode_luma4x4/8x8, block by block, so a trial
  * can stop early. */
-static long i16_luma_bits(const struct luma_result *lr)
+static int i16_nz(const struct luma_result *lr)
 {
+    int nz = nz_count(lr->dc_scan, 16);
+    if (lr->cbp_luma)
+        for (int b = 0; b < 16; b++) nz += lr->ac_nnz[b];
+    return nz;
+}
+static long i16_luma_bits(const y264_frame_t *f, const struct luma_result *lr)
+{
+    if (rough_rate(f) && f->slice_type != 0) return ROUGH_COEF_BITS * i16_nz(lr);
     long b = block_bits(lr->dc_scan, 16);
     if (lr->cbp_luma)
         for (int i = 0; i < 16; i++)
@@ -3715,7 +3750,7 @@ static int intra_admit_g(y264_frame_t *f, int mbx, int mby, long inter_satd, int
     int i16mode;
     long i16 = i16_screen_satd(f, mbx, mby, nb.top, nb.left, nb.topleft, &i16mode);
     int m16 = isb ? intra_admit_m16_b()
-            : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
+            : plain_quant(f) ? PLAIN_INTRA_M16 : satd_pick_on(f->subme) ? 16 : intra_admit_m16();
     if (f->uhdlite)                 /* the 2160p tier's margins */
         m16 = isb ? 8 : 16;
     if (f->dark_iadmit > 0 && m16 > f->dark_iadmit && mb_dark_smooth(f, mbx, mby))
@@ -3811,7 +3846,7 @@ static void analyze_intra_sz(y264_frame_t *f, int mbx, int mby, struct intra_mb 
         long J = 0;
         if (force == 16) {
             o->i16_satd = encode_luma16(f, mbx, mby, have_top, have_left, nb.topleft, &o->lr);
-            J = ssd_luma_mb(f, mbx, mby) + Y264_LAMJ(lam, i16_luma_bits(&o->lr));
+            J = ssd_luma_mb(f, mbx, mby) + Y264_LAMJ(lam, i16_luma_bits(f, &o->lr));
             for (int by = 0; by < 4; by++)
                 for (int bx = 0; bx < 4; bx++)
                     f->i4mode[(by0 + by) * ms + (bx0 + bx)] = 2;
@@ -3839,7 +3874,7 @@ static void analyze_intra_sz(y264_frame_t *f, int mbx, int mby, struct intra_mb 
     }
 
     int i16_satd = encode_luma16(f, mbx, mby, have_top, have_left, nb.topleft, &o->lr);
-    long J16 = ssd_luma_mb(f, mbx, mby) + Y264_LAMJ(lam, i16_luma_bits(&o->lr));
+    long J16 = ssd_luma_mb(f, mbx, mby) + Y264_LAMJ(lam, i16_luma_bits(f, &o->lr));
     for (int y = 0; y < 16; y++)
         memcpy(tmp16 + y * 16, reclum + y * rs, 16 * sizeof(pixel));
 
@@ -3897,7 +3932,7 @@ static void analyze_intra_sz(y264_frame_t *f, int mbx, int mby, struct intra_mb 
         /* measured distortion, and the rate of the whole macroblock as it
          * would be coded; the chroma is common to the three sizes */
         const long D[3] = {
-            J16 - Y264_LAMJ(lam, i16_luma_bits(&o->lr)),
+            J16 - Y264_LAMJ(lam, i16_luma_bits(f, &o->lr)),
             J8 >= 0 ? D8 : -1,
             J4 >= 0 ? D4 : -1 };
         const int size[3] = { 16, 8, 4 };
@@ -5797,6 +5832,95 @@ static long est_intra_mb_bits(y264_frame_t *f, int mbx, int mby,
 static long est_b_bits(y264_frame_t *f, int mbx, int mby,
                        const struct inter_result *ir, int direct);
 static long est_b_skip_bits(y264_frame_t *f, int mbx, int mby);
+static int mvd_bits(int d);
+
+/* rough_rate's macroblock rates, x256 like the estimates they stand in for */
+static int mb_skip_ctx(y264_frame_t *f, int mbx, int mby, int base);
+/* What mb_skip_flag=0 costs over the 1, by how many neighbours are coded.
+ * Without it a picture at QP 51 keeps coding macroblocks it could skip. */
+static long rough_coded_bits(y264_frame_t *f, int mbx, int mby)
+{
+    static const uint8_t bits[3] = { 2, 1, 0 };
+    return f->cabac ? 256L * bits[mb_skip_ctx(f, mbx, mby, 0)] : 0;
+}
+
+static int rough_chroma_nz(const y264_frame_t *f, const struct chroma_result *cr)
+{
+    int nz = 0;
+    if (cr->cbp)
+        nz += nz_count(cr->dc_scan[0], cr->ndc) + nz_count(cr->dc_scan[1], cr->ndc);
+    if (cr->cbp == 2)
+        for (int c = 0; c < 2; c++)
+            for (int b = 0; b < f->cbw * f->cbh; b++) nz += cr->ac_nnz[c][b];
+    return nz;
+}
+
+static int rough_mvd_bits(const struct inter_result *ir, int k)
+{
+    return mvd_bits(ir->mvx[k] - ir->pmvx[k]) + mvd_bits(ir->mvy[k] - ir->pmvy[k]);
+}
+
+static long rough_res_bits(const y264_frame_t *f, const struct inter_result *ir)
+{
+    int nz = rough_chroma_nz(f, &ir->cr);
+    if (ir->cbp_luma) {
+        if (ir->tr8) for (int b = 0; b < 4; b++) nz += ir->nnz8[b];
+        else         for (int b = 0; b < 16; b++) nz += ir->nnz[b];
+    }
+    return 256L * (ROUGH_INTER_BITS + ROUGH_COEF_BITS * nz);
+}
+
+static long rough_p_bits(const y264_frame_t *f, const struct inter_result *ir)
+{
+    static const uint8_t nsub[4] = { 1, 2, 2, 4 };
+    int bits = 0;
+    if (ir->part == 3)
+        for (int b = 0; b < 4; b++) {
+            bits += ref_bits(ir->ref[b], f->nref);
+            for (int v = 0; v < nsub[ir->sub[b]]; v++) bits += rough_mvd_bits(ir, b * 4 + v);
+        }
+    else
+        for (int p = 0; p < (ir->part ? 2 : 1); p++)
+            bits += ref_bits(ir->ref[p], f->nref) + rough_mvd_bits(ir, p);
+    return rough_res_bits(f, ir) + 256L * bits;
+}
+
+static long rough_b_bits(const y264_frame_t *f, const struct inter_result *ir, int direct)
+{
+    int bits = 0;
+    if (direct) {
+        /* no vector, one-bin type */
+    } else if (ir->bpart == 3) {
+        for (int b = 0; b < 4; b++) {
+            bits += ROUGH_B_MODE_BITS;
+            if (ir->b8m[b] & 1)  bits += ref_bits(ir->ref[b], f->nref) + rough_mvd_bits(ir, b);
+            if (ir->b8m[b] >= 2) bits += rough_mvd_bits(ir, 4 + b);
+        }
+    } else {
+        int np = ir->bpart ? 2 : 1;
+        bits += ROUGH_B_MODE_BITS;
+        for (int p = 0; p < np; p++) {
+            if (ir->bmode != 1) bits += ref_bits(ir->ref[p], f->nref) + rough_mvd_bits(ir, p);
+            if (ir->bmode != 0) bits += rough_mvd_bits(ir, np + p);
+        }
+    }
+    return rough_res_bits(f, ir) + 256L * bits;
+}
+
+static long rough_intra_bits(const y264_frame_t *f, const struct intra_mb *o)
+{
+    int nz = rough_chroma_nz(f, &o->cr), bits = ROUGH_INTRA_BITS;
+    if (!o->use_i4) {
+        nz += i16_nz(&o->lr);
+    } else if (o->use_i8) {
+        bits += ROUGH_I8_BITS;
+        for (int b = 0; b < 4; b++) nz += o->i8.nnz8[b];
+    } else {
+        bits += ROUGH_I4_BITS;
+        for (int b = 0; b < 16; b++) nz += o->ir.nnz[b];
+    }
+    return 256L * (bits + ROUGH_COEF_BITS * nz);
+}
 
 struct p_mb;
 struct b_rec;
@@ -6332,7 +6456,7 @@ static long inter_rd_score(y264_frame_t *f, int mbx, int mby, int part,
     encode_inter_mb(f, mbx, mby, part, mvx, mvy, pref, psub, ir, lam, skip_chroma);
     for (int p = 0; p < 16; p++) { ir->pmvx[p] = pmvx[p]; ir->pmvy[p] = pmvy[p]; }
     long bits;
-    if (f->cabac) {
+    if (f->cabac || rough_rate(f)) {
         bits = est_inter_mb_bits(f, mbx, mby, ir) >> 8;   /* CABAC-accurate integer bits */
     } else {
         int8_t nz[16 + 32]; save_mb_nnz(f, mbx, mby, nz);
@@ -8089,7 +8213,7 @@ static double rd_b_mode(y264_frame_t *f, int mbx, int mby, int bmode, int l0ref,
     ir->pmvx[1] = pL1[0]; ir->pmvy[1] = pL1[1];
 
     double j;
-    if (f->cabac) {
+    if (f->cabac || rough_rate(f)) {
         long d = dist_mb_trial(f, mbx, mby);
         if (p2) { uint64_t t = bp2_now(); bp2_dist += t - t0; t0 = t; }
         if (f->rd_abort >= 0.0 &&
@@ -8126,7 +8250,7 @@ static double rd_b_direct(y264_frame_t *f, int mbx, int mby,
         qp_load(f, &qc);
         return DBL_MAX;
     }
-    if (f->cabac) {
+    if (f->cabac || rough_rate(f)) {
         j = dist_mb_trial(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, ir, 1) / 256.0);
         escr(4, f, mbx, mby, dist_mb(f, mbx, mby), j,
              Y264_LAMJD(lam, est_bits_lb(f, ir) / 256.0));
@@ -8184,7 +8308,7 @@ static double rd_b_part(y264_frame_t *f, int mbx, int mby, int part, int combo,
     }
 
     double j;
-    if (f->cabac) {
+    if (f->cabac || rough_rate(f)) {
         j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, ir, 0) / 256.0);
         escr(3, f, mbx, mby, dist_mb(f, mbx, mby), j,
              Y264_LAMJD(lam, est_bits_lb(f, ir) / 256.0));
@@ -8440,10 +8564,8 @@ struct skip_stats;
 static int probe_bskip_strict(y264_frame_t *f, int mbx, int mby,
                               const struct skip_stats *st);
 
-static int probe_skip_g(y264_frame_t *f, int mbx, int mby, int strict, int dec,
-                        int *tol);
 static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
-                         int *tol, unsigned lskip, int cskip, int first);
+                         unsigned lskip, int cskip, int first);
 static int mv_agrees(int amx, int amy, int bmx, int bmy, int tol);
 
 /* B slice: per MB choose L0 / L1 / Bi / intra by RD. No B_Skip/direct yet, so
@@ -8871,7 +8993,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
                         sk = probe_bskip_strict(f, mbx, mby, &ast);
                     }
                 } else
-                    sk = probe_skip(f, mbx, mby, 1, 0) ? 1 : 0;
+                    sk = probe_bskip_strict(f, mbx, mby, NULL);
                 __atomic_fetch_add(&y264_dscore_skip[m], (long)sk, __ATOMIC_RELAXED);
                 if (f->dauto_acc)
                     __atomic_fetch_add(&f->dauto_acc[m], (long)sk, __ATOMIC_RELAXED);
@@ -8893,8 +9015,8 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         else skip_unsaved = 1;
 
         /* Early B_Skip (subme<=8): if the direct residual is negligible under a
- * round-to-nearest test, commit it before any ME / RD analysis. Stricter
- * than P_Skip's deadzone probe -- direct MVs are guesses. */
+ * round-to-nearest test, or P's own probe under plain_quant, commit it before
+ * any ME / RD analysis. */
         if (b8_stat_on()) { b8_stat_register(); bxa_reach++; bxa_admit++; }
         if (f->force_skip) {
             mode = 0; bl_path = 1; goto b_decided;
@@ -9472,7 +9594,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         build_b8_pred(f, mbx, mby, &i8, p8, c8);
         qp_save(f, &qc);
         encode_inter_res_tp(f, mbx, mby, p8, c8, 1, &i8, lam, 0, tp);
-        if (f->cabac) {
+        if (f->cabac || rough_rate(f)) {
             j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, &i8, 0) / 256.0);
             escr(5, f, mbx, mby, dist_mb(f, mbx, mby), j,
                  Y264_LAMJD(lam, est_bits_lb(f, &i8) / 256.0));
@@ -9497,13 +9619,17 @@ b8_done: ;
     if ((!b_intra_band_refuses(f, mby) && intra_admit_g(f, mbx, mby, b_isatd, 1))
         || best >= 1e29) {
         analyze_intra_gb(f, mbx, mby, &intra, b_isatd);
-        save_mb_nnz(f, mbx, mby, nzbuf);
-        qp_save(f, &qc);
-        y264_bs_init_count(&sb);        /* pricing only */
-        write_intra_syntax(&sb, f, mbx, mby, 23, &intra);
-        j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, y264_bs_pos_bits(&sb));
-        load_mb_nnz(f, mbx, mby, nzbuf);
-        qp_load(f, &qc);
+        if (rough_rate(f)) {
+            j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, (rough_intra_bits(f, &intra) + rough_coded_bits(f, mbx, mby)) / 256.0);
+        } else {
+            save_mb_nnz(f, mbx, mby, nzbuf);
+            qp_save(f, &qc);
+            y264_bs_init_count(&sb);        /* pricing only */
+            write_intra_syntax(&sb, f, mbx, mby, 23, &intra);
+            j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, y264_bs_pos_bits(&sb));
+            load_mb_nnz(f, mbx, mby, nzbuf);
+            qp_load(f, &qc);
+        }
         if (j < best) { best = j; mode = 3; save_mb_rec(f, mbx, mby, snap_best); }
     }
 
@@ -10982,9 +11108,10 @@ static int coef_signif(const dctcoef coef[16], int qp, int strict,
  * already in f->rec; forward-transform the residual for luma and chroma and
  * early-out on the first surviving coefficient. All-zero means the skip codes to
  * nothing (cbp 0 at the predicted MV), so it wins RD outright and we can commit it
- * without ME / partition / intra analysis. Deadzone quant (strict=0) keeps a
- * superset of what RDOQ+decimate would, so it never yields a false P_Skip; B uses
- * strict=1 (round-to-nearest) because direct MVs need a tighter gate. */
+ * without ME / partition / intra analysis. strict=0 tests the seed levels, a
+ * superset of what RDOQ+decimate keep, so it never yields a false P_Skip; B uses
+ * strict=1 (round-to-nearest) because direct MVs need a tighter gate. Without
+ * RDOQ both go through probe_plain. */
 /* the skip probe decides on the seed levels, a superset of what the coder
  * keeps: asking the trellis instead commits skips a searched vector would
  * beat. Y264_PROBE_TRELLIS=1 restores the trellis-aligned probe. */
@@ -11009,7 +11136,7 @@ static int probe_signif_rdoq(y264_frame_t *f, const dctcoef coef[16],
                              int nza, int nzb, const uint8_t *w, int *any)
 {
     dctcoef lev[16];
-    int s64 = rdoq_seed64();
+    int s64 = plain_quant(f) ? -1 : rdoq_seed64();
     if (s64 >= 0) y264_quant_4x4_f64(coef, lev, qp, s64, w);
     else          y264_quant_4x4(coef, lev, qp, 0, w, f->lev_max);
     if (ac) lev[0] = 0;
@@ -11064,38 +11191,9 @@ static int probe_signif_rdoq(y264_frame_t *f, const dctcoef coef[16],
     return msk ? decimate_mask(msk, DECIMATE_T4) : 0;
 }
 
-/* `tol`, when non-NULL, comes back 1 if this acceptance DEPARTS from the shipped
- * strict test -- either some block spent the decimation tolerance, or the
- * deadzone+trellis quantizer zeroed a coefficient that round-to-nearest would
- * have kept. 0 means the shipped test would have accepted it too.
- *
- * That is the set that owes a confirmation, and getting it wrong is
- * measurable. Committing on "the coder codes no coefficients"
- * looks tolerance-free and is not: the deadzone bin is much wider than
- * round-to-nearest, so it accepts macroblocks that carry real residual energy
- * the quantizer happens to discard at this QP, and a searched MV would often
- * have won there. Doing that lifts samsung's B early catch 51.1% -> 67.2% and
- * costs mobile +16.9% / tempete +10.9% BD-VMAF-NEG. So the departure, not the
- * decimate score, is what has to be confirmed.
- *
- * With that definition !tol is exactly the shipped accept set, which makes the
- * probe-only arm byte-identical by construction rather than by luck.
- *
- * That split is what lets the confirmation path run ONE probe instead of two.
- * Running the strict test first and the tolerant one after it costs a second
- * full quantize+trellis on every macroblock the strict test rejects, which at
- * the high operating point is nearly all of them (bus at 2500: strict catches
- * 0.0% of B, so 100% paid twice and 2.0% converted) -- and that is a net LOSS
- * before the gate has skipped anything. */
 static int probe_skip(y264_frame_t *f, int mbx, int mby, int strict, int dec)
 {
-    return probe_skip_g(f, mbx, mby, strict, dec, NULL);
-}
-
-static int probe_skip_g(y264_frame_t *f, int mbx, int mby, int strict, int dec,
-                        int *tol)
-{
-    return probe_skip_gs(f, mbx, mby, strict, dec, tol, 0, 0, -1);
+    return probe_skip_gs(f, mbx, mby, strict, dec, 0, 0, -1);
 }
 
 /* `lskip` (luma 4x4 blocks, bit by4*4+bx4) and `cskip` (both chroma planes)
@@ -11105,17 +11203,15 @@ static int probe_skip_g(y264_frame_t *f, int mbx, int mby, int strict, int dec,
  * is tested before the rest; only for an order-free verdict (see
  * probe_first_block). */
 static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
-                         int *tol, unsigned lskip, int cskip, int first)
+                         unsigned lskip, int cskip, int first)
 {
-    if (tol) *tol = 0;
     const uint8_t *lw = cqm_w4(f, 0);
     int ss = f->src_stride[0], rs = f->rec_stride[0];
     const pixel *src = f->src[0] + (mby * 16) * ss + mbx * 16;
     const pixel *pred = f->rec[0] + (mby * 16) * rs + mbx * 16;
     int bx0 = mbx * 4, by0 = mby * 4;
     /* dec: how tolerant the luma acceptance is (frame field, see mbcode.h).
- * B reaches this path only when skipdec_b asked for it; strict=1 keeps the
- * old round-to-nearest B test. dt4 is the coder's own per-block threshold,
+ * strict=1 is the round-to-nearest B test. dt4 is the coder's own per-block threshold,
  * so mode 1 accepts exactly the blocks inter_res_4x4_plane would zero. */
     if (strict) dec = 0;
     int dt4, dt8, dcON = dctdec_cfg(&dt4, &dt8);
@@ -11145,20 +11241,17 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
         int any;
         int s = probe_signif_rdoq(f, coef, f->cur_qp_scaled, f->cur_qp,
                                   2, 0, nza, nzb, lw, &any);
-        /* Same DCT, so asking the shipped test as well costs a compare walk and
- * not a second probe. Two full probes are a net loss at the high
- * point. */
-        if (tol && !*tol && coef_signif(coef, f->cur_qp_scaled, 1, lw, 0))
-            *tol = 1;
         if (!any) continue;                     /* codes to nothing either way */
         if (!dec) return 0;                     /* mode 0: any surviving level fails */
         /* mode 1, coder-consistent per block: accept what the coder zeroes */
-        if (s < dt4) { if (tol) *tol = 1; continue; }
+        if (s < dt4) continue;
         return 0;
     }
+    if (cskip) return 1;
     if (f->cf_idc == 3) {                       /* 4:4:4: chroma coded like luma */
         /* luma's transform but the coder's chroma qp, which carries the
-         * chroma offset and the qpc table */
+         * chroma offset and the qpc table. Round-to-nearest without RDOQ too:
+         * no energy limit covers these planes. */
         for (int c = 1; c <= 2; c++) {
             int css = f->src_stride[c], crs = f->rec_stride[c];
             const pixel *csrc = f->src[c] + (mby*16)*css + mbx*16;
@@ -11173,7 +11266,6 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
         }
         return 1;
     }
-    if (cskip) return 1;
     int cw = 16 / f->sub_w, ch = 16 / f->sub_h;
     int cbw = f->cbw, cbh = f->cbh, nblk = cbw * cbh;
     for (int c = 0; c < 2; c++) {
@@ -11199,9 +11291,6 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
                 probe_signif_rdoq(f, coef, f->cur_chroma_qp_scaled,
                                   f->cur_chroma_qp, 4, 1, nza, nzb, cqm_w4p(f, 0, 1 + c), &cany);
                 if (cany) return 0;
-                if (tol && !*tol &&
-                    coef_signif(coef, f->cur_chroma_qp_scaled, 1, cqm_w4p(f, 0, 1 + c), 1))
-                    *tol = 1;                   /* deadzone kept it, strict wouldn't */
             }
         }
         dctcoef dclev[Y264_CHROMA_MAXBLK], dcout[Y264_CHROMA_MAXBLK];
@@ -11211,7 +11300,7 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
     return 1;
 }
 
-/* --- Exact zero-block screen for the strict B skip probe (Y264_BSKIP_SCREEN).
+/* --- Exact zero-block screen for the skip probes (Y264_BSKIP_SCREEN).
  *
  * The strict probe accepts a B_Skip when no 4x4 of the direct residual has a
  * coefficient that survives round-to-nearest quantization and the chroma DC
@@ -11223,7 +11312,8 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
  *
  * Proof (flat matrices), for a block of residual energy E at quantizer qp:
  *  - Luma and chroma AC. coef_signif calls c_k significant iff |c_k|*mf_k >=
- *    2^(14+qp/6), i.e. iff |c_k| >= T_k = ceil(2^(14+qp/6) / mf_k).
+ *    2^(14+qp/6), i.e. iff |c_k| >= T_k = ceil(2^(14+qp/6) / mf_k). The plain
+ *    probe's T_k comes from the inter deadzone instead (bss_level1).
  *    c_k = sum_ij A[u][i]*A[v][j]*r_ij for the integer core matrix A (rows
  *    1 1 1 1 / 2 1 -1 -2 / 1 -1 -1 1 / 1 -2 2 -1, squared norms n = 4 10 4 10),
  *    so Cauchy-Schwarz gives |c_k| <= sqrt(n_u*n_v*E), and n_k*E < T_k^2 for
@@ -11241,19 +11331,40 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
  * A proven block is one the probe would pass; everything else runs the probe's
  * own test, so the verdict is the probe's exactly. Nothing downstream reads the
  * probe beyond its verdict: an accepted B_Skip codes no residual, so no
- * transform size, trellis, RDOQ or decimation ever sees it, and the tolerant
- * probes (skipdec_b, BSKIP_PROBE: deadzone + trellis) never reach the screen.
+ * transform size, trellis, RDOQ or decimation ever sees it.
  * Custom matrices and monochrome fall back to the probe. Mode 2 re-runs the
  * full probe and every proven block's transform, and aborts on a miss. */
 #define BSS_QPS 80
-static long bss_ly[BSS_QPS], bss_lc[BSS_QPS], bss_ldc420[BSS_QPS], bss_ldc422[BSS_QPS];
-static long bss_ac[BSS_QPS];
+/* The most residual energy the plain probe drops, in squared quantiser steps.
+ * Coefficients just under the deadzone can hold 20 times that, and a run of
+ * skips then smears moving text. */
+#define PLAIN_SKIP_E8       2.0     /* per 8x8 */
+#define PLAIN_SKIP_E8_REF   1.5     /* per 8x8 in a reference, where the loss carries on */
+/* The 8x8 limits halve over the 5 QPs from here: at a coarse step a skip on a
+ * blurred direct prediction shows. */
+#define PLAIN_SKIP_QP       30
+#define PLAIN_SKIP_QP_REF   34      /* in a reference */
+#define PLAIN_SKIP_E4_DRAWN 0.35    /* per 4x4 of a drawn macroblock (mb_drawn) */
+/* The largest |sum| of an 8x8's residual, in steps: what the 8x8 transform's
+ * deadzone drops. The 4x4 test alone lets a smooth gradient drift. */
+#define PLAIN_SKIP_S8       (8 * 5 / 6.0)
+/* [0] round-to-nearest, [1] the plain inter quantiser */
+static long bss_ly[2][BSS_QPS], bss_lc[2][BSS_QPS], bss_ac[2][BSS_QPS];
+static int32_t bss_thr[2][BSS_QPS];
+static long bss_ldc420[BSS_QPS], bss_ldc422[BSS_QPS];
+static long bss_e8[2][BSS_QPS], bss_e4[BSS_QPS], bss_s8[BSS_QPS];   /* the PLAIN_SKIP limits; e8[1] in a reference */
 static pthread_once_t bss_once = PTHREAD_ONCE_INIT;
-static long bss_plane_bound(int qp, int k0)
+/* the smallest |c| * mf that keeps a level */
+static long bss_level1(int qp, int plain)
+{
+    int q = 15 + qp / 6;
+    return (1L << q) - (plain ? y264_quant_inter_bias(q) : 1L << (q - 1));
+}
+static long bss_plane_bound(int qp, int k0, int plain)
 {
     static const int n[4] = { 4, 10, 4, 10 };
     const int *mfr = y264_mf4_row(qp);
-    long thr = 1L << (15 + qp / 6 - 1), best = LONG_MAX;
+    long thr = bss_level1(qp, plain), best = LONG_MAX;
     for (int k = k0; k < 16; k++) {
         long t = (thr + mfr[k] - 1) / mfr[k];       /* smallest significant |c| */
         long l = (t * t - 1) / (n[k >> 2] * n[k & 3]);
@@ -11268,11 +11379,11 @@ static long bss_plane_bound(int qp, int k0)
  * integers, with D = 16E - S^2: n_k * D <= 16 (T_k^2 - 1) proves c_k
  * insignificant. The table holds the largest D passing for every k >= 1. The
  * DC coefficient is S itself and is tested exactly. */
-static long bss_ac_bound(int qp)
+static long bss_ac_bound(int qp, int plain)
 {
     static const int n[4] = { 4, 10, 4, 10 };
     const int *mfr = y264_mf4_row(qp);
-    long thr = 1L << (15 + qp / 6 - 1), best = LONG_MAX;
+    long thr = bss_level1(qp, plain), best = LONG_MAX;
     for (int k = 1; k < 16; k++) {
         long t = (thr + mfr[k] - 1) / mfr[k];
         long l = 16 * (t * t - 1) / (n[k >> 2] * n[k & 3]);
@@ -11299,13 +11410,27 @@ static long bss_dc_h0(int qp, int is422)
     }
     return lo;
 }
+/* the share of an 8x8 limit left at `qp` */
+static double plain_skip_share(int qp, int from)
+{
+    double t = (qp - Y264_QP_BD_OFFSET - from) / 5.0;
+    return 1 - 0.5 * (t < 0 ? 0 : t > 1 ? 1 : t);
+}
 static void bss_build(void)
 {
     for (int qp = 0; qp < BSS_QPS; qp++) {
         int q = qp < 52 + Y264_QP_BD_OFFSET ? qp : 51 + Y264_QP_BD_OFFSET;
-        bss_ly[qp] = bss_plane_bound(q, 0);
-        bss_ac[qp] = bss_ac_bound(q);
-        bss_lc[qp] = bss_plane_bound(q, 1);
+        for (int plain = 0; plain < 2; plain++) {
+            bss_ly[plain][qp] = bss_plane_bound(q, 0, plain);
+            bss_ac[plain][qp] = bss_ac_bound(q, plain);
+            bss_lc[plain][qp] = bss_plane_bound(q, 1, plain);
+            bss_thr[plain][qp] = (int32_t)bss_level1(q, plain);
+        }
+        double step = 0.625 * pow(2.0, q / 6.0);
+        bss_e8[0][qp] = (long)(PLAIN_SKIP_E8 * plain_skip_share(q, PLAIN_SKIP_QP) * step * step);
+        bss_e8[1][qp] = (long)(PLAIN_SKIP_E8_REF * plain_skip_share(q, PLAIN_SKIP_QP_REF) * step * step);
+        bss_e4[qp] = (long)(PLAIN_SKIP_E4_DRAWN * step * step);
+        bss_s8[qp] = (long)(PLAIN_SKIP_S8 * step);
         long h420 = bss_dc_h0(q, 0), h422 = bss_dc_h0(q, 1);
         bss_ldc420[qp] = ((h420 + 1) * (h420 + 1) - 1) / 64;
         bss_ldc422[qp] = ((h422 + 1) * (h422 + 1) - 1) / 128;
@@ -11327,7 +11452,7 @@ static void bss_dump_register(void) { atexit(bss_dump); }
 
 /* The strict probe with some of its work already proven: luma blocks whose
  * bit is set in `lskip`, and the chroma planes when `cskip`. The tests are
- * probe_skip_g's strict ones. `nd` (mode 2) counts the 4x4 transforms run. */
+ * probe_skip_gs's strict ones. `nd` (mode 2) counts the 4x4 transforms run. */
 static int probe_strict_rest(y264_frame_t *f, int mbx, int mby, unsigned lskip, int cskip,
                              long *nd, int first)
 {
@@ -11411,9 +11536,9 @@ static int probe_first_block(const uint32_t *e4, unsigned lskip)
 
 /* The screen's verdict on a candidate: luma 4x4 blocks (bit by4*4+bx4) and
  * both chroma planes proven to have no coefficient significant under
- * round-to-nearest. The caller checks the preconditions (flat matrices, a
- * chroma format, the map). */
-static void bss_screen(y264_frame_t *f, const struct skip_stats *st,
+ * round-to-nearest, or with `plain` under the inter deadzone. The caller
+ * checks the preconditions (flat matrices, a chroma format, the map). */
+static void bss_screen(y264_frame_t *f, const struct skip_stats *st, int plain,
                        unsigned *lskip_out, int *cskip_out)
 {
     pthread_once(&bss_once, bss_build);
@@ -11423,11 +11548,11 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st,
     unsigned lskip = 0;
     int cskip = 0;
     if (qp >= 0 && qp < BSS_QPS) {
-        long ly = bss_ly[qp];
+        long ly = bss_ly[plain][qp];
         /* int32 throughout (16E and S^2 stay under 2^25, |S|*mf under 2^26),
          * branch-free so the loop vectorises */
-        int32_t lac = (int32_t)(bss_ac[qp] < INT32_MAX ? bss_ac[qp] : INT32_MAX);
-        int32_t thr = 1 << (15 + qp / 6 - 1), mf0 = y264_mf4_row(qp)[0];
+        int32_t lac = (int32_t)(bss_ac[plain][qp] < INT32_MAX ? bss_ac[plain][qp] : INT32_MAX);
+        int32_t thr = bss_thr[plain][qp], mf0 = y264_mf4_row(qp)[0];
         uint32_t lyu = (uint32_t)(ly < (long)UINT32_MAX ? ly : (long)UINT32_MAX);
         for (int k = 0; k < 16; k++)
             lskip |= (unsigned)(e4[k] <= lyu) << k;
@@ -11438,11 +11563,12 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st,
                 lskip |= (unsigned)((ak * mf0 < thr) & (dk <= lac)) << k;
             }
         if (f->cf_idc == 3) {
-            /* luma's proof at the chroma qp, as the probe tests it */
-            long lc = cqp >= 0 && cqp < BSS_QPS ? bss_ly[cqp] : -1;
+            /* luma's proof at the chroma qp, round-to-nearest as every probe
+             * tests this chroma */
+            long lc = cqp >= 0 && cqp < BSS_QPS ? bss_ly[0][cqp] : -1;
             cskip = pl[1] <= lc && pl[2] <= lc;
         } else if (cqp >= 0 && cqp < BSS_QPS) {
-            long lc = bss_lc[cqp];
+            long lc = bss_lc[plain][cqp];
             long ld = f->cf_idc == 2 ? bss_ldc422[cqp] : bss_ldc420[cqp];
             if (ld < lc) lc = ld;
             cskip = pl[1] <= lc && pl[2] <= lc;
@@ -11450,7 +11576,7 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st,
                 /* per block: the mean-removed AC proof, and the plane's DC
                  * levels computed exactly from the four block sums (each
                  * block's DC coefficient is its sum) */
-                long cac = bss_ac[cqp];
+                long cac = bss_ac[plain][cqp];
                 int ok = 1;
                 for (int c = 0; c < 2 && ok; c++) {
                     for (int b = 0; b < 4 && ok; b++) {
@@ -11579,21 +11705,100 @@ static int probe_bskip_strict(y264_frame_t *f, int mbx, int mby,
     return r;
 }
 
+static void bss_tally(unsigned lskip, int cskip, int full, long nd0, long nd1)
+{
+    static pthread_once_t reg = PTHREAD_ONCE_INIT;
+    pthread_once(&reg, bss_dump_register);
+    __atomic_fetch_add(&bss_n_call, 1L, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&bss_n_accept, (long)full, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&bss_n_ly, (long)__builtin_popcount(lskip), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&bss_n_ch, cskip ? 2L : 0L, __ATOMIC_RELAXED);
+    if (lskip == 0xffffu && cskip) __atomic_fetch_add(&bss_n_all, 1L, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&bss_nd0, nd0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&bss_nd1, nd1, __ATOMIC_RELAXED);
+}
+
+static void bss_violation(y264_frame_t *f, int mbx, int mby, const struct skip_stats *st,
+                          unsigned lskip, int cskip, int r, int full)
+{
+    fprintf(stderr, "BSKIP_SCREEN VIOLATION poc=%d mb=%d,%d qp=%d cqp=%d ssd=%ld/%ld/%ld "
+            "lskip=%04x cskip=%d screened=%d full=%d\n", f->poc, mbx, mby, f->cur_qp_scaled, f->cur_chroma_qp_scaled,
+            st->pl[0], st->pl[1], st->pl[2], lskip, cskip, r, full);
+    abort();
+}
+
+/* Text and graphics: half the horizontal neighbours equal, and contrast. */
+#define DRAWN_EQUAL 120     /* of 240 pairs */
+#define DRAWN_RANGE 16      /* 8-bit codes */
+static int mb_drawn(const pixel *s, int ss)
+{
+    int eq = 0, lo = s[0], hi = s[0];
+    for (int y = 0; y < 16; y++, s += ss) {
+        for (int x = 0; x < 15; x++) eq += s[x] == s[x + 1];
+        for (int x = 0; x < 16; x++) {
+            lo = s[x] < lo ? s[x] : lo;
+            hi = s[x] > hi ? s[x] : hi;
+        }
+    }
+    return eq >= DRAWN_EQUAL && hi - lo >= DRAWN_RANGE << (Y264_BIT_DEPTH - 8);
+}
+
+/* The skip probe under plain_quant, P and B alike: the coder's own rounding
+ * and decimation, on a residual small enough to drop. */
+static int probe_plain(y264_frame_t *f, int mbx, int mby, const struct skip_stats *st)
+{
+    struct skip_stats own;
+    if (!st) {
+        (void)ssd_mb_stats(f, mbx, mby, &own);
+        st = &own;
+    }
+    pthread_once(&bss_once, bss_build);
+    int qp = f->cur_qp_scaled;
+    const uint32_t *e4 = st->e4;
+    if (qp >= 0 && qp < BSS_QPS) {
+        for (int q = 0; q < 4; q++) {
+            const uint32_t *e = e4 + (q >> 1) * 8 + (q & 1) * 2;
+            const int32_t *s = st->s4 + (e - e4);
+            if ((long)e[0] + e[1] + e[4] + e[5] > bss_e8[f->slice_is_ref != 0][qp]) return 0;
+            if (labs((long)s[0] + s[1] + s[4] + s[5]) > bss_s8[qp]) return 0;
+        }
+        uint32_t top = 0;
+        for (int k = 0; k < 16; k++) top = e4[k] > top ? e4[k] : top;
+        if ((long)top > bss_e4[qp] &&
+            mb_drawn(f->src[0] + (mby * 16) * f->src_stride[0] + mbx * 16, f->src_stride[0]))
+            return 0;
+    }
+    unsigned lskip = 0;
+    int cskip = 0;
+    if (f->bskip_screen && !f->cqm && f->cf_idc != 0)
+        bss_screen(f, st, 1, &lskip, &cskip);
+    int r = (lskip == 0xffffu && cskip) ||
+            probe_skip_gs(f, mbx, mby, 0, 1, lskip, cskip, probe_first_block(e4, lskip));
+    if (f->bskip_screen >= 2) {
+        int full = probe_skip(f, mbx, mby, 0, 1), bad = r != full;
+        for (int k = 0; k < 16 && !bad; k++)       /* every proven block, alone */
+            if (lskip >> k & 1)
+                bad = !probe_skip_gs(f, mbx, mby, 0, 0, 0xffffu & ~(1u << k), 1, -1);
+        if (!bad && cskip) bad = !probe_skip_gs(f, mbx, mby, 0, 0, 0xffffu, 0, -1);
+        if (bad) bss_violation(f, mbx, mby, st, lskip, cskip, r, full);
+        bss_tally(lskip, cskip, full, 0, 0);
+    }
+    return r;
+}
+
 static int probe_bskip_strict_in(y264_frame_t *f, int mbx, int mby,
                                  const struct skip_stats *st)
 {
     int mode = f->bskip_screen;
+    if (plain_quant(f)) return probe_plain(f, mbx, mby, st);
     if (!mode || !st || f->cqm || f->cf_idc == 0) return probe_skip(f, mbx, mby, 1, 0);
-    const long *pl = st->pl;
     const uint32_t *e4 = st->e4;
     unsigned lskip;
     int cskip;
-    bss_screen(f, st, &lskip, &cskip);
+    bss_screen(f, st, 0, &lskip, &cskip);
     int r = (lskip == 0xffffu && cskip) ? 1
           : probe_strict_rest(f, mbx, mby, lskip, cskip, NULL, probe_first_block(e4, lskip));
     if (mode >= 2) {
-        static pthread_once_t reg = PTHREAD_ONCE_INIT;
-        pthread_once(&reg, bss_dump_register);
         int full = probe_skip(f, mbx, mby, 1, 0);
         int bad = r != full;
         for (int k = 0; k < 16 && !bad; k++)       /* every proven block, alone */
@@ -11603,19 +11808,8 @@ static int probe_bskip_strict_in(y264_frame_t *f, int mbx, int mby,
         long nd0 = 0, nd1 = 0;
         (void)probe_strict_rest(f, mbx, mby, 0, 0, &nd0, -1);
         if (!(lskip == 0xffffu && cskip)) (void)probe_strict_rest(f, mbx, mby, lskip, cskip, &nd1, -1);
-        if (bad) {
-            fprintf(stderr, "BSKIP_SCREEN VIOLATION poc=%d mb=%d,%d qp=%d cqp=%d ssd=%ld/%ld/%ld "
-                    "lskip=%04x cskip=%d screened=%d full=%d\n", f->poc, mbx, mby, f->cur_qp_scaled, f->cur_chroma_qp_scaled,
-                    pl[0], pl[1], pl[2], lskip, cskip, r, full);
-            abort();
-        }
-        __atomic_fetch_add(&bss_n_call, 1L, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&bss_n_accept, (long)full, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&bss_n_ly, (long)__builtin_popcount(lskip), __ATOMIC_RELAXED);
-        __atomic_fetch_add(&bss_n_ch, cskip ? 2L : 0L, __ATOMIC_RELAXED);
-        if (lskip == 0xffffu && cskip) __atomic_fetch_add(&bss_n_all, 1L, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&bss_nd0, nd0, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&bss_nd1, nd1, __ATOMIC_RELAXED);
+        if (bad) bss_violation(f, mbx, mby, st, lskip, cskip, r, full);
+        bss_tally(lskip, cskip, full, nd0, nd1);
     }
     return r;
 }
@@ -11716,6 +11910,7 @@ static int probe_pskip(y264_frame_t *f, int mbx, int mby, int smvx, int smvy,
                        const struct skip_stats *st)
 {
     const uint32_t *e4 = st ? st->e4 : NULL;
+    const int plain = plain_quant(f);
     (void)smvx; (void)smvy;
     /* The B skip screen's proof carries over. This probe seeds each block
      * with a rounding bias of 32/64 or less, so a block with no coefficient
@@ -11727,10 +11922,10 @@ static int probe_pskip(y264_frame_t *f, int mbx, int mby, int smvx, int smvy,
     int s64 = rdoq_seed64();
     struct cqp_save sv;
     skip_clift_on(f, mbx, mby, &sv);
-    if (f->bskip_screen && st && !f->cqm && f->cf_idc != 0 && s64 >= 0 && s64 <= 32)
-        bss_screen(f, st, &lskip, &cskip);
-    int r = probe_skip_gs(f, mbx, mby, 0, 0, NULL, lskip, cskip,
-                          probe_first_block(e4, lskip));
+    if (!plain && f->bskip_screen && st && !f->cqm && f->cf_idc != 0 && s64 >= 0 && s64 <= 32)
+        bss_screen(f, st, 0, &lskip, &cskip);
+    int r = plain ? probe_plain(f, mbx, mby, st)
+                  : probe_skip_gs(f, mbx, mby, 0, 0, lskip, cskip, probe_first_block(e4, lskip));
     skip_clift_off(f, &sv);
     if (r && flat_skip_dc_on() && flat_skip_dc_lost(f, mbx, mby, st))
         r = 0;
@@ -11841,6 +12036,7 @@ static long est_inter_mb_bits_inner(y264_frame_t *f, int mbx, int mby,
 static long est_inter_mb_bits(y264_frame_t *f, int mbx, int mby,
                               const struct inter_result *ir)
 {
+    if (rough_rate(f)) return rough_p_bits(f, ir) + rough_coded_bits(f, mbx, mby);
     IP_SCOPE_B(IP_RDBITS);
     NLED(est_mb, 1);
     if (est_twice_on()) (void)est_inter_mb_bits_inner(f, mbx, mby, ir);
@@ -11978,6 +12174,7 @@ static long est_b_bits_inner(y264_frame_t *f, int mbx, int mby,
 static long est_b_bits(y264_frame_t *f, int mbx, int mby,
                        const struct inter_result *ir, int direct)
 {
+    if (rough_rate(f)) return rough_b_bits(f, ir, direct) + rough_coded_bits(f, mbx, mby);
     IP_SCOPE_B(IP_RDBITS);
     if (est_twice_on()) (void)est_b_bits_inner(f, mbx, mby, ir, direct);
     return est_b_bits_inner(f, mbx, mby, ir, direct);
@@ -12008,6 +12205,7 @@ static long est_b_skip_bits_inner(y264_frame_t *f, int mbx, int mby)
 
 static long est_b_skip_bits(y264_frame_t *f, int mbx, int mby)
 {
+    if (rough_rate(f)) return 256;
     if (est_twice_on()) (void)est_b_skip_bits_inner(f, mbx, mby);
     return est_b_skip_bits_inner(f, mbx, mby);
 }
@@ -12102,6 +12300,7 @@ static long est_commit_inter_emit(y264_frame_t *f, int mbx, int mby, int base, i
 
 static long est_commit_b(y264_frame_t *f, int mbx, int mby, const struct b_rec *r)
 {
+    if (rough_rate(f) && !f->rb) return 0;
     if (r->mode == 0) return est_commit_skip(f, mbx, mby, 24);
     if (r->mode == 1 || r->mode == 2)
         return est_commit_inter_emit(f, mbx, mby, 24, r->mode, &r->u.ir);
@@ -12150,6 +12349,7 @@ static int mb_codes_qpd(const y264_frame_t *f, const struct p_mb *r)
  * returns the estimated bits (x256) for the est-vs-real self-check. */
 static long est_commit_p(y264_frame_t *f, int mbx, int mby, const struct p_mb *r)
 {
+    if (rough_rate(f) && !f->rb) return 0;
     if (r->eff_skip) return est_commit_skip(f, mbx, mby, 11);
     if (r->mode == 1) return est_commit_inter_emit(f, mbx, mby, 11, 0, &r->u.ires);
     y264_cabac_t *c = f->cabac;
@@ -12543,10 +12743,12 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         NLED_SITE(Y264_LED_SITE_PINTRA);
         analyze_intra_g(f, mbx, mby, &intra, best_satd);
         NLED_SITE(Y264_LED_SITE_PME);
-        {
+        long ibits;
+        if (rough_rate(f)) {
+            ibits = (rough_intra_bits(f, &intra) + rough_coded_bits(f, mbx, mby)) >> 8;
+        } else {
             save_mb_nnz(f, mbx, mby, nzbuf);
             struct qp_chain qc; qp_save(f, &qc);
-            long ibits;
             if (f->cabac && p_intra_cabac_on()) {
                 ibits = est_intra_mb_bits(f, mbx, mby, &intra, f->slice_type) >> 8;
             } else {
@@ -12554,10 +12756,10 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
                 write_intra_syntax(&sb, f, mbx, mby, 5, &intra);
                 ibits = y264_bs_pos_bits(&sb);
             }
-            j_intra = dist_mb(f, mbx, mby) + Y264_LAMJ(lam, ibits);
             load_mb_nnz(f, mbx, mby, nzbuf);
             qp_load(f, &qc);
         }
+        j_intra = dist_mb(f, mbx, mby) + Y264_LAMJ(lam, ibits);
         if (intra.i16_refused) j_intra = -1;    /* screened out: no intra candidate */
         /* rec currently holds the intra reconstruction. */
         STG_END();  /* STG_INTRA */

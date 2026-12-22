@@ -475,7 +475,9 @@ typedef struct {
  * at subme 6 and below */
     int lr_settle;          /* end the lowres block search at its predictor
  * when that leaves under this much SAD per lowres
- * pixel (0 = off; see explicit_set) */
+ * pixel (0 = off; see explicit_set). At subme 4 and
+ * below, B frames' anchor searches ignore this and
+ * lr_subgate */
     int lr_subgate;         /* skip the lowres subpel refine when the
  * whole-pel winner is under this much SATD per
  * lowres pixel (0 = off) */
@@ -506,7 +508,7 @@ typedef struct {
     int trellis;            /* RDOQ placement, x264-compatible: 0 = off (plain   [x264-ok]
  * deadzone quantiser everywhere), 1 = on the final
  * macroblock only, 2 = in every mode decision.
- * Default 1. */
+ * Default 1; the presets below faster set 0. */
 
     struct {
         int method;         /* YAH264_RC_CQP / _CRF / _ABR / _2PASS. The first

@@ -30,6 +30,10 @@ by `bframes+1` frames, or by 1 at superfast and 2 at ultrafast. That's
 `--sync-lookahead`, which costs latency and never changes a bit, as
 [threading](threading.md) explains.
 
+At `--subme 4` and below, a B frame's search against its two anchors is
+cheaper. It stops at whole-pel and takes its predictor unsearched where that
+leaves a SAD under 2 per lowres pixel.
+
 **mb-tree.** The walk starts at the end of the window and works back. Each
 block passes the share of its cost that prediction saves, `1 - inter/intra`,
 onto the blocks it predicts from, splatted along its lowres motion vector.
@@ -165,9 +169,10 @@ coefficients, `J -= psy * sum_AC |fdct(pred + res)|`. As a tuning knob it's
 set to 1.0 by `--tune grain` and to 0.5 by the film and animation tunes. It
 also turns on automatically per frame: when at least 75% of a frame's
 macroblocks have luma variance under 25, that frame's psy-trellis runs at no
-less than 1.2 inside the Viterbi trellis. Because the gate reads only the
-source frame, it's deterministic at any thread count. On the corpus it fires
-on sintel and nothing else.
+less than 1.2 inside the Viterbi trellis. At `--trellis 0`, the default at
+`veryfast` and below, there's no trellis and neither does anything. Because the
+gate reads only the source frame, it's deterministic at any thread count. On
+the corpus it fires on sintel and nothing else.
 
 **Scene cuts.** A frame is a cut candidate when its lowres `min(intra, inter)`
 cost against the previous frame reaches `(1 - bias) * intra`. The bias rises

@@ -62,8 +62,30 @@ and up, B list 0 refines only the winning reference at quarter-pel.
 At `--subme 8` and below, a P macroblock goes through these steps:
 
 1. **Fast P-skip probe.** If the skip residual quantizes to nothing under the
-   seed quantizer, the macroblock commits skip before any search.
+   seed quantizer, the macroblock commits skip before any search. The seed
+   rounds to nearest, so the probe keeps what RDOQ might.
    `--no-fast-pskip` turns it off.
+
+   At `--trellis 0` and `--subme 6` or below, P and B share a probe with the
+   coder's own deadzone and decimation. Since a residual just under the
+   deadzone can still show, the probe also limits the energy of the luma
+   residual, in squared quantizer steps:
+
+   | luma block | most energy |
+   |---|--:|
+   | 8x8 in a reference picture | 1.5 to QP 34, down to 0.75 at QP 39 |
+   | 8x8 in any other picture | 2 to QP 30, down to 1 at QP 35 |
+   | 4x4 in a drawn macroblock | 0.35 |
+
+   A macroblock is drawn when half its horizontal neighbors are equal and its
+   range is 16 codes or more, which text and graphics are. Without these limits
+   scrolling text smears. The 8x8 limits tighten at high QP, where a skip on a
+   blurred direct prediction shows and its neighbors inherit the vectors.
+
+   The probe also refuses an 8x8 whose luma residual sums to more than 6.7
+   steps, the most that the deadzone of the 8x8 transform drops. Without that
+   a smooth moving gradient drifts. No limit covers chroma. In 4:4:4 it rounds
+   to nearest instead of taking the deadzone.
 
    With `--weightp 1` or `2`, the probe refuses skip on a flat macroblock
    whose residual keeps an Intra16x16 DC level, once the picture's mean has
@@ -97,11 +119,13 @@ At `--subme 8` and below, a P macroblock goes through these steps:
    against over-splitting at low rates, the 16x16. That's one or two RD
    encodes instead of four. At `--subme 6` and below (fast and faster
    presets) the intra screen comes first. When it refuses intra, the SATD
-   winner is encoded once, with RDOQ, and its RD cost is compared with skip's.
+   winner is encoded once, with the final quantizer (RDOQ, or the deadzone at
+   `--trellis 0`), and its RD cost is compared with skip's.
    The 16x16 isn't tried.
 7. **Intra screen.** I_16x16 modes are scored by SATD without a transform.
    Intra gets an RD trial only under 1.5x the inter winner's SATD (1x at
-   `--subme 6` and below), or 0.75x on B macroblocks.
+   `--subme 6` and below, or 1.125x there at `--trellis 0`), or 0.75x on B
+   macroblocks.
 
 With [`--weightp`](options.md), a slice can hold a plain copy of reference 0
 for letterbox bars. At any `--subme`, a macroblock that reaches into the bars
@@ -112,7 +136,12 @@ a bar's edge takes the better copy. Bars that fade with the picture keep the
 weighted copy and skip.
 
 CABAC P macroblocks price intra trials with the CABAC rate estimate at any
-`--subme`.
+`--subme`. At `--trellis 0` and `--subme 6` or below, P and B macroblocks
+count instead: 5 bits per coefficient plus header, reference and vector bits.
+Under CABAC a coded macroblock pays up to 2 more where its neighbors skip. SATD
+picks most modes there. The count settles skip against coded, inter against
+intra, the intra block size, B_8x8, and the 16x16 encoded as insurance in step
+6. 4:4:4 keeps the estimate.
 
 Medium picks the transform size up front from SA8D against SATD. `--subme 9`
 and up encode both and let RD pick.
@@ -125,6 +154,10 @@ up, run RDOQ in every trial. Under CABAC, medium's RDOQ is one reverse Viterbi
 pass with transform-domain distortion and running context rate. CAVLC and
 psy-trellis blocks use a greedy search: one toward-zero pass at medium, to
 convergence at `--subme 9` and up.
+
+`veryfast` and below run `--trellis 0`: the plain deadzone everywhere, a third
+of a step on intra blocks and a sixth on inter. Because the pick is encoded
+once, there's no second encode at the commit.
 
 Because RDOQ seeds from round-to-nearest, a marginal coefficient always
 enters as {q-1, q}. RD decides whether it stays.
@@ -157,6 +190,7 @@ level of 2 or more forces a keep. `--no-dct-decimate` disables it.
 | Ref-0 exit at K=1200 | against K=600, shields, the worst clip on wall, is 8.4% faster at one thread. fourpeople pays +1.90%. The CRF band median reads 0.00% because the exit doesn't run at CIF |
 | Intra admission at 1.5x (P) and 0.75x (B) | 1.5x is BD-neutral for 1.06x CIF and 1.11x 720p in pure C. Because B intra wins a few dozen macroblocks in 300,000, its margin is tighter |
 | RDOQ on the winner only at medium (`--trellis 1`) | 1.18x faster at CIF and 1.29x at 720p in pure C, for a +0.36% CRF-band median (sintel +3.87% is the worst clip) |
+| No RDOQ at `veryfast` and below (`--trellis 0`) | with the skip probe, counted rate and intra margin it brings, saves 23% of one-thread CPU at veryfast against `--trellis 1`. On ten 1080p clips at CRF 19-32 they cost 14% BD-VMAF together on camera and screen content and 20% on game footage. What's left of the lead over x264 veryfast is 5% and 21% |
 | Viterbi RDOQ under CABAC at medium | -1.94% median against the greedy search on the CRF band, and 1.1-1.3x faster |
 | Intra RDOQ lambda ramped to zero below a source variance of 8 | without it RDOQ drops the small levels in smooth gradients. The I frame then bands |
 | Round-to-nearest RDOQ seed | a deadzone seed drops would-be level-1 coefficients with no RD look. Round-to-nearest gained on the corpus mean, most on park_joy, with no clip worse |
@@ -190,6 +224,8 @@ each row on its own:
 | A 9/8 intra admission margin | no quality gain: it reads neutral against 1.5x (median 0.00%, worst sintel +0.29%). Whether its speed is worth taking is open |
 | Decimate head weight 2 | +1.09% mean, sintel +9.6%: lets an adjacent nonzero pair be dropped |
 | Decimate threshold 4 with the shipped table, or thresholds 6/4 | +0.92% mean at 4, sintel +9.1%. RDOQ already drops marginal coefficients, so 6/4 over-decimates |
+| Retune the deadzone for `--trellis 0` | flat on camera and game clips around a sixth of a step on inter blocks and a third on intra: 8/64 to 14/64 and 16/64 to 26/64 read within a point or two. 22/64 inter loses 5-7% BD. Static text wants round-to-nearest intra: 9% on a synthetic page, but -1.6% to +1.9% on a screen recording |
+| Round-to-nearest intra on text macroblocks only, at `--trellis 0` | 2% on the screen recording, which stays 20% behind x264, and within 1.1% either way on seven other clips |
 | A top-1 SATD gate between 16x16 Bi and uni at medium | bus loses. Co-clustered modes need to both reach RD. `--subme 6` and below take it for speed |
 
 ## Open questions
