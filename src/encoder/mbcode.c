@@ -9879,13 +9879,15 @@ static struct b_rec *analyze_b_slice(y264_frame_t *f, struct qp_chain *out_qc0,
                     wpp_end_save(f, wpp_end, bc->est_ctx);
                 }
             }
-        /* serial QPY-chain resolve */
-        qp_load(f, &qc0);
-        for (int mby = 0; mby < f->hmb; mby++)
-            for (int mbx = 0; mbx < f->wmb; mbx++) {
-                mb_qp_pre(f, mbx, mby);
-                commit_qpy(f, mbx, mby, b_codes_qpd(f, REC_AT(f, recs, mby * f->wmb + mbx)));
-            }
+        if (!(done_1a && f->row_done)) {    /* serial QPY-chain resolve
+                                             * (staircase did it per row) */
+            qp_load(f, &qc0);
+            for (int mby = 0; mby < f->hmb; mby++)
+                for (int mbx = 0; mbx < f->wmb; mbx++) {
+                    mb_qp_pre(f, mbx, mby);
+                    commit_qpy(f, mbx, mby, b_codes_qpd(f, REC_AT(f, recs, mby * f->wmb + mbx)));
+                }
+        }
         *out_qc0 = qc0;
         memcpy(out_slice_ctx, slice_ctx, sizeof slice_ctx);
         return recs;
@@ -9923,13 +9925,15 @@ static struct b_rec *analyze_b_slice(y264_frame_t *f, struct qp_chain *out_qc0,
                     set_mb_intra_motion(f, mbx, mby);
                 }
             }
-    /* 1b: serial QPY-chain resolve */
-    qp_load(f, &qc0);
-    for (int mby = 0; mby < f->hmb; mby++)
-        for (int mbx = 0; mbx < f->wmb; mbx++) {
-            mb_qp_pre(f, mbx, mby);
-            commit_qpy(f, mbx, mby, b_codes_qpd(f, REC_AT(f, recs, mby * f->wmb + mbx)));
-        }
+    if (!(done_1a && f->row_done)) {        /* 1b: serial QPY-chain resolve
+                                             * (staircase did it per row) */
+        qp_load(f, &qc0);
+        for (int mby = 0; mby < f->hmb; mby++)
+            for (int mbx = 0; mbx < f->wmb; mbx++) {
+                mb_qp_pre(f, mbx, mby);
+                commit_qpy(f, mbx, mby, b_codes_qpd(f, REC_AT(f, recs, mby * f->wmb + mbx)));
+            }
+    }
 
     *out_qc0 = qc0;
     return recs;
@@ -12888,18 +12892,19 @@ struct p_wf {
  * the row's LAST cell completes, so the trailing per-row deblock (which needs
  * final per-MB QPs) never waits for the frame-level serial resolve -- which the
  * caller SKIPS when row_done is set. Byte-identical to that serial resolve:
- * same chain-in (row r-1's chain-out), same per-MB ops, raster order. codes_qpd
- * is a callback so the P and (identically-shaped) record types share this. */
+ * same chain-in (row r-1's chain-out), same per-MB ops, raster order. The row's
+ * records are P or B, the other NULL. */
 static void wf_row_qpy_resolve(y264_frame_t *f, int r, int wmb,
                                const struct qp_chain *qc_in, struct qp_chain *qc_out,
-                               const struct p_mb *recs)
+                               const struct p_mb *precs, const struct b_rec *brecs)
 {
     struct qp_chain hold;
     qp_save(f, &hold);                  /* protect this worker's analysis chain */
     qp_load(f, qc_in);
     for (int x = 0; x < wmb; x++) {
         mb_qp_pre(f, x, r);
-        commit_qpy(f, x, r, mb_codes_qpd(f, REC_AT(f, recs, x)));
+        commit_qpy(f, x, r, brecs ? b_codes_qpd(f, REC_AT(f, brecs, x))
+                                  : mb_codes_qpd(f, REC_AT(f, precs, x)));
     }
     qp_save(f, qc_out);
     qp_load(f, &hold);
@@ -12935,7 +12940,7 @@ static void p_wf_cell(void *ctx, int idx, int r, int c)
     }
     if (f->row_done && c == w->wmb - 1) {   /* staircase: row r fully analyzed */
         wf_row_qpy_resolve(f, r, w->wmb, r == 0 ? &w->qc0 : &w->rowqc[r - 1],
-                           &w->rowqc[r], REC_AT(f, w->recs, r * w->wmb));
+                           &w->rowqc[r], REC_AT(f, w->recs, r * w->wmb), NULL);
         f->row_done(f->row_done_ctx, r);
     }
 }
@@ -12973,6 +12978,8 @@ struct b_wf {
     long          lam;
     int8_t      (*nzbuf)[16 + 32];
     pixel       (*snap_best)[P_WF_SNAP];
+    struct qp_chain qc0;                    /* staircase inline 1b (see p_wf) */
+    struct qp_chain *rowqc;
 };
 static void b_wf_init(void *ctx, int idx)
 {
@@ -13006,6 +13013,11 @@ static void b_wf_cell(void *ctx, int idx, int r, int c)
     } else {
         author_intra_residual(f, c, r, &rec->u.intra);
     }
+    if (f->row_done && c == w->wmb - 1) {   /* staircase: row r fully analyzed */
+        wf_row_qpy_resolve(f, r, w->wmb, r == 0 ? &w->qc0 : &w->rowqc[r - 1],
+                           &w->rowqc[r], NULL, REC_AT(f, w->recs, r * w->wmb));
+        f->row_done(f->row_done_ctx, r);
+    }
 }
 static int b_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam, int wt)
 {
@@ -13014,11 +13026,15 @@ static int b_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam, int
     struct b_wf w = { f, ntp_pool_slot(pool, 0, (size_t)wt * sizeof(y264_frame_t)),
                       recs, f->wmb, mlam, lam,
                       ntp_pool_slot(pool, 3, (size_t)wt * sizeof(int8_t[16 + 32])),
-                      ntp_pool_slot(pool, 1, (size_t)wt * sizeof(pixel[P_WF_SNAP])) };
-    int ok = w.fc && w.nzbuf  && w.snap_best;
+                      ntp_pool_slot(pool, 1, (size_t)wt * sizeof(pixel[P_WF_SNAP])),
+                      {0, 0, 0},
+                      ntp_pool_slot(pool, 7, (size_t)f->hmb * sizeof(struct qp_chain)) };
+    qp_save(f, &w.qc0);
+    int ok = w.fc && w.nzbuf  && w.snap_best && w.rowqc;
     if (ok) {
         ntp_prof_tag("analyze_B");
         ntp_pair_hint();
+        if (f->row_done) ntp_tail_hint(f->row_tail, f->row_done_ctx);
         ntp_wavefront_gated(pool, f->hmb, f->wmb, b_wf_init,
                             b_wf_cell, &w, f->row_ready, f->row_gate_ctx);
     }
@@ -13102,7 +13118,7 @@ static void pcb_wf_cell(void *ctx, int idx, int r, int c)
     wpp_end_save(f, WPP_END(w->wpp, f->hmb, r), cb->est_ctx);
     if (f->row_done && c == w->wmb - 1) {   /* staircase: row r fully analyzed */
         wf_row_qpy_resolve(f, r, w->wmb, r == 0 ? &w->qc0 : &w->rowqc[r - 1],
-                           &w->rowqc[r], REC_AT(f, w->recs, r * w->wmb));
+                           &w->rowqc[r], REC_AT(f, w->recs, r * w->wmb), NULL);
         f->row_done(f->row_done_ctx, r);
     }
 }
@@ -13145,6 +13161,8 @@ struct bcb_wf {
     const uint8_t *slice_ctx;
     int8_t      (*nzbuf)[16 + 32];
     pixel       (*snap_best)[P_WF_SNAP];
+    struct qp_chain qc0;                    /* staircase inline 1b (see p_wf) */
+    struct qp_chain *rowqc;
 };
 static void bcb_wf_init(void *ctx, int idx)
 {
@@ -13194,6 +13212,11 @@ static void bcb_wf_cell(void *ctx, int idx, int r, int c)
     if (f->rb) f->rb[r] += eb;
     if (c == wpp_snap_col(f)) memcpy(w->wpp[r], cb->est_ctx, Y264_CABAC_CTX);
     wpp_end_save(f, WPP_END(w->wpp, f->hmb, r), cb->est_ctx);
+    if (f->row_done && c == w->wmb - 1) {   /* staircase: row r fully analyzed */
+        wf_row_qpy_resolve(f, r, w->wmb, r == 0 ? &w->qc0 : &w->rowqc[r - 1],
+                           &w->rowqc[r], NULL, REC_AT(f, w->recs, r * w->wmb));
+        f->row_done(f->row_done_ctx, r);
+    }
 }
 static int bcb_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam,
                       int wt, const uint8_t *slice_ctx)
@@ -13205,11 +13228,15 @@ static int bcb_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam,
                         ntp_pool_slot(pool, 5, (size_t)wt * sizeof(y264_cabac_t)), recs, f->wmb,
                         mlam, lam, wpp, slice_ctx,
                         ntp_pool_slot(pool, 3, (size_t)wt * sizeof(int8_t[16 + 32])),
-                          ntp_pool_slot(pool, 1, (size_t)wt * sizeof(pixel[P_WF_SNAP])) };
-    int ok = wpp && w.fc && w.cb && w.nzbuf  && w.snap_best;
+                          ntp_pool_slot(pool, 1, (size_t)wt * sizeof(pixel[P_WF_SNAP])),
+                          {0, 0, 0},
+                        ntp_pool_slot(pool, 7, (size_t)f->hmb * sizeof(struct qp_chain)) };
+    qp_save(f, &w.qc0);
+    int ok = wpp && w.fc && w.cb && w.nzbuf  && w.snap_best && w.rowqc;
     if (ok) {
         ntp_prof_tag("analyze_Bcb");
         ntp_pair_hint();
+        if (f->row_done) ntp_tail_hint(f->row_tail, f->row_done_ctx);
         ntp_wavefront_gated(pool, f->hmb, f->wmb, bcb_wf_init,
                             bcb_wf_cell, &w, f->row_ready, f->row_gate_ctx);
     }

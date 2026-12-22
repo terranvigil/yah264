@@ -146,6 +146,14 @@ if rc_python.found()
     timeout : 300)
 endif
 
+# overlapped rows on a frame pool: the stream decodes to the encoder's own
+# reconstruction under each rate control
+if rc_python.found() and get_option('bit_depth') == 8
+  test('threaded_recon', rc_python,
+    args : [files('threaded_recon_check.py'), reconcmp],
+    timeout : 300)
+endif
+
 # Live control through the CLI: bad --control logs refused before a byte is
 # written, a live --control-fd run replayed from its --control-out log, and,
 # when tests/corpus has foreman, how a 10x step down lands

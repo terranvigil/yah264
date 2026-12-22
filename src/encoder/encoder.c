@@ -13304,6 +13304,7 @@ struct fpipe_leaf {
  * half-pel and colocated motion. Correlated 20/20 with the differing runs
  * when this was the slot pointer. */
     struct dpb_bag commit_bag;
+    int     commit_fresh;       /* commit_bag came from the pool */
 };
 
 /* One leaf's private buffer set (shared by the fpipe pair and the staircase's
@@ -14991,7 +14992,8 @@ static struct dpb_entry *stair_dpb_commit_begin(yah264_encoder_t *e,
  * slot's plane. Pooled, the leaf's next-burst target comes from the pool
  * and the slot's old buffers are parked; unpooled it is the old in-place
  * swap behind the reader wait. */
-    if (!dpbp_recycle(e, d, L->rec)) {
+    L->commit_fresh = dpbp_recycle(e, d, L->rec);
+    if (!L->commit_fresh) {
         stair_slot_readers_wait(e, d, self);
         for (int c = 0; c < 3; c++) {
             pixel *t = d->plane[c]; d->plane[c] = L->rec[c]; L->rec[c] = t;
@@ -15402,9 +15404,9 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
 }
 
 /* v5 reference-B runner: the anchor runner's shape, on a leaf. Its analyze is a
- * gated job on the shared pool (its own list-1 is the in-flight anchor). A B
- * analyze fires no per-row hooks, so this thread trails every row after it, and
- * the entropy emit starts after the last one -- the CAVLC intra path rewrites
+ * gated job on the shared pool (its own list-1 is the in-flight anchor). The
+ * workers trail its rows as they finish and this thread trails the rest, and the
+ * entropy emit starts after the last one -- the CAVLC intra path rewrites
  * the motion field the trailing bS and colmv reads walk. Everything it touches
  * is leaf-private plus its DPB slot's content, so it overlaps its own leaves
  * freely. */
@@ -15425,15 +15427,23 @@ static void stair_refb_runner_task(void *arg)
 }
 
 /* Launch the burst's reference B into its own pipeline and RETURN. Its rows
- * become consumable (deblock -> borders -> DPB hpel band -> colmv -> publish)
- * once its whole analysis is done, so the leaves that follow in coding order
- * wait for that but not for its emit. The DPB bookkeeping already ran at its
+ * become consumable one at a time (deblock -> borders -> DPB hpel band -> colmv
+ * -> publish), so the leaves that follow in coding order start against its
+ * watermark instead of its completion. The DPB bookkeeping already ran at its
  * prep (v4's commit_begin); the runner commits the content and then fires the
  * burst's refb_done. */
 static void stair_launch_refb(yah264_encoder_t *e, struct stair_burst *B,
                               struct fpipe_leaf *L)
 {
     struct stair_chain *C = stair_ch(e->st, B);
+    /* In a recycled slot the rows would overwrite the half-pel planes of the
+     * picture it held, which this B and its anchor may still be searching. The
+     * runner then trails them all after the analysis. */
+    if (L->commit_fresh) {
+        L->f.row_done = stair_row_done;
+        L->f.row_tail = stair_trail;
+        L->f.row_done_ctx = &C->rprog;
+    }
     C->refb_pipe = L;
     ntp_bg_submit(C->brunner, stair_refb_runner_task, C);
 }
