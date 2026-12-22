@@ -1776,6 +1776,19 @@ static int plain_quant(const y264_frame_t *f)
     return f->trellis == 0 && satd_pick_on(f->subme);
 }
 
+/* The flat bit counts plain_quant's trials price: per coefficient, and per
+ * macroblock header without its references and vectors. */
+#define ROUGH_COEF_BITS   5
+#define ROUGH_INTER_BITS  3     /* mb_type, cbp and qp delta */
+#define ROUGH_B_MODE_BITS 2     /* the list choice, per partition */
+#define ROUGH_INTRA_BITS  12    /* the same and the chroma mode */
+#define ROUGH_I8_BITS     12    /* 4 prediction modes at 3 */
+#define ROUGH_I4_BITS     40    /* 16 at 2.5 */
+static int rough_rate(const y264_frame_t *f)
+{
+    return plain_quant(f) && f->cf_idc != 3;
+}
+
 static int trellis_commit_on(int subme, int trellis)
 {
     /* trellis 2 = RDOQ in every mode decision, so the commit-only placement is
@@ -2896,6 +2909,7 @@ static inline int intra_mode_bits(int hit)
 static long encode_luma4x4(y264_frame_t *f, int mbx, int mby, struct i4_result *r,
                            long lam, long jlim, long *dist_out)
 {
+    const int rough = rough_rate(f) && f->slice_type != 0;
     const int trel = rd_trellis(f);   /* hoisted: one TLS walk per block loop */
     int ss = f->src_stride[0], rs = f->rec_stride[0];
     int ms = f->i4mode_stride;
@@ -2974,7 +2988,7 @@ static long encode_luma4x4(y264_frame_t *f, int mbx, int mby, struct i4_result *
             dist += ssd_block(f->src[0] + qy * ss + qx, ss, f->rec[0] + qy * rs + qx, rs, 8, 8);
         }
         bits += intra_mode_bits(best_mode == pred_mode);
-        if (nz) bits += block_bits(r->lev[blk], 16);
+        if (nz) bits += rough ? ROUGH_COEF_BITS * nz : block_bits(r->lev[blk], 16);
         if (blk < 15 && dist + Y264_LAMJ(lam, bits) >= jlim)
             return -1;
     }
@@ -3014,6 +3028,7 @@ static int topright8_avail(const intra_nb_t *nb, int blk)
 static long encode_luma8x8(y264_frame_t *f, int mbx, int mby, struct i8_result *r,
                            long lam, long jlim, long *dist_out)
 {
+    const int rough = rough_rate(f) && f->slice_type != 0;
     const int trel = rd_trellis(f);   /* hoisted: one TLS walk per block loop */
     int ss = f->src_stride[0], rs = f->rec_stride[0];
     int ms = f->i4mode_stride;
@@ -3111,7 +3126,9 @@ static long encode_luma8x8(y264_frame_t *f, int mbx, int mby, struct i8_result *
         }
         dist += ssd_block(src, ss, rec, rs, 8, 8);
         bits += intra_mode_bits(best_mode == pred_mode);
-        if (nz) {
+        if (rough) {
+            bits += ROUGH_COEF_BITS * nz;
+        } else if (nz) {
             /* the four interleaved sub-blocks priced in place, off the
              * scan-order mask the quantiser handed back */
             NLED(cavlc_scratch, 4);
@@ -3565,8 +3582,16 @@ struct intra_mb {
  * side-info penalty. Chroma is identical across luma modes and cancels. The
  * I_NxN twins are summed inside encode_luma4x4/8x8, block by block, so a trial
  * can stop early. */
-static long i16_luma_bits(const struct luma_result *lr)
+static int i16_nz(const struct luma_result *lr)
 {
+    int nz = nz_count(lr->dc_scan, 16);
+    if (lr->cbp_luma)
+        for (int b = 0; b < 16; b++) nz += lr->ac_nnz[b];
+    return nz;
+}
+static long i16_luma_bits(const y264_frame_t *f, const struct luma_result *lr)
+{
+    if (rough_rate(f) && f->slice_type != 0) return ROUGH_COEF_BITS * i16_nz(lr);
     long b = block_bits(lr->dc_scan, 16);
     if (lr->cbp_luma)
         for (int i = 0; i < 16; i++)
@@ -3817,7 +3842,7 @@ static void analyze_intra_sz(y264_frame_t *f, int mbx, int mby, struct intra_mb 
         long J = 0;
         if (force == 16) {
             o->i16_satd = encode_luma16(f, mbx, mby, have_top, have_left, nb.topleft, &o->lr);
-            J = ssd_luma_mb(f, mbx, mby) + Y264_LAMJ(lam, i16_luma_bits(&o->lr));
+            J = ssd_luma_mb(f, mbx, mby) + Y264_LAMJ(lam, i16_luma_bits(f, &o->lr));
             for (int by = 0; by < 4; by++)
                 for (int bx = 0; bx < 4; bx++)
                     f->i4mode[(by0 + by) * ms + (bx0 + bx)] = 2;
@@ -3845,7 +3870,7 @@ static void analyze_intra_sz(y264_frame_t *f, int mbx, int mby, struct intra_mb 
     }
 
     int i16_satd = encode_luma16(f, mbx, mby, have_top, have_left, nb.topleft, &o->lr);
-    long J16 = ssd_luma_mb(f, mbx, mby) + Y264_LAMJ(lam, i16_luma_bits(&o->lr));
+    long J16 = ssd_luma_mb(f, mbx, mby) + Y264_LAMJ(lam, i16_luma_bits(f, &o->lr));
     for (int y = 0; y < 16; y++)
         memcpy(tmp16 + y * 16, reclum + y * rs, 16 * sizeof(pixel));
 
@@ -3903,7 +3928,7 @@ static void analyze_intra_sz(y264_frame_t *f, int mbx, int mby, struct intra_mb 
         /* measured distortion, and the rate of the whole macroblock as it
          * would be coded; the chroma is common to the three sizes */
         const long D[3] = {
-            J16 - Y264_LAMJ(lam, i16_luma_bits(&o->lr)),
+            J16 - Y264_LAMJ(lam, i16_luma_bits(f, &o->lr)),
             J8 >= 0 ? D8 : -1,
             J4 >= 0 ? D4 : -1 };
         const int size[3] = { 16, 8, 4 };
@@ -5803,6 +5828,95 @@ static long est_intra_mb_bits(y264_frame_t *f, int mbx, int mby,
 static long est_b_bits(y264_frame_t *f, int mbx, int mby,
                        const struct inter_result *ir, int direct);
 static long est_b_skip_bits(y264_frame_t *f, int mbx, int mby);
+static int mvd_bits(int d);
+
+/* rough_rate's macroblock rates, x256 like the estimates they stand in for */
+static int mb_skip_ctx(y264_frame_t *f, int mbx, int mby, int base);
+/* What mb_skip_flag=0 costs over the 1, by how many neighbours are coded.
+ * Without it a picture at QP 51 keeps coding macroblocks it could skip. */
+static long rough_coded_bits(y264_frame_t *f, int mbx, int mby)
+{
+    static const uint8_t bits[3] = { 2, 1, 0 };
+    return f->cabac ? 256L * bits[mb_skip_ctx(f, mbx, mby, 0)] : 0;
+}
+
+static int rough_chroma_nz(const y264_frame_t *f, const struct chroma_result *cr)
+{
+    int nz = 0;
+    if (cr->cbp)
+        nz += nz_count(cr->dc_scan[0], cr->ndc) + nz_count(cr->dc_scan[1], cr->ndc);
+    if (cr->cbp == 2)
+        for (int c = 0; c < 2; c++)
+            for (int b = 0; b < f->cbw * f->cbh; b++) nz += cr->ac_nnz[c][b];
+    return nz;
+}
+
+static int rough_mvd_bits(const struct inter_result *ir, int k)
+{
+    return mvd_bits(ir->mvx[k] - ir->pmvx[k]) + mvd_bits(ir->mvy[k] - ir->pmvy[k]);
+}
+
+static long rough_res_bits(const y264_frame_t *f, const struct inter_result *ir)
+{
+    int nz = rough_chroma_nz(f, &ir->cr);
+    if (ir->cbp_luma) {
+        if (ir->tr8) for (int b = 0; b < 4; b++) nz += ir->nnz8[b];
+        else         for (int b = 0; b < 16; b++) nz += ir->nnz[b];
+    }
+    return 256L * (ROUGH_INTER_BITS + ROUGH_COEF_BITS * nz);
+}
+
+static long rough_p_bits(const y264_frame_t *f, const struct inter_result *ir)
+{
+    static const uint8_t nsub[4] = { 1, 2, 2, 4 };
+    int bits = 0;
+    if (ir->part == 3)
+        for (int b = 0; b < 4; b++) {
+            bits += ref_bits(ir->ref[b], f->nref);
+            for (int v = 0; v < nsub[ir->sub[b]]; v++) bits += rough_mvd_bits(ir, b * 4 + v);
+        }
+    else
+        for (int p = 0; p < (ir->part ? 2 : 1); p++)
+            bits += ref_bits(ir->ref[p], f->nref) + rough_mvd_bits(ir, p);
+    return rough_res_bits(f, ir) + 256L * bits;
+}
+
+static long rough_b_bits(const y264_frame_t *f, const struct inter_result *ir, int direct)
+{
+    int bits = 0;
+    if (direct) {
+        /* no vector, one-bin type */
+    } else if (ir->bpart == 3) {
+        for (int b = 0; b < 4; b++) {
+            bits += ROUGH_B_MODE_BITS;
+            if (ir->b8m[b] & 1)  bits += ref_bits(ir->ref[b], f->nref) + rough_mvd_bits(ir, b);
+            if (ir->b8m[b] >= 2) bits += rough_mvd_bits(ir, 4 + b);
+        }
+    } else {
+        int np = ir->bpart ? 2 : 1;
+        bits += ROUGH_B_MODE_BITS;
+        for (int p = 0; p < np; p++) {
+            if (ir->bmode != 1) bits += ref_bits(ir->ref[p], f->nref) + rough_mvd_bits(ir, p);
+            if (ir->bmode != 0) bits += rough_mvd_bits(ir, np + p);
+        }
+    }
+    return rough_res_bits(f, ir) + 256L * bits;
+}
+
+static long rough_intra_bits(const y264_frame_t *f, const struct intra_mb *o)
+{
+    int nz = rough_chroma_nz(f, &o->cr), bits = ROUGH_INTRA_BITS;
+    if (!o->use_i4) {
+        nz += i16_nz(&o->lr);
+    } else if (o->use_i8) {
+        bits += ROUGH_I8_BITS;
+        for (int b = 0; b < 4; b++) nz += o->i8.nnz8[b];
+    } else {
+        bits += ROUGH_I4_BITS;
+        for (int b = 0; b < 16; b++) nz += o->ir.nnz[b];
+    }
+    return 256L * (bits + ROUGH_COEF_BITS * nz);
+}
 
 struct p_mb;
 struct b_rec;
@@ -6338,7 +6452,7 @@ static long inter_rd_score(y264_frame_t *f, int mbx, int mby, int part,
     encode_inter_mb(f, mbx, mby, part, mvx, mvy, pref, psub, ir, lam, skip_chroma);
     for (int p = 0; p < 16; p++) { ir->pmvx[p] = pmvx[p]; ir->pmvy[p] = pmvy[p]; }
     long bits;
-    if (f->cabac) {
+    if (f->cabac || rough_rate(f)) {
         bits = est_inter_mb_bits(f, mbx, mby, ir) >> 8;   /* CABAC-accurate integer bits */
     } else {
         int8_t nz[16 + 32]; save_mb_nnz(f, mbx, mby, nz);
@@ -8095,7 +8209,7 @@ static double rd_b_mode(y264_frame_t *f, int mbx, int mby, int bmode, int l0ref,
     ir->pmvx[1] = pL1[0]; ir->pmvy[1] = pL1[1];
 
     double j;
-    if (f->cabac) {
+    if (f->cabac || rough_rate(f)) {
         long d = dist_mb_trial(f, mbx, mby);
         if (p2) { uint64_t t = bp2_now(); bp2_dist += t - t0; t0 = t; }
         if (f->rd_abort >= 0.0 &&
@@ -8132,7 +8246,7 @@ static double rd_b_direct(y264_frame_t *f, int mbx, int mby,
         qp_load(f, &qc);
         return DBL_MAX;
     }
-    if (f->cabac) {
+    if (f->cabac || rough_rate(f)) {
         j = dist_mb_trial(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, ir, 1) / 256.0);
         escr(4, f, mbx, mby, dist_mb(f, mbx, mby), j,
              Y264_LAMJD(lam, est_bits_lb(f, ir) / 256.0));
@@ -8190,7 +8304,7 @@ static double rd_b_part(y264_frame_t *f, int mbx, int mby, int part, int combo,
     }
 
     double j;
-    if (f->cabac) {
+    if (f->cabac || rough_rate(f)) {
         j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, ir, 0) / 256.0);
         escr(3, f, mbx, mby, dist_mb(f, mbx, mby), j,
              Y264_LAMJD(lam, est_bits_lb(f, ir) / 256.0));
@@ -9476,7 +9590,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         build_b8_pred(f, mbx, mby, &i8, p8, c8);
         qp_save(f, &qc);
         encode_inter_res_tp(f, mbx, mby, p8, c8, 1, &i8, lam, 0, tp);
-        if (f->cabac) {
+        if (f->cabac || rough_rate(f)) {
             j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, est_b_bits(f, mbx, mby, &i8, 0) / 256.0);
             escr(5, f, mbx, mby, dist_mb(f, mbx, mby), j,
                  Y264_LAMJD(lam, est_bits_lb(f, &i8) / 256.0));
@@ -9501,13 +9615,17 @@ b8_done: ;
     if ((!b_intra_band_refuses(f, mby) && intra_admit_g(f, mbx, mby, b_isatd, 1))
         || best >= 1e29) {
         analyze_intra_gb(f, mbx, mby, &intra, b_isatd);
-        save_mb_nnz(f, mbx, mby, nzbuf);
-        qp_save(f, &qc);
-        y264_bs_init_count(&sb);        /* pricing only */
-        write_intra_syntax(&sb, f, mbx, mby, 23, &intra);
-        j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, y264_bs_pos_bits(&sb));
-        load_mb_nnz(f, mbx, mby, nzbuf);
-        qp_load(f, &qc);
+        if (rough_rate(f)) {
+            j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, (rough_intra_bits(f, &intra) + rough_coded_bits(f, mbx, mby)) / 256.0);
+        } else {
+            save_mb_nnz(f, mbx, mby, nzbuf);
+            qp_save(f, &qc);
+            y264_bs_init_count(&sb);        /* pricing only */
+            write_intra_syntax(&sb, f, mbx, mby, 23, &intra);
+            j = dist_mb(f, mbx, mby) + Y264_LAMJD(lam, y264_bs_pos_bits(&sb));
+            load_mb_nnz(f, mbx, mby, nzbuf);
+            qp_load(f, &qc);
+        }
         if (j < best) { best = j; mode = 3; save_mb_rec(f, mbx, mby, snap_best); }
     }
 
@@ -11914,6 +12032,7 @@ static long est_inter_mb_bits_inner(y264_frame_t *f, int mbx, int mby,
 static long est_inter_mb_bits(y264_frame_t *f, int mbx, int mby,
                               const struct inter_result *ir)
 {
+    if (rough_rate(f)) return rough_p_bits(f, ir) + rough_coded_bits(f, mbx, mby);
     IP_SCOPE_B(IP_RDBITS);
     NLED(est_mb, 1);
     if (est_twice_on()) (void)est_inter_mb_bits_inner(f, mbx, mby, ir);
@@ -12051,6 +12170,7 @@ static long est_b_bits_inner(y264_frame_t *f, int mbx, int mby,
 static long est_b_bits(y264_frame_t *f, int mbx, int mby,
                        const struct inter_result *ir, int direct)
 {
+    if (rough_rate(f)) return rough_b_bits(f, ir, direct) + rough_coded_bits(f, mbx, mby);
     IP_SCOPE_B(IP_RDBITS);
     if (est_twice_on()) (void)est_b_bits_inner(f, mbx, mby, ir, direct);
     return est_b_bits_inner(f, mbx, mby, ir, direct);
@@ -12081,6 +12201,7 @@ static long est_b_skip_bits_inner(y264_frame_t *f, int mbx, int mby)
 
 static long est_b_skip_bits(y264_frame_t *f, int mbx, int mby)
 {
+    if (rough_rate(f)) return 256;
     if (est_twice_on()) (void)est_b_skip_bits_inner(f, mbx, mby);
     return est_b_skip_bits_inner(f, mbx, mby);
 }
@@ -12175,6 +12296,7 @@ static long est_commit_inter_emit(y264_frame_t *f, int mbx, int mby, int base, i
 
 static long est_commit_b(y264_frame_t *f, int mbx, int mby, const struct b_rec *r)
 {
+    if (rough_rate(f) && !f->rb) return 0;
     if (r->mode == 0) return est_commit_skip(f, mbx, mby, 24);
     if (r->mode == 1 || r->mode == 2)
         return est_commit_inter_emit(f, mbx, mby, 24, r->mode, &r->u.ir);
@@ -12223,6 +12345,7 @@ static int mb_codes_qpd(const y264_frame_t *f, const struct p_mb *r)
  * returns the estimated bits (x256) for the est-vs-real self-check. */
 static long est_commit_p(y264_frame_t *f, int mbx, int mby, const struct p_mb *r)
 {
+    if (rough_rate(f) && !f->rb) return 0;
     if (r->eff_skip) return est_commit_skip(f, mbx, mby, 11);
     if (r->mode == 1) return est_commit_inter_emit(f, mbx, mby, 11, 0, &r->u.ires);
     y264_cabac_t *c = f->cabac;
@@ -12616,10 +12739,12 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         NLED_SITE(Y264_LED_SITE_PINTRA);
         analyze_intra_g(f, mbx, mby, &intra, best_satd);
         NLED_SITE(Y264_LED_SITE_PME);
-        {
+        long ibits;
+        if (rough_rate(f)) {
+            ibits = (rough_intra_bits(f, &intra) + rough_coded_bits(f, mbx, mby)) >> 8;
+        } else {
             save_mb_nnz(f, mbx, mby, nzbuf);
             struct qp_chain qc; qp_save(f, &qc);
-            long ibits;
             if (f->cabac && p_intra_cabac_on()) {
                 ibits = est_intra_mb_bits(f, mbx, mby, &intra, f->slice_type) >> 8;
             } else {
@@ -12627,10 +12752,10 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
                 write_intra_syntax(&sb, f, mbx, mby, 5, &intra);
                 ibits = y264_bs_pos_bits(&sb);
             }
-            j_intra = dist_mb(f, mbx, mby) + Y264_LAMJ(lam, ibits);
             load_mb_nnz(f, mbx, mby, nzbuf);
             qp_load(f, &qc);
         }
+        j_intra = dist_mb(f, mbx, mby) + Y264_LAMJ(lam, ibits);
         if (intra.i16_refused) j_intra = -1;    /* screened out: no intra candidate */
         /* rec currently holds the intra reconstruction. */
         STG_END();  /* STG_INTRA */

@@ -135,7 +135,12 @@ a bar's edge takes the better copy. Bars that fade with the picture keep the
 weighted copy and skip.
 
 CABAC P macroblocks price intra trials with the CABAC rate estimate at any
-`--subme`.
+`--subme`. At `--trellis 0` and `--subme 6` or below, P and B macroblocks
+count instead: 5 bits per coefficient plus header, reference and vector bits.
+Under CABAC a coded macroblock pays up to 2 more where its neighbors skip. SATD
+picks most modes there. The count settles skip against coded, inter against
+intra, the intra block size, B_8x8, and the 16x16 encoded as insurance in step
+6. 4:4:4 keeps the estimate.
 
 Medium picks the transform size up front from SA8D against SATD. `--subme 9`
 and up encode both and let RD pick.

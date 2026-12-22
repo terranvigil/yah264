@@ -19,8 +19,8 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - a P's --nal-hrd QP floor lasts to the next P at superfast, or each P is
   coded again and again;
 - veryfast runs no RDOQ until --trellis 1, and says so to --psy-trellis;
-- without RDOQ no skip smears scrolling text, faint or not, or freezes faint
-  texture;
+- without RDOQ text at the top QPs takes at most a fifth more bits and no skip
+  smears scrolling text, faint or not, or freezes faint texture;
 - without RDOQ no skip blurs a B frame of a swinging texture, with or without
   repeated frames;
 - without RDOQ the skip probe drops what the coder decimates, up to a limit on
@@ -165,6 +165,12 @@ def no_rdoq(enc, d, check, dev_knobs):
         err = subprocess.run([*WRAP, enc, "--input-y4m", src, *vf, "--trellis", trellis, "--psy-trellis", "1",
                               "--frames", "2", "-o", "-"], capture_output=True, check=True).stderr
         check((b"--psy-trellis has no effect" in err) == warns, f"--psy-trellis at --trellis {trellis}: warning {warns}")
+
+    # at the top QPs the trial rate is most of what keeps a macroblock skipped
+    write(src, text(90, 32, 80))
+    for qp in "48", "51":
+        plain, rdoq = (len(encode(enc, src, *vf, "--qp", qp, "--trellis", t)[0]) for t in "01")
+        check(plain < 1.2 * rdoq, f"faint scrolling text at --qp {qp}: {plain} bytes, {rdoq} with RDOQ")
 
     for fg, crf in (200, "36"), (120, "40"), (56, "32"):
         page = text(fg, 32, 40)
