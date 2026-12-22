@@ -138,7 +138,8 @@ if rc_python.found()
     timeout : 300)
 endif
 
-# The lookahead's lead and the mb-tree computed ahead in it move no bits
+# The lookahead's lead, the mb-tree computed ahead in it and the lookahead's flat
+# block count move no bits
 if rc_python.found()
   test('lead', rc_python,
     args : [files('lead_check.py'), yah264_cli_exe] + (get_option('dev_knobs') ? ['--dev-knobs'] : []),

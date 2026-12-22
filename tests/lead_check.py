@@ -8,9 +8,12 @@
 With a lead (the default above one thread) the lookahead runs on its own thread
 and the next anchor's mb-tree is computed while the current one is coded.
 --sync-lookahead 0 turns both off. Each case encodes both ways at a few thread
-counts and wants the same bytes. The clip has panning texture, a cut, a fade
-and flat frames. With --dev-knobs (a build that reads them) it also reports how many anchors took
-the mb-tree computed ahead, and a case where none did fails.
+counts and wants the same bytes. The clip has panning texture, a cut, a fade,
+flat frames and frames one block either side of the flat share psy-trellis tests.
+With --dev-knobs (a build that reads them) it also reports how many anchors took
+the mb-tree computed ahead, and a case where none did fails. There
+Y264_PSY_FLAT_LOG=1 makes each slice count its flat blocks itself instead of
+taking the lookahead's count, and that must not move the stream either.
 """
 import os, random, re, shlex, subprocess, sys, tempfile
 
@@ -41,7 +44,9 @@ def clip(path):
         for n in range(N):
             f.write(b"FRAME\n")
             if n >= 70:                                   # flat, with a slow ramp
-                f.write(bytes([60 + (n - 70)]) * (W * H))
+                g = bytes([60 + (n - 70)])
+                k = [16] * 9 if n < 78 else [16] * 6 + [11 + n // 4 % 2, 0, 0]   # flat blocks per row
+                f.write(b"".join(g * (16 * k[y // 16]) + row[y][16 * k[y // 16]:W] for y in range(H)))
             else:
                 dx, dy = (n * 3) % 256, n if n < 35 else 128 - n
                 fade = min(1.0, (70 - n) / 15) if n >= 35 else 1.0
@@ -60,11 +65,11 @@ def main():
         for flags, ahead in CASES:
             for threads in (3, 8):
                 out = []
-                for lead in (["--sync-lookahead", "0"], []):
+                for lead, log in ((["--sync-lookahead", "0"], "0"), ([], "1"), ([], "0")):
                     o = os.path.join(d, "o.264")
                     env = dict(os.environ)
                     if knobs:
-                        env.update(Y264_MBT_SPLIT="1")
+                        env.update(Y264_MBT_SPLIT="1", Y264_PSY_FLAT_LOG=log)
                     p = subprocess.run([*WRAP, cli, "--input-y4m", src, *flags.split(), *lead, "--gop-threads", str(threads),
                                         "--threads", str(threads), "--no-progress", "-o", o], env=env,
                                        capture_output=True, text=True)
@@ -74,11 +79,11 @@ def main():
                     with open(o, "rb") as f:
                         out.append(f.read())
                 took = sum(int(m) for m in re.findall(r"\[mbt_ahead\] (\d+) of", p.stderr))
-                same = out[0] == out[1]
+                same = out[0] == out[1] == out[2]
                 ok = same and (not knobs or (took > 0) == bool(ahead))
                 bad += not ok
                 print("%s %s, %d threads%s%s" % ("ok  " if ok else "FAIL", flags, threads,
-                      "" if same else ": the lead moved the stream",
+                      "" if same else ": the lead moved the stream" if out[0] != out[2] else ": the flat count moved it",
                       ", %d mb-trees ahead" % took if knobs else ""))
     print("%d bad" % bad)
     return 1 if bad else 0

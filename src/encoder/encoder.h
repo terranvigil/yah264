@@ -679,6 +679,7 @@ struct yah264_encoder {
         int      typed;         /* is_anchor finalized (lags one push: b-adapt
  * needs the next frame's backward cost) */
         int      since_val;     /* finalize-side since_idr at this frame */
+        int      flat;          /* its flat luma macroblocks (PSY_FLAT_VAR), -1 = not counted */
         long     sum_icost;     /* frame-vs-prev intra sum, for the deferred
  * scene-cut decision (finalize, not push) */
         long     sum_cost[LR_NLEGS]; /* frame min(intra,leg) sums, per leg */
@@ -725,6 +726,7 @@ struct yah264_encoder {
     long     la_push_seq;       /* pushes so far (assigns la_entry.push_idx) */
     int      la_since_idr;      /* finalize-side replica of since_idr */
     pixel   *la_lr_prev;        /* lowres of the previously pushed frame */
+    uint32_t *la_var;           /* var16x16's two sums per macroblock of the frame just pushed */
     /* the fade test's state, and its answer per push index for the dark-cut
  * gates; a slot holding another push reads as not fading */
     y264_fade_t la_fade_st, la_vfade_st;
@@ -810,6 +812,8 @@ struct yah264_encoder {
     int      bmotion[8];        /* buffered B lowres motion score (adaptive ME) */
     int      btdiff[8];         /* buffered B lowres |tdiff| EWMA x256 (psy calm gate) */
     int      cur_lr_motion;     /* motion score of the frame being encoded */
+    int      bflat[8];          /* buffered B's la_entry.flat */
+    int      cur_flat;          /* that of the frame being encoded */
     int      cur_lr_tdiff;      /* |tdiff| EWMA x256 of the frame being encoded */
     int      lr_tdiff_ewma;     /* chained at ARRIVAL order (deterministic) */
     int      nbuf;              /* number currently buffered */

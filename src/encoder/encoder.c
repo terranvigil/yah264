@@ -1386,6 +1386,16 @@ static int adme_log(void);
 #define PSY_FLAT_SHARE 75
 #define PSY_FLAT_S     307
 #define PSY_FLAT_VAR   25
+/* A macroblock's luma variance times 256^2, from var16x16's two sums, and the
+ * limit a flat one is under. */
+static inline int64_t mb_var256(const uint32_t v2[2])
+{
+    return (int64_t)v2[1] * 256 - (int64_t)v2[0] * v2[0];
+}
+static inline int64_t psy_flat_limit(void)
+{
+    return (int64_t)(PSY_FLAT_VAR / y264_aq_vscale()) << 16;
+}
 static int psy4k_on(const yah264_param_t *p);
 static int uhd_lite_on(const yah264_param_t *p);
 static int psy_flat_log(void);
@@ -3125,13 +3135,16 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
         int wmb = e->width_in_mbs, hmb = e->height_in_mbs, flat = 0, tex = 0;
         /* var*256^2 domain, on the coded samples: the 8-bit limit times
          * 4^(depth - 8) (y264_aq_vscale) */
-        int64_t t = (int64_t)(PSY_FLAT_VAR / y264_aq_vscale()) << 16;
+        int64_t t = psy_flat_limit();
         int64_t tv = (int64_t)(64 / y264_aq_vscale()) << 16;  /* textured, for the log */
         /* a frame picture's blocks are the AQ pass's blocks: keep the sums
          * (one encoding thread, so no other prep can overwrite them mid-read) */
         uint32_t *keep = (e->mbvar && !e->fld_pic && e->param.threads == 1)
                        ? e->mbvar : NULL;
-        for (int mby = 0; mby < hmb; mby++)
+        /* the lookahead counted the frame's flat blocks already */
+        int counted = e->cur_flat >= 0 && !keep && !e->fields && !psy_flat_log();
+        if (counted) flat = e->cur_flat;
+        for (int mby = 0; mby < hmb && !counted; mby++)
             for (int mbx = 0; mbx < wmb; mbx++) {
                 const pixel *s = src[0] + (mby * 16) * e->pstride[0] + mbx * 16;
                 uint32_t v2[2];
@@ -3140,9 +3153,8 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
                     keep[2 * (mby * wmb + mbx)] = v2[0];
                     keep[2 * (mby * wmb + mbx) + 1] = v2[1];
                 }
-                int64_t var256sq = (int64_t)v2[1] * 256 - (int64_t)v2[0] * v2[0];
-                if (var256sq < t) flat++;
-                if (var256sq >= tv) tex++;
+                if (mb_var256(v2) < t) flat++;
+                if (mb_var256(v2) >= tv) tex++;
             }
         int share = flat * 100 / (wmb * hmb);
         int texshare = tex * 100 / (wmb * hmb);
@@ -6363,6 +6375,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             }
         }
         if (e->la_depth > 0) {
+            e->la_var = malloc(nmb * 2 * sizeof *e->la_var);
             e->lr_seed_mvx = malloc(nmb * sizeof(int16_t));
             e->lr_seed_mvy = malloc(nmb * sizeof(int16_t));
             e->lr_seed_cost = malloc(nmb * sizeof(int32_t));
@@ -11883,6 +11896,9 @@ static void la_lr_row(struct la_lr_ctx *c, int my, long *ic_out, long *pc_out)
             e->la_have_prev ? (int16_t)mvy : 0 };
         ic += ii;
         pc += ii < pp ? ii : pp;
+        if (e->la_var)
+            y264_dsp.var16x16(en->plane[0] + (size_t)(my * 16) * e->pstride[0] + mx * 16,
+                              e->pstride[0], e->la_var + 2 * i);
     }
     *ic_out = ic; *pc_out = pc;
 }
@@ -11952,21 +11968,19 @@ static void la_matte_note(yah264_encoder_t *e, const struct la_entry *en)
     long p = en->push_idx;
     struct la_matte *m = &e->la_matte[p % 256];
     m->key = -1;
-    if (y264_aq_dark(0.0, 0.0) >= 0.0 || e->aq_strength <= 0.f) return;
+    if (y264_aq_dark(0.0, 0.0) >= 0.0 || e->aq_strength <= 0.f || !e->la_var) return;
     int wmb = e->width_in_mbs, hmb = e->height_in_mbs, n = wmb * hmb;
     float *means = malloc(2 * (size_t)n * sizeof *means);
     if (!means) return;
     float *vars = means + n;
     const pixel *src = en->plane[0];
     int stride = e->pstride[0];
-    for (int my = 0; my < hmb; my++)
-        for (int mx = 0; mx < wmb; mx++) {
-            uint32_t v2[2];
-            y264_dsp.var16x16(src + (size_t)(my * 16) * stride + mx * 16, stride, v2);
-            double mean = v2[0] / 256.0, var = v2[1] / 256.0 - mean * mean;
-            means[my * wmb + mx] = (float)mean;
-            vars[my * wmb + mx] = (float)(var > 0 ? var : 0);
-        }
+    for (int i = 0; i < n; i++) {
+        const uint32_t *v2 = e->la_var + 2 * i;
+        double mean = v2[0] / 256.0, var = v2[1] / 256.0 - mean * mean;
+        means[i] = (float)mean;
+        vars[i] = (float)(var > 0 ? var : 0);
+    }
     y264_aq_floor_lift(src, stride, wmb, hmb, vars);
     double black = e->sps.vs_full_range ? 0.0 : 16.0 * (1 << (Y264_BIT_DEPTH - 8));
     m->noisy = y264_aq_matte_cand(means, vars, wmb, hmb, black, m->cand, m->lvl);
@@ -12058,6 +12072,10 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
  * successor frame is visible and a one-frame flash can be suppressed (the
  * reference encoder at --preset medium does not cut on a one-frame flash).
  * Only the raw frame-vs-prev sums are captured here. */
+    en->flat = e->la_var ? 0 : -1;
+    int64_t flat_lim = psy_flat_limit();
+    for (int i = 0; e->la_var && i < wmb * hmb; i++)
+        en->flat += mb_var256(e->la_var + 2 * i) < flat_lim;
     en->sum_icost = ic;
     en->sum_cost[LR_LEG_PREV] = pc;
     en->sc_cleared = 0;
@@ -12995,7 +13013,7 @@ static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
             e->frame_num = e->last_ref_fn;          /* non-ref: last reference's FrameNum */
             e->poc = e->bpoc[i];
             e->cur_disp = e->bdisp[i];
-            e->cur_lr_motion = e->bmotion[i]; e->cur_lr_tdiff = e->btdiff[i];
+            e->cur_lr_motion = e->bmotion[i]; e->cur_lr_tdiff = e->btdiff[i]; e->cur_flat = e->bflat[i];
             e->rcp_cur_cme = e->rcp_bcplx[i];
             e->rcp_cur_cvi = e->rcp_bcvi[i];
             e->vseg.to_key = (e->nbuf - i) * ppf;
@@ -13012,7 +13030,7 @@ static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
         e->frame_num = e->anchor_fn;
         e->poc = e->bpoc[i];
         e->cur_disp = e->bdisp[i];
-        e->cur_lr_motion = e->bmotion[i]; e->cur_lr_tdiff = e->btdiff[i];
+        e->cur_lr_motion = e->bmotion[i]; e->cur_lr_tdiff = e->btdiff[i]; e->cur_flat = e->bflat[i];
         e->rcp_cur_cme = e->rcp_bcplx[i];
         e->rcp_cur_cvi = e->rcp_bcvi[i];
         e->vseg.to_key = (e->nbuf - i) * ppf;
@@ -13425,7 +13443,7 @@ static int fpipe_prep_leaf(yah264_encoder_t *e, struct fpipe_leaf *L, int m,
     set_b_refs(e, e->bpoc[m], mvcount, &l0, &l1);
     e->poc = e->bpoc[m];
     e->cur_disp = e->bdisp[m];
-    e->cur_lr_motion = e->bmotion[m]; e->cur_lr_tdiff = e->btdiff[m];
+    e->cur_lr_motion = e->bmotion[m]; e->cur_lr_tdiff = e->btdiff[m]; e->cur_flat = e->bflat[m];
     e->cur_bseed = m;
     e->cur_b_depth = depth;
     e->frame_num = e->last_ref_fn;      /* non-ref: last reference's FrameNum */
@@ -13513,7 +13531,7 @@ static int code_b_leaf(yah264_encoder_t *e, int m, int depth, size_t *off,
     set_b_refs(e, e->bpoc[m], mvcount, &l0, &l1);
     e->poc = e->bpoc[m];
     e->cur_disp = e->bdisp[m];
-    e->cur_lr_motion = e->bmotion[m]; e->cur_lr_tdiff = e->btdiff[m];
+    e->cur_lr_motion = e->bmotion[m]; e->cur_lr_tdiff = e->btdiff[m]; e->cur_flat = e->bflat[m];
     e->rcp_cur_cme = e->rcp_bcplx[m];
     e->rcp_cur_cvi = e->rcp_bcvi[m];
     e->cur_bseed = m;
@@ -13598,7 +13616,7 @@ static int code_b_hier(yah264_encoder_t *e, int a, int b, int depth, size_t *off
     set_b_refs(e, e->bpoc[m], mvcount, &l0, &l1);
     e->poc = e->bpoc[m];
     e->cur_disp = e->bdisp[m];
-    e->cur_lr_motion = e->bmotion[m]; e->cur_lr_tdiff = e->btdiff[m];
+    e->cur_lr_motion = e->bmotion[m]; e->cur_lr_tdiff = e->btdiff[m]; e->cur_flat = e->bflat[m];
     e->rcp_cur_cme = e->rcp_bcplx[m];
     e->rcp_cur_cvi = e->rcp_bcvi[m];
     e->cur_bseed = m;                               /* lowres pair seeds for this B */
@@ -13830,7 +13848,7 @@ struct stair_burst {
     int16_t *lrs_mvx, *lrs_mvy;
     int32_t *lrs_cost;
     int      nbuf;
-    int      bpoc[8], bdisp[8], bmotion[8], btdiff[8];
+    int      bpoc[8], bdisp[8], bmotion[8], btdiff[8], bflat[8];
     double   bcplx[8];              /* captured arrival-time lowres complexity (rcp) */
     double   bcvi[8];               /* captured arrival-time lowres intra sum (vbv) */
     pixel   *bplane[8][3];
@@ -15053,7 +15071,7 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     B->col_bag = dpbp_bag_of(&e->dpb[l1]);
     e->poc = B->bpoc[m];
     e->cur_disp = B->bdisp[m];
-    e->cur_lr_motion = B->bmotion[m]; e->cur_lr_tdiff = B->btdiff[m];
+    e->cur_lr_motion = B->bmotion[m]; e->cur_lr_tdiff = B->btdiff[m]; e->cur_flat = B->bflat[m];
     e->cur_bseed = m;
     e->cur_b_depth = depth;
     e->frame_num = is_ref ? e->next_frame_num : e->last_ref_fn;
@@ -15199,7 +15217,7 @@ static int stair_serial_b(yah264_encoder_t *e, struct stair_burst *B,
     set_b_refs(e, B->bpoc[m], mvcount, &l0, &l1);
     e->poc = B->bpoc[m];
     e->cur_disp = B->bdisp[m];
-    e->cur_lr_motion = B->bmotion[m]; e->cur_lr_tdiff = B->btdiff[m];
+    e->cur_lr_motion = B->bmotion[m]; e->cur_lr_tdiff = B->btdiff[m]; e->cur_flat = B->bflat[m];
     e->cur_bseed = m;
     e->cur_b_depth = depth;
     e->frame_num = is_ref ? e->next_frame_num : e->last_ref_fn;
@@ -16034,6 +16052,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
         B->bdisp[i] = e->bdisp[i];
         B->bmotion[i] = e->bmotion[i];
         B->btdiff[i] = e->btdiff[i];
+        B->bflat[i] = e->bflat[i];
         B->bcplx[i] = e->rcp_bcplx[i];
         B->bcvi[i] = e->rcp_bcvi[i];
         B->bseed_valid[i] = e->bseed_valid[i];
@@ -17039,6 +17058,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
         }
     });
     int mscore = frame_motion_score(e);   /* adaptive-ME signal, this display frame */
+    int arr_flat = e->cur_la_en ? e->cur_la_en->flat : -1;
     /* The psy-flat log's tdiff column (the calm gate it was built for was
  * removed on 2026-10-04): UNCOMPENSATED lowres |tdiff| per pixel, x256,
  * EWMA-chained in ARRIVAL
@@ -17194,6 +17214,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
         }
         e->bmotion[e->nbuf] = mscore;
         e->btdiff[e->nbuf] = e->lr_tdiff_ewma;
+        e->bflat[e->nbuf] = arr_flat;
         e->rcp_bcplx[e->nbuf] = e->rcp_arr_cme;
         e->rcp_bcvi[e->nbuf] = e->rcp_arr_cvi;
         e->bseed_valid[e->nbuf] = 0;
@@ -17333,6 +17354,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
         }
         e->cur_lr_motion = mscore;
         e->cur_lr_tdiff = e->lr_tdiff_ewma;
+        e->cur_flat = arr_flat;
         e->rcp_cur_cme = e->rcp_arr_cme;
         e->rcp_cur_cvi = e->rcp_arr_cvi;
         /* v3 depth: cache this anchor's source-luma DC now (serial time); it
@@ -17436,6 +17458,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
     }
     e->cur_lr_motion = mscore;
     e->cur_lr_tdiff = e->lr_tdiff_ewma;
+    e->cur_flat = arr_flat;
     e->rcp_cur_cme = e->rcp_arr_cme;
     e->rcp_cur_cvi = e->rcp_arr_cvi;
     e->cur_open_key = open_key ? 1 : ir_rp;
@@ -17489,7 +17512,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
         e->frame_num = e->anchor_fn;
         e->poc = e->bpoc[i];
         e->cur_disp = e->bdisp[i];
-        e->cur_lr_motion = e->bmotion[i]; e->cur_lr_tdiff = e->btdiff[i];
+        e->cur_lr_motion = e->bmotion[i]; e->cur_lr_tdiff = e->btdiff[i]; e->cur_flat = e->bflat[i];
         e->rcp_cur_cme = e->rcp_bcplx[i];
         e->rcp_cur_cvi = e->rcp_bcvi[i];
         e->cur_bseed = i;                            /* lowres pair seeds for this B */
@@ -17797,7 +17820,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
     for (int i = 0; i < 8; i++) {
         mbt_memo_free(&e->bmbt[i]);
     }
-    free(e->la_lr_prev); free(e->la_anchor_lr);
+    free(e->la_lr_prev); free(e->la_anchor_lr); free(e->la_var);
     free(e->la_anchor_mvx); free(e->la_anchor_mvy);
     for (int k = 0; k < 4; k++) {
         free(e->bseed_pend[k]); free(e->bseed_cur[k]);

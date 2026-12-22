@@ -28,7 +28,9 @@ directional 8x8 modes on blocks where motion leaves inter close to intra. When
 there's a thread pool, the window runs on its own thread ahead of the encode,
 by `bframes+1` frames, or by 1 at superfast and 2 at ultrafast. That's
 `--sync-lookahead`, which costs latency and never changes a bit, as
-[threading](threading.md) explains.
+[threading](threading.md) explains. The same pass over the source counts the
+frame's flat macroblocks for psy-trellis, so the encode doesn't read the frame
+again for that.
 
 At `--subme 4` and below, a B frame's search against its two anchors is
 cheaper. It stops at whole-pel and takes its predictor unsearched where that
