@@ -348,8 +348,8 @@ struct ntp_pool {
     pthread_mutex_t  mtx;
     pthread_cond_t   slot_cv;                 /* submitters wait for a job slot */
     /* Idle workers sleep on their OWN condvar, registered in a LIFO stack; every
- * wake names its target explicitly (pop one / drain all on
- * registration+kick) and removes it from the stack BEFORE
+ * wake names its target explicitly (pop one / drain all at
+ * shutdown) and removes it from the stack BEFORE
  * signalling, so `!in_stack[me]` is the wait predicate and no wake is ever
  * broadcast to workers that cannot use it (the thundering-herd scar). */
     pthread_cond_t  *worker_cv;               /* [nthreads] */
@@ -465,9 +465,7 @@ static inline int dom_ok(const struct ntp_pool *p, struct ntp_job *j, int r, int
     return d < 0 || d == dom;
 }
 
-/* Wake every idle worker (job registration / external kick: several rows may
- * have become claimable and each waker names its targets, so this is the only
- * multi-wake -- and it is per-event, not per-cell). */
+/* Wake every idle worker (shutdown only). */
 static void wake_all(struct ntp_pool *p)
 {
     if (p->prof && p->nidle_stack > 0) p->wakes_all++;
@@ -1543,16 +1541,19 @@ double ntp_pool_empty_ms(const ntp_pool_t *p)
 }
 
 /* External-progress kick: re-evaluate every gated claim. Called by a producer
- * outside the pool (e.g. the staircase after publishing a consumable
- * anchor row) so idle workers re-check row_ready gates. Broadcast is fine
- * here: kicks are per-published-row (~one per MB row per frame), not per cell. */
+ * after it opened a row_ready gate (the staircase, once a consumable anchor
+ * row is published). Wakes one worker, and only when a row is ready: its claim
+ * wakes the next while work remains, and a row still short of start_need is
+ * woken by the row above reaching it. */
 void ntp_pool_kick(ntp_pool_t *p)
 {
     if (!p)
         return;
     pthread_mutex_lock(&p->mtx);
     if (p->prof) p->kicks++;
-    wake_all(p);
+    struct ntp_job *j = p->nidle_stack ? pick_fresh(p, NULL) : NULL;
+    if (j)
+        wake_dom(p, row_dom(p, j, atomic_load_explicit(&j->next_row, memory_order_relaxed)));
     pthread_mutex_unlock(&p->mtx);
 }
 

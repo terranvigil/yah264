@@ -25,6 +25,8 @@
 #define NR 37
 #define NC 53
 
+static void nap_ms(int ms) { nanosleep(&(struct timespec){ 0, ms * 1000000L }, NULL); }
+
 struct grid {
     long v[NR][NC];
     _Atomic int done[NR][NC];
@@ -148,6 +150,86 @@ static int test_lead(void)
     return fail;
 }
 
+/* A kick with the gate shut wakes no worker, and one that opens a row wakes one. A worker that finds the
+ * gate shut keeps the pool mutex until it sleeps, so once every worker has looked,
+ * the kick finds all of them asleep. Row 0 then waits for a second one to show up. */
+struct kick { ntp_pool_t *p; int n; _Atomic int in, looks, open, asleep, up, woke, shut, idle_looks; };
+static _Thread_local int kick_worker, kick_seen;
+static int kick_gate(void *ctx, int r)
+{
+    struct kick *k = ctx;
+    int open = atomic_load(&k->open);
+    atomic_fetch_add(&k->looks, 1);
+    if (kick_worker && atomic_load(&k->shut)) atomic_fetch_add(&k->idle_looks, 1);
+    if (kick_worker && kick_seen <= open) {     /* this worker's first look since open changed */
+        kick_seen = open + 1;
+        atomic_fetch_add(open ? &k->up : &k->asleep, 1);
+    }
+    return r < open;
+}
+static void kick_cell(void *ctx, int t, int r, int c)
+{
+    struct kick *k = ctx;
+    (void)t;
+    if (r || c) return;
+    for (int i = 0; i < 50 && atomic_load(&k->up) < 2; i++) nap_ms(1);
+    atomic_store(&k->woke, atomic_load(&k->up));
+    atomic_store(&k->open, 2);
+    ntp_pool_kick(k->p);
+}
+static void kick_job(void *arg)
+{
+    struct kick *k = arg;
+    ntp_wavefront_gated(k->p, 2, 4, NULL, kick_cell, k, kick_gate, k);
+}
+static void kick_unit(void *ctx, int t, int i)  /* one per worker: each waits for all */
+{
+    struct kick *k = ctx;
+    (void)t; (void)i;
+    kick_worker = 1;
+    kick_seen = 0;
+    atomic_fetch_add(&k->in, 1);
+    while (atomic_load(&k->in) < k->n) nap_ms(1);
+}
+static int test_kick(int nthreads)
+{
+    ntp_pool_t *p = ntp_pool_create(nthreads);
+    ntp_bg_t *b = ntp_bg_create();
+    int fail = 0;
+    for (int rep = 0; rep < 3 && !fail; rep++) {
+        struct kick k = { .p = p, .n = nthreads };
+        ntp_bg_submit(b, kick_job, &k);
+        while (!atomic_load(&k.looks)) nap_ms(1);       /* the gated job is in */
+        ntp_parallel_for(p, nthreads, kick_unit, &k);
+        while (atomic_load(&k.asleep) < nthreads) nap_ms(1);
+        ntp_pool_kick(p);                               /* takes the mutex: all sleep now */
+        atomic_store(&k.shut, 1);
+        ntp_pool_kick(p);
+        nap_ms(20);
+        atomic_store(&k.shut, 0);
+        if (atomic_load(&k.idle_looks)) {
+            fprintf(stderr, "kick: a worker of %d woke for a shut gate\n", nthreads);
+            fail = 1;
+        }
+        atomic_store(&k.open, 1);
+        ntp_pool_kick(p);
+        for (int i = 0; i < 10000 && !atomic_load(&k.up); i++) nap_ms(1);
+        if (!atomic_load(&k.up)) {
+            fprintf(stderr, "kick: no worker of %d woke\n", nthreads);
+            fail = 1;
+            ntp_parallel_for(p, 1, kick_unit, &k);      /* a new job wakes one */
+        }
+        ntp_bg_sync(b);
+        if (!fail && atomic_load(&k.woke) != 1) {
+            fprintf(stderr, "kick: %d workers of %d woke for one row\n", atomic_load(&k.woke), nthreads);
+            fail = 1;
+        }
+    }
+    ntp_bg_destroy(b);
+    ntp_pool_destroy(p);
+    return fail;
+}
+
 /* A home-hinted job must run even when only a worker outside its home is
  * free: worker 0 (the home is the last worker's domain) goes free while all
  * others sit in units that wait for that job. A hang fails. */
@@ -253,6 +335,7 @@ int main(void)
 
     fail |= test_bg();
     fail |= test_lead();
+    fail |= test_kick(2) | test_kick(8);
     if (ncpu >= 2)
         fail |= test_home_live(ncpu < most ? ncpu : most);
 

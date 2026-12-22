@@ -148,7 +148,9 @@ reference finishes, with its rows held at least 4 macroblock rows behind
 the rows that are now ready for it, extends their borders, builds their
 half-pel planes and publishes them. Only one worker does this at a time, in row
 order. If another worker is already doing it, that worker picks up the new row
-as well. Vertical motion vectors into that reference are clamped
+as well. Publishing a row wakes one idle worker, and only if a row is ready to
+start. That worker wakes the next one if more rows are ready. Vertical motion
+vectors into that reference are clamped
 to published rows, +40 pixels at the floor lag. Taller frames at narrower
 pools widen the lag and the clamp with it (`stair_lag_for`).
 
@@ -365,6 +367,7 @@ compensation.
 | workers bound to their L3 domain, rows kept in the domain of the row above | Row r reads what row r-1 just wrote. | On the EPYC at 16 threads: 3.4% less wall on pedestrian and 2.7% on riverbed, 3% to 5% less CPU. At 8 threads over two domains: 6.6% and 6.0% less wall. Binding alone was within noise at 16 threads. Machines with one L3 don't change |
 | a row starts several cells behind the row above | It stalls less often behind a slightly slower row above. | 2.1% to 2.4% less wall with 4 threads at veryfast, and 0.5% to 1.4% less with 8 at veryfast and medium. No gain with 16 |
 | the worker that finishes a row deblocks and publishes it | A separate thread for that had to be woken for every row, on CPUs the workers already fill. | 0.7% to 1.5% less wall with 8 threads at veryfast, and 1.6% to 3.2% less with 16. No gain with 4 |
+| a published row wakes one worker | Waking every idle worker for one ready row sends the rest back to sleep, on CPUs the running rows need. | At veryfast on the EPYC and Graviton4, 4% less wall with 16 threads and 6% to 9% less with 24. No gain with 8, or on the Xeon with 16 |
 
 ## What didn't work
 
