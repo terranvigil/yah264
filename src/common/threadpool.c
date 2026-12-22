@@ -898,7 +898,7 @@ static uint64_t thread_cpu_now(void)
  * claim is still uncounted, so the job and its contexts are alive. */
 static void run_claim(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n)
 {
-    if (j->pairable && (r & 3) == 0) {
+    if (j->pairable && (-r & 3) < n) {          /* covers a fourth row */
         uint64_t t0 = prof_now(), c0 = thread_cpu_now();
         uint64_t slept = run_row(p, j, idx, r, n);
         uint64_t c1 = thread_cpu_now(), ran = prof_now() - t0 - slept;

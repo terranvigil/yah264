@@ -105,8 +105,8 @@ in pairs. The worker that claims row r also runs row r+1, one macroblock
 behind. Half of the handoffs between rows then stay on one thread. A worker
 takes row r alone when row r+1 is still held back by a reference frame.
 
-The pool decides this for each frame. Workers time every claim that starts at a
-fourth row: a quarter of the rows when they're claimed singly, up to half when
+The pool decides this for each frame. Workers time every claim that covers a
+fourth row: a quarter of the rows when they're claimed singly, about half when
 they're paired. They add up how long they were ready to run but had no CPU. When
 that passes 10% of the row time, the next frame's rows are paired.
 
