@@ -161,7 +161,8 @@ def arms(row, n, y264, x264, crf, n_cpu, multi_l3):
     if multi_l3 and row in ("16", "8split", "whole", "gops"):
         out["y264-nol3"] = (yt, {"Y264_L3_SCHED": "0"})
     if multi_l3 and row == "gops":
-        out["y264-nobind"] = (yt, {"Y264_L3_SCHED": "6"})
+        out["y264-nobind"] = (yt, {"Y264_L3_SCHED": "14"})
+        out["y264-nonarrow"] = (yt, {"Y264_L3_SCHED": "7"})     # narrow pools never bind
     return out
 
 

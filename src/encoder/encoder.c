@@ -10421,7 +10421,6 @@ static void mbt_pre_main(void *arg)
 {
     yah264_encoder_t *e = arg;
     struct mbt_pre *mp = e->mbtp;
-    ntp_pool_home_bind(e->pool);
     pthread_mutex_lock(&mp->mx);
     for (;;) {
         while (!mp->exit && !(mp->req && !mp->done))
@@ -10432,6 +10431,7 @@ static void mbt_pre_main(void *arg)
         long wps = mp->warm_popseq, wpu = mp->warm_pushed;
         int wd = mp->warm_d;
         pthread_mutex_unlock(&mp->mx);
+        ntp_pool_home_bind(e->pool);
         mbt_warm_window(e, wh, wn, wps, wpu, wd);
         pthread_mutex_lock(&mp->mx);
         mp->done = 1;
@@ -12326,7 +12326,6 @@ static void la_th_main(void *arg)
     yah264_encoder_t *e = arg;
     struct la_thread *lt = e->la_th;
     s_la_chain_tls = 1;
-    ntp_pool_home_bind(e->pool);
     pthread_mutex_lock(&lt->mx);
     for (;;) {
         while (!lt->exit && lt->done == lt->pushed)
@@ -12336,6 +12335,7 @@ static void la_th_main(void *arg)
         long s = lt->done + 1;
         struct la_entry *en = lt->q[s % e->la_cap];
         pthread_mutex_unlock(&lt->mx);
+        ntp_pool_home_bind(e->pool);
         la_chain_step(e, en);
         pthread_mutex_lock(&lt->mx);
         lt->done = s;

@@ -149,14 +149,21 @@ things:
 `y264_l3_domains()` in `src/common/cpu.c` reads the domains from sysfs and
 keeps only the CPUs in the affinity mask. A container limited to part of a
 domain uses that part. It does nothing with one domain, on systems without
-sysfs, when a domain holds only one CPU of the mask (binding would pin a
-worker to that CPU), or when the pool is narrower than the mask. The last
-case covers most GOP-parallel workers, a container held back only by a CPU
-quota, auto threads when the ceiling or the picture cap is below the mask, and
-encodes that share a machine with fewer threads each than it has CPUs. A pool
-can't see which domains other pools picked, so if narrow pools bound, two could
-crowd one domain while another sits idle. Output doesn't change, because the
-domain only decides which worker runs a row.
+sysfs, or when a domain holds only one CPU of the mask (binding would pin a
+worker to that CPU).
+
+A pool narrower than the mask, such as auto threads on a whole machine or a
+container held back only by a CPU quota, binds only when it opens as the only
+live pool of the library, and lets go when a second one opens. It takes the whole domains that cover its width,
+starting at the domain of the CPU the creating thread runs on. It can't see
+which domains other processes picked, so it watches for the result: each
+worker reads from `/proc/thread-self/schedstat` how long it waited for a CPU.
+When the workers of a domain spend over 30% of their runnable time waiting,
+twice in a row, the pool gives the binding up for good and the kernel spreads
+it. That takes a few tens of milliseconds, and works across processes and
+containers. A quota that throttles the encode counts as waiting too. Where the
+kernel doesn't report the wait, a narrow pool never binds. Output doesn't
+change, because the domain only decides which worker runs a row.
 
 ### Frames overlapping inside a GOP
 
@@ -403,7 +410,7 @@ compensation.
 | waiting on a pipe for the GOP count | A serial read of the whole window before any GOP starts. Early dispatch is the default above one thread. One thread still waits. |
 | 128-byte progress counters | No change, which rules out false sharing on the row counters. |
 | malloc tunables against TLB shootdowns | Cut the shootdown interrupts by 66% to 78%. Wall time stayed flat. |
-| binding a pool narrower than its CPU mask to the L3 domains that cover it | Without it, one encode alone took 8% to 13% longer in most cases. With it, four encodes sharing an EPYC often picked the same domain and took about 40% longer. |
+| binding a narrow pool to its L3 domains for good | One encode alone gained 8% to 13% in most cases, but four encodes sharing an EPYC often picked the same domain and took about 40% longer. The pool now gives the binding up when its CPUs are contended. |
 | spinning an idle worker, or signaling it after the pool lock is dropped | Together they cut futex calls by 62% on a Zen 4 mini PC. Wall time stayed within noise there, on the EPYC and on Graviton4. |
 | thread priorities, or pinning each worker to one CPU | Neither helped on the EPYC. |
 | the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
@@ -444,11 +451,12 @@ compensation.
 - **`Y264_L3_SCHED` and `Y264_L3_FAKE` test the cache-domain scheduling** in
   dev_knobs builds. `Y264_L3_SCHED` is 0 for off, 1 to bind only, 2 to
   steer rows only and 3 for both; adding 4 to a steering value homes the
-  lookahead's and MB-tree's jobs, and 7, all three, is the default.
+  lookahead's and MB-tree's jobs, and adding 8 lets a pool narrower than the
+  mask bind until its CPUs are contended. 15, all four, is the default.
   `Y264_L3_FAKE=N` splits the mask into N domains, which lets a machine
   with one L3 run the code. `Y264_NTP_PROF=1` prints how many row claims
-  follow a row from another domain, and how many home-job claims ran
-  outside the home.
+  follow a row from another domain, how many home-job claims ran outside the
+  home, and whether a narrow pool kept its binding.
 - **`Y264_NTP_LEAD=N` fixes the start lead** in dev_knobs builds. 2 is the
   earliest start. `Y264_NTP_PAIR` is 0 for single rows and 1 for pairs on every
   frame.
