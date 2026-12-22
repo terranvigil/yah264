@@ -2432,6 +2432,27 @@ static inline int ssdsum4x4_x86(const pixel *a, int as, const pixel *b, int bs,
     return 0;
 }
 #endif
+/* the 8x8 map, on whichever tier runs */
+static void ssdsum4x4_8(const pixel *a, int as, const pixel *b, int bs, uint32_t e[4], int32_t sum[4])
+{
+#if Y264_HAVE_NEON && Y264_BIT_DEPTH == 8
+    if (y264_asm_on(Y264_ASM_SSD)) {
+        if (y264_cpu_detect() & Y264_CPU_DOTPROD) y264_ssdsum4x4_8_neon_dotprod(a, as, b, bs, e, sum);
+        else                                      y264_ssdsum4x4_8_neon(a, as, b, bs, e, sum);
+        return;
+    }
+#endif
+#if Y264_HAVE_NEON10
+    if (y264_asm_on(Y264_ASM_SSD)) {
+        y264_ssdsum4x4_8_neon(a, as, b, bs, e, sum);
+        return;
+    }
+#endif
+#if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
+    if (ssdsum4x4_x86(a, as, b, bs, 0, e, sum)) return;
+#endif
+    ssdsum4x4_c(a, as, b, bs, 2, 2, e, sum);
+}
 /* The same value ssd_mb_pl returns, with the statistics filled in. */
 static int ssd_mb_stats(y264_frame_t *f, int mbx, int mby, struct skip_stats *st)
 {
@@ -4386,6 +4407,8 @@ static int chroma_dc420_rd(const y264_frame_t *f, int c, const dctcoef dc[4],
     }
     return (lev[0] | lev[1] | lev[2] | lev[3]) != 0;
 }
+#define BSS_QPS 80              /* the zero screen's tables (bss_*) */
+static int chroma420_zero(const uint32_t ec[4], const int32_t sb[4], int cqp, int plain);
 static void encode_chroma_inter(y264_frame_t *f, int mbx, int mby,
                                 pixel pred[2][256], struct chroma_result *cr)
 {
@@ -4397,11 +4420,26 @@ static void encode_chroma_inter(y264_frame_t *f, int mbx, int mby,
     cr->ndc = nblk;
     dctcoef ac_lev[2][Y264_CHROMA_MAXBLK][16];
     int nzc[2][Y264_CHROMA_MAXBLK];
+    const int screen = f->bskip_screen == 1 && !trel && f->cf_idc == 1 && !f->nr_off &&
+                       f->cur_chroma_qp_scaled >= 0 && f->cur_chroma_qp_scaled < BSS_QPS;
     for (int c = 0; c < 2; c++) {
         int ss = f->src_stride[1 + c], rs = f->rec_stride[1 + c];
         const pixel *src = f->src[1 + c] + (mby * ch) * ss + mbx * cw;
         pixel *rec = f->rec[1 + c] + (mby * ch) * rs + mbx * cw;
 
+        /* most planes quantise to nothing: ask before the transform */
+        if (screen && !cqm_w4p(f, 0, 1 + c)) {
+            uint32_t ec[4];
+            int32_t sb[4];
+            ssdsum4x4_8(src, ss, pred[c], cw, ec, sb);
+            if (chroma420_zero(ec, sb, f->cur_chroma_qp_scaled, 1)) {
+                memset(cr->dc_scan[c], 0, sizeof cr->dc_scan[c]);
+                memset(nzc[c], 0, sizeof nzc[c]);
+                for (int y = 0; y < 8; y++)
+                    memcpy(rec + y * rs, pred[c] + y * 8, 8 * sizeof(pixel));
+                continue;
+            }
+        }
         dctcoef dc_raster[Y264_CHROMA_MAXBLK];
         int8_t loc[4][2];
         int cbx0 = mbx * cbw, cby0 = mby * cbh;
@@ -11398,7 +11436,6 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
  * transform size, trellis, RDOQ or decimation ever sees it.
  * Custom matrices and monochrome fall back to the probe. Mode 2 re-runs the
  * full probe and every proven block's transform, and aborts on a miss. */
-#define BSS_QPS 80
 /* The most residual energy the plain probe drops, in squared quantiser steps.
  * Coefficients just under the deadzone can hold 20 times that, and a run of
  * skips then smears moving text. */
@@ -11598,6 +11635,29 @@ static int probe_first_block(const uint32_t *e4, unsigned lskip)
     return k0;
 }
 
+/* one 4:2:0 plane, from its four blocks' energies and sums */
+static int chroma420_zero(const uint32_t ec[4], const int32_t sb[4], int cqp, int plain)
+{
+    pthread_once(&bss_once, bss_build);
+    long cac = bss_ac[plain][cqp];
+    for (int b = 0; b < 4; b++)
+        if (16L * ec[b] - (long)sb[b] * sb[b] > cac) return 0;
+    /* the 2x2 Hadamard of the block sums, each level zero iff
+     * (|h| mf + 2f) >> (qbits + 1) is: the inter DC quantiser at the flat
+     * weight (a level cap never makes a zero nonzero) */
+    int32_t a0 = sb[0] + sb[1], a1 = sb[2] + sb[3];
+    int32_t d0 = sb[0] - sb[1], d1 = sb[2] - sb[3];
+    int32_t h[4] = { a0 + a1, d0 + d1, a0 - a1, d0 - d1 };
+    int qb = 15 + cqp / 6, ok = 1;
+    int64_t mfc = y264_mf4_row(cqp)[0], f2 = 2 * ((1 << qb) / 6);
+    int64_t lim = (int64_t)1 << (qb + 1);
+    for (int i = 0; i < 4; i++) {
+        int64_t ah = h[i] < 0 ? -h[i] : h[i];
+        ok &= ah * mfc + f2 < lim;
+    }
+    return ok;
+}
+
 /* The screen's verdict on a candidate: luma 4x4 blocks (bit by4*4+bx4) and
  * both chroma planes proven to have no coefficient significant under
  * round-to-nearest, or with `plain` under the inter deadzone. The caller
@@ -11640,32 +11700,8 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st, int plain,
                 /* per block: the mean-removed AC proof, and the plane's DC
                  * levels computed exactly from the four block sums (each
                  * block's DC coefficient is its sum) */
-                long cac = bss_ac[plain][cqp];
-                int ok = 1;
-                for (int c = 0; c < 2 && ok; c++) {
-                    for (int b = 0; b < 4 && ok; b++) {
-                        long sb = st->sc[c][b];
-                        ok = 16L * st->ec[c][b] - sb * sb <= cac;
-                    }
-                    if (ok) {
-                        /* the 2x2 Hadamard of the block sums, each level zero
-                         * iff (|h| mf + 2f) >> (qbits + 1) is: the inter DC
-                         * quantiser at the flat weight (a level cap never
-                         * makes a zero nonzero) */
-                        const int32_t *sb = st->sc[c];
-                        int32_t a0 = sb[0] + sb[1], a1 = sb[2] + sb[3];
-                        int32_t d0 = sb[0] - sb[1], d1 = sb[2] - sb[3];
-                        int32_t h[4] = { a0 + a1, d0 + d1, a0 - a1, d0 - d1 };
-                        int qb = 15 + cqp / 6;
-                        int64_t mfc = y264_mf4_row(cqp)[0], f2 = 2 * ((1 << qb) / 6);
-                        int64_t lim = (int64_t)1 << (qb + 1);
-                        for (int i = 0; i < 4; i++) {
-                            int64_t ah = h[i] < 0 ? -h[i] : h[i];
-                            ok &= ah * mfc + f2 < lim;
-                        }
-                    }
-                }
-                cskip = ok;
+                cskip = chroma420_zero(st->ec[0], st->sc[0], cqp, plain) &&
+                        chroma420_zero(st->ec[1], st->sc[1], cqp, plain);
             }
         }
     }
