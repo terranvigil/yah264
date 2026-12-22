@@ -1361,34 +1361,34 @@ static void pred_nb_fetch(y264_frame_t *f, int bx0, int by0, int w4, int part, i
 static void pred_from_nb(const struct pred_nb *n, int part, int pidx, int cref,
                          int *pmvx, int *pmvy)
 {
-    mv_nb_t A = n->A, B = n->B, C = n->C;
+    const mv_nb_t *A = &n->A, *B = &n->B, *C = &n->C;      /* copies stall on the stores that built them */
     if (part == 0) {                     /* mv_predict */
-        if (!B.avail && !C.avail && A.avail)
+        if (!B->avail && !C->avail && A->avail)
             B = C = A;
-        int mA = (A.ref == cref), mB = (B.ref == cref), mC = (C.ref == cref);
+        int mA = (A->ref == cref), mB = (B->ref == cref), mC = (C->ref == cref);
         if (mA + mB + mC == 1) {
-            const mv_nb_t *o = mA ? &A : (mB ? &B : &C);
+            const mv_nb_t *o = mA ? A : (mB ? B : C);
             *pmvx = o->mvx; *pmvy = o->mvy;
         } else {
-            *pmvx = median3(A.mvx, B.mvx, C.mvx);
-            *pmvy = median3(A.mvy, B.mvy, C.mvy);
+            *pmvx = median3(A->mvx, B->mvx, C->mvx);
+            *pmvy = median3(A->mvy, B->mvy, C->mvy);
         }
         return;
     }
-    int mA = (A.ref == cref), mB = (B.ref == cref), mC = (C.ref == cref);
-    if (part == 1 && pidx == 0 && mB) { *pmvx = B.mvx; *pmvy = B.mvy; return; }
-    if (part == 1 && pidx == 1 && mA) { *pmvx = A.mvx; *pmvy = A.mvy; return; }
-    if (part == 2 && pidx == 0 && mA) { *pmvx = A.mvx; *pmvy = A.mvy; return; }
-    if (part == 2 && pidx == 1 && mC) { *pmvx = C.mvx; *pmvy = C.mvy; return; }
+    int mA = (A->ref == cref), mB = (B->ref == cref), mC = (C->ref == cref);
+    if (part == 1 && pidx == 0 && mB) { *pmvx = B->mvx; *pmvy = B->mvy; return; }
+    if (part == 1 && pidx == 1 && mA) { *pmvx = A->mvx; *pmvy = A->mvy; return; }
+    if (part == 2 && pidx == 0 && mA) { *pmvx = A->mvx; *pmvy = A->mvy; return; }
+    if (part == 2 && pidx == 1 && mC) { *pmvx = C->mvx; *pmvy = C->mvy; return; }
     int count = mA + mB + mC;
     if (count == 1) {
-        const mv_nb_t *o = mA ? &A : (mB ? &B : &C);
+        const mv_nb_t *o = mA ? A : (mB ? B : C);
         *pmvx = o->mvx; *pmvy = o->mvy;
-    } else if (count == 0 && !B.avail && !C.avail && A.avail) {
-        *pmvx = A.mvx; *pmvy = A.mvy;
+    } else if (count == 0 && !B->avail && !C->avail && A->avail) {
+        *pmvx = A->mvx; *pmvy = A->mvy;
     } else {
-        *pmvx = median3(A.mvx, B.mvx, C.mvx);
-        *pmvy = median3(A.mvy, B.mvy, C.mvy);
+        *pmvx = median3(A->mvx, B->mvx, C->mvx);
+        *pmvy = median3(A->mvy, B->mvy, C->mvy);
     }
 }
 
@@ -1457,6 +1457,7 @@ static void bipred_weights(y264_frame_t *f, int l0ref, int *w0, int *w1)
     if (td == 0) return;
     int tb = f->poc - poc_l0;
     if (tb < -128) tb = -128; else if (tb > 127) tb = 127;
+    if (2 * tb == td) return;           /* halfway: 32 and 32, without the division */
     int tx = (16384 + abs(td / 2)) / td;
     int dsf = (tb * tx + 32) >> 6;
     if (dsf < -1024) dsf = -1024; else if (dsf > 1023) dsf = 1023;
@@ -8886,10 +8887,9 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
  * GARBAGE into the motion search. That is deterministic exactly as long as the
  * worker's stack history is -- and two sibling B leaves sharing the pool's
  * workers (fpipe) make it not, which is why per-macroblock temporal
- * direct was irreproducible above one thread. Zero it once: an 84-byte stack
- * clear per B macroblock, against the RD tournament that follows, and it closes
- * the class rather than the one reader that happened to show it. */
-    struct direct_mv dmv;
+ * direct was irreproducible above one thread. Zeroing it closes the class
+ * rather than the one reader that happened to show it. */
+#define dmv (out->dmv)
     memset(&dmv, 0, sizeof dmv);
     int tdir_ok = 1;
     if (f->direct_temporal) {
@@ -9777,7 +9777,6 @@ b_decided:
                 da0, da1, f->mbtree_off ? f->mbtree_off[li] : 0, f->cur_qp, bpart);
     }
     out->mode = (uint8_t)mode;
-    out->dmv = dmv;
     if (mode == 1) rec_put_inter(f, &out->u.ir, &idir);
     else if (mode == 2) rec_put_inter(f, &out->u.ir, pires);
     else if (mode == 3) rec_put_intra(f, &out->u.intra, &intra);
@@ -9808,7 +9807,7 @@ b_decided:
 #undef IRES_TAKE_TMP
 #undef b_skip_cost
 #undef SNAP_LIVE
-#undef SNAP_LIVE
+#undef dmv
 }
 
 /* W1 B-slice pass-1a wavefront runners (defined after y264_frame_encode's helpers). */

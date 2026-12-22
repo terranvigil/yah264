@@ -11409,8 +11409,8 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
                 leg[i] = leg[i + 1];
                 return;
             }
-            int mvc[4][2], predx, predy;
-            int nmvc = lr_field_pred(leg, wmb, hmb, mx, my, mvc, &predx, &predy);
+            int cand[8][2], predx, predy;
+            int nc = lr_field_pred(leg, wmb, hmb, mx, my, cand, &predx, &predy);
             /* Fast skip: near-zero residual on a zero predictor. */
             if (!predx && !predy) {
                 long z = blk8_satd(sb, lw, ref + (my * 8) * lw + mx * 8, lw);
@@ -11420,10 +11420,6 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
                     leg[i] = (y264_lr_blk){ (int32_t)c, 0, 0, 0 };
                     return;                 /* one block per call now */
                 }
-            }
-            int cand[8][2]; int nc = 0;
-            for (int k = 0; k < nmvc; k++) {
-                cand[nc][0] = mvc[k][0]; cand[nc][1] = mvc[k][1]; nc++;
             }
             if (colx) {                     /* colocated motion propagation */
                 int cvx = (colx[i] * colsf256 + 128) >> 8;
