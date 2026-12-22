@@ -248,9 +248,10 @@ over its own instances, sets `lag_threads` itself. An explicit `--threads`, a no
 
 With runs of 2 or 3 B frames, a mini-GOP's non-reference B frames can also
 read a reference B that's still running, with up to 3 bursts in flight
-(`Y264_STAIR_K`). The staircase needs B-pyramid and a pool. It's off under
-VBV and some direct modes, as the [B-frames](b-frames.md) and
-[rate control](rate-control.md) docs explain.
+(`Y264_STAIR_K`). The staircase needs B-pyramid and a pool. Some
+[direct modes](b-frames.md) turn it off. Under a VBV each burst finishes before
+the next one starts, except under capped CRF, where two can run at once if
+[the buffer has room for both](rate-control.md#rate-control-under-frame-threading).
 
 ### GOP-parallel workers
 
@@ -446,6 +447,7 @@ with motion compensation.
 | a row starts several cells behind the row above | It stalls less often behind a slightly slower row above. | 2.1% to 2.4% less wall with 4 threads at veryfast, and 0.5% to 1.4% less with 8 at veryfast and medium. No gain with 16 |
 | the worker that finishes a row deblocks and publishes it | A separate thread for that had to be woken for every row, on CPUs the workers already fill. | 0.7% to 1.5% less wall with 8 threads at veryfast, and 1.6% to 3.2% less with 16. No gain with 4 |
 | a reference B publishes its rows too | The B frames that read it start 4 rows behind it. They used to wait for its whole analysis. | 1% to 2% less wall at veryfast with 2 to 8 threads |
+| two bursts at once under capped CRF | With one burst at a time the pool had no work at all for 15% to 22% of an 8-thread encode, and workers were busy 50% to 61% of the time against 66% to 77% without the cap. | At veryfast through ffmpeg, with the row above and the wider reference window: 2% to 5% less wall with 2 threads, 7% to 9% with 4 and 12% to 15% with 8. It takes about 120 MB more memory at 1080p |
 | a published row wakes one worker | Waking every idle worker for one ready row sends the rest back to sleep, on CPUs the running rows need. | At veryfast on the EPYC and Graviton4, 4% less wall with 16 threads and 6% to 9% less with 24. No gain with 8, or on the Xeon with 16 |
 | rows claimed in pairs when workers lose CPU time to other threads | A preempted worker stalls every row below it, and pairs halve the handoffs between threads. | Two 8-thread encodes on the same 8 CPUs: 1.2% to 2.1% less wall. One beside a process on half of its 8 CPUs: 3.7% to 4.7% less |
 | the next anchor's mb-tree computed while the current burst is coded | The thread that launches the bursts spent 12% to 19% of a capped encode on it with 8 and 16 threads, while most of the pool was idle. | Games at 1080p, veryfast, capped CRF, EPYC and Graviton4: 11% to 12% less wall with 8 threads and 16% to 19% less with 16. Without a cap, riverbed took 2% to 3% less with 8 threads and games changed by 2% at most. With 16 threads on the EPYC, veryfast took 1% to 3% more |

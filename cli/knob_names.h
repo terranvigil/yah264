@@ -135,6 +135,7 @@ static const char *const y264_knob_names[] = {
     "Y264_UNSAFE_NO_NAL",
     "Y264_UNSAFE_NO_PREVPWAIT",
     "Y264_UNSAFE_NO_REFBWAIT",
+    "Y264_VBV_LAG",
     "Y264_VBV_LOW",
     "Y264_VBV_PLAN",
     "Y264_VBV_POSTI",

@@ -44,6 +44,7 @@
 #define ctl_hand_in_failed              ctl_hand_in_failed_10
 #define ctl_new                         ctl_new_10
 #define ctl_note_emit                   ctl_note_emit_10
+#define ctl_rc_due                      ctl_rc_due_10
 #define ctl_rc_land_slow                ctl_rc_land_slow_10
 #define ctl_rc_snapshot                 ctl_rc_snapshot_10
 #define frame_complexity_ilr            frame_complexity_ilr_10
@@ -88,6 +89,7 @@
 #define rcp_note_first_build            rcp_note_first_build_10
 #define rcp_reqp                        rcp_reqp_10
 #define rcp_vbv_gate                    rcp_vbv_gate_10
+#define rcp_vbv_lag_gate                rcp_vbv_lag_gate_10
 #define rcp_vbv_vfill                   rcp_vbv_vfill_10
 #define rcp_vbv_vfill_bound             rcp_vbv_vfill_bound_10
 #define rcp_warm                        rcp_warm_10

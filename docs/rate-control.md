@@ -602,6 +602,25 @@ serial:
   coded on a frame pool.
 - Every frame of a two-pass pass 2, which still decides as one thread does.
 
+The bursts in this list run one at a time. With up to 3 B frames and closed
+GOPs, capped CRF on a frame pool can start a burst while the one before it is still being coded
+(`rcp_vbv_lag_gate`). Nobody has measured the frames of either burst yet, up to
+eight of them, so the buffer must hold them all at whichever of these is
+highest:
+
+- 4 times their predictions.
+- The recent overshoot times their predictions.
+- The highest price we've measured for their complexity and QP
+  (`VBV_LAG_KMAX`). Noise that was quantized away can come back at many times
+  its prediction.
+
+Otherwise the encoder waits for the burst in flight, and the gate above decides
+on actual sizes. It also waits for an anchor planned 2 or more QP finer than the
+last one, because that anchor has to be measured. The prices above are read at
+the QP the anchor is planned at. An encoder that hands its buffer to another one
+(`yah264_encoder_vbv_handoff`) always waits, and so does the anchor a live rate
+or CRF change lands on.
+
 Within a pipelined burst, a B may not decide more than 6 QP below the QP regime
 its model was calibrated at. The VBV model runs on
 `max(lowres inter cost, lowres intra / 4)` in one domain for all types. A shock

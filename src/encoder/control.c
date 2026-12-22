@@ -250,6 +250,16 @@ void ctl_rc_land_slow(yah264_encoder_t *e)
     pthread_mutex_unlock(&c->mx);
 }
 
+int ctl_rc_due(yah264_encoder_t *e, int64_t at)
+{
+    struct y264_ctl *c = e->ctl;
+    if (!c || atomic_load_explicit(&c->nrq, memory_order_acquire) == 0) return 0;
+    pthread_mutex_lock(&c->mx);
+    int due = c->rq.n > 0 && q_at(&c->rq, 0)->frame <= at;
+    pthread_mutex_unlock(&c->mx);
+    return due;
+}
+
 void ctl_rc_snapshot(yah264_encoder_t *e)
 {
     struct y264_ctl *c = e->ctl;

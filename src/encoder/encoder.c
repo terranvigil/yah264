@@ -733,6 +733,24 @@ static int stair_wide_capable(const yah264_encoder_t *e)
         && e->wf_width >= Y264_MT_POOL_MIN;
 }
 
+static int vbv_lag_on(void)          /* warmed in warm_lr_statics */
+{
+    static int v = -1;
+    if (v < 0) { const char *s = y264_env("Y264_VBV_LAG"); v = s ? (atoi(s) ? 1 : 0) : 1; }
+    return v;
+}
+
+/* May a capped-CRF anchor start while the burst before it is still being coded
+ * (rcp_vbv_lag_gate)? Three B frames at most, where vbv_window_extra keeps a
+ * leaf off the older burst's reference B: a deeper pyramid needs the wide
+ * window, which raises the level the stream declares. */
+static int vbv_lag_for(const yah264_encoder_t *e)
+{
+    return vbv_lag_on() && vbv_seg_on(e) && !e->hrd_on && e->param.threads != 1
+        && stair_wide_e(e) && e->b_pyramid && e->bframes <= 3 && !e->fields && !e->open_gop
+        && !stair_direct_blocks(e) && e->wf_width >= Y264_MT_POOL_MIN;
+}
+
 /* And the rate-control half, for the same reason: stair_run_burst gates `wide`
  * on it and dpbp_open sizes the pool on it. Writing that rule out twice is a
  * trap: the two copies drift and a shape runs wide with no pool behind it,
@@ -740,7 +758,8 @@ static int stair_wide_capable(const yah264_encoder_t *e)
  *
  * CRF/CQP never set rcp_on and are unaffected. ABR/2-pass need a lag budget,
  * because retiring everything before the decide is what width is. VBV is
- * refused outright whatever the budget: its burst gate (rcp_vbv_gate) drains
+ * refused here whatever the budget (capped CRF has its own rule, vbv_lag_for):
+ * its burst gate (rcp_vbv_gate) drains
  * every live frame at anchor ARRIVAL so the CPB simulation reads the exact
  * buffer, which is a second, safety-critical drain this knob does not reach --
  * and the VBV pipeline's measured actual/predicted tail is unbounded, so a
@@ -753,7 +772,7 @@ static int stair_wide_capable(const yah264_encoder_t *e)
  * stair_wide_capable, which does not consult this function. */
 static int stair_wide_rc_ok(const yah264_encoder_t *e)
 {
-    return !e->rcp_on || (e->rcp_lag > 0 && !e->vbv_on);
+    return !e->rcp_on || (e->rcp_lag > 0 && !e->vbv_on) || e->vbv_lag > 0;
 }
 
 /* MT Lever 3 v6: replace the launch-side reference-B
@@ -2050,7 +2069,7 @@ static int stair_refbgate_elig(const yah264_encoder_t *e)
  * and 12 ms under CRF (2026-09-04). */
     return stair_bdepth_on() && stair_wide_e(e) &&
            stair_clamp_on(e) && e->nref >= 2 &&
-           (!e->rcp_on || e->rcp_lag > 0);
+           (!e->rcp_on || e->rcp_lag > 0 || e->vbv_lag > 0);
 }
 
 /* The per-POC source-DC cache a clamped list-0 reference is estimated against
@@ -6494,6 +6513,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * refused inside stair_wide_capable and again in stair_wide_rc_ok. */
     e->wf_width = wf_width_for(param);
     e->rcp_lag = stair_wide_capable(e) ? rcp_lag_for(e) : 0;
+    e->vbv_lag = vbv_lag_for(e);
     if (g_tprof_on > 0) {
         g_cfg[0] = e->param.threads; g_cfg[1] = e->wf_width; g_cfg[2] = e->la_depth; g_cfg[3] = e->la_buf;
         g_cfg[4] = e->param.sync_lookahead; g_cfg[5] = e->rcp_lag; g_cfg[6] = e->param.bframes;
@@ -6663,7 +6683,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * 8's own failure, from the other direction). Only reachable on
  * thread-create failure. */
         if (!e->pool || ntp_pool_nthreads(e->pool) < Y264_MT_POOL_MIN)
-            e->rcp_lag = 0;
+            e->rcp_lag = e->vbv_lag = 0;
     }
 
     /* MT stage 3 (thread-scaled clamp): resolve the staircase's row-gate
@@ -10749,6 +10769,7 @@ static void warm_lr_statics(void)
     (void)gpq_consume_on();
     (void)adme_log();
     (void)psy_flat_log();
+    (void)vbv_lag_on();
     (void)wp_fine_on();
     
     /* Read by Phase A on pool workers, so they must resolve here. The wide
@@ -16495,7 +16516,7 @@ static int stair_run_burst(yah264_encoder_t *e, size_t *off,
  * byte-identical), for 1.04-1.11x on the ABR board, with rate accuracy
  * equal-or-better on every clip. The ring bound stays: a silently-unpushed
  * rcp entry slides every later fill onto the wrong frame. */
-        int keep = e->rcp_lag;
+        int keep = e->vbv_lag > 0 ? 1 : e->rcp_lag;
         for (int n = st->nlive; n > keep; n--) {
             int k = (st->cur - n + 1) % Y264_STAIR_K;
             if (k < 0) k += Y264_STAIR_K;
@@ -16526,7 +16547,8 @@ static int stair_run_burst(yah264_encoder_t *e, size_t *off,
  * under real concurrency more than one of those pictures can be live at
  * once; the multi-hop clamp (clamp0_hop2) covers them.
  *
- * rcp is out unless it has been given a lag budget, and for a reason that
+ * rcp is out unless it has been given a lag budget (capped CRF overlaps two
+ * bursts by vbv_lag_for instead), and for a reason that
  * is the same statement twice: its zero-lag anchor schedule retires
  * everything in flight before each decide, and deferred retirement is what
  * width IS. stair_wide_rc_ok carries the rule; Y264_RCP_LAG buys the
@@ -17277,13 +17299,27 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * the anchor decide after it -- read the EXACT buffer (the zero-lag anchor
  * discipline, applied one step earlier; under rcp the fly burst was going
  * to be drained before the launch decide anyway). Then decide whether the
- * coming burst may ride predictions or must run the serial schedule. */
+ * coming burst may ride predictions or must run the serial schedule.
+ * Capped CRF leaves the last burst in flight where the lag gate finds room,
+ * unless a live rate change lands here: the burst's frames would refill the
+ * buffer at the new rate. */
     if (e->rcp_on && e->vbv_on) {
-        if (stair_drain_all(e, &off) < 0)
+        int may = e->vbv_lag > 0 && !is_key && e->nbuf > 0 && e->st && e->st->nlive
+               && !ctl_rc_due(e, e->frame_count);
+        if (may) {
+            stair_serial_wait(e);
+            while (e->st->nlive > 1)
+                if (stair_drain(e, &off) < 0)
+                    return -1;
+        } else if (stair_drain_all(e, &off) < 0)
             return -1;
-        w2_flush(e, &off);
         vbv_seg_scan(e, is_key, sc.keyint, arr_ilr);
-        rcp_vbv_gate(e, is_key);
+        if (!may || !rcp_vbv_lag_gate(e)) {
+            if (stair_drain_all(e, &off) < 0)
+                return -1;
+            w2_flush(e, &off);
+            rcp_vbv_gate(e, is_key);
+        }
     }
 
     /* v3: a burst may still be in flight from an earlier call. A pipelining

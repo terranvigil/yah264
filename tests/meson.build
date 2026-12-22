@@ -134,7 +134,7 @@ endif
 # where the cap binds, and no stream underflows its buffer
 if rc_python.found()
   test('capped_crf', rc_python,
-    args : [files('capped_crf_check.py'), yah264_cli_exe],
+    args : [files('capped_crf_check.py'), yah264_cli_exe] + (get_option('dev_knobs') ? ['--dev-knobs'] : []),
     timeout : 300)
 endif
 
