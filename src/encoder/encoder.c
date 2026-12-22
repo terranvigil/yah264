@@ -9195,21 +9195,24 @@ static int mbt_misswhy_env(void)
     return v;
 }
 
-static int mbt_memo_alloc(struct mbt_memo *m, int nmb)
-{
-    if (!m->pi) {
-        m->pi  = malloc((size_t)nmb * sizeof(long));
-        m->pin = malloc((size_t)nmb * sizeof(long));
-        m->plu = malloc((size_t)nmb);
-        m->pmv = malloc((size_t)nmb * 4 * sizeof(int));
-        m->psw = malloc((size_t)nmb * sizeof(double));
-    }
-    return m->pi && m->pin && m->plu && m->pmv && m->psw;
-}
-
 static void mbt_memo_free(struct mbt_memo *m)
 {
     free(m->pi); free(m->pin); free(m->plu); free(m->pmv); free(m->psw);
+    memset(m, 0, sizeof *m);
+}
+
+/* All of the arrays or none, so the next call tries again. */
+static int mbt_memo_alloc(struct mbt_memo *m, int nmb)
+{
+    if (m->pi) return 1;
+    m->pi  = malloc((size_t)nmb * sizeof(long));
+    m->pin = malloc((size_t)nmb * sizeof(long));
+    m->plu = malloc((size_t)nmb);
+    m->pmv = malloc((size_t)nmb * 4 * sizeof(int));
+    m->psw = malloc((size_t)nmb * sizeof(double));
+    if (m->pi && m->pin && m->plu && m->pmv && m->psw) return 1;
+    mbt_memo_free(m);
+    return 0;
 }
 
 static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq,
