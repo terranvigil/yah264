@@ -369,6 +369,7 @@ compensation.
 | 128-byte progress counters | No change, which rules out false sharing on the row counters. |
 | malloc tunables against TLB shootdowns | Cut the shootdown interrupts by 66% to 78%. Wall time stayed flat. |
 | binding a pool narrower than its CPU mask to the L3 domains that cover it | Without it, one encode alone took 8% to 13% longer in most cases. With it, four encodes sharing an EPYC often picked the same domain and took about 40% longer. |
+| spinning an idle worker, or signaling it after the pool lock is dropped | Together they cut futex calls by 62% on a Zen 4 mini PC. Wall time stayed within noise there, on the EPYC and on Graviton4. |
 | thread priorities, or pinning each worker to one CPU | Neither helped on the EPYC. |
 | the existing thread-split knobs on the EPYC | None closed the gap without helping Graviton4 as much. |
 | moving the serial driver work onto the pool, to close the x86 ratio gap to x264 | The driver takes the same share on both architectures, so both would gain alike. It stays a speed item for 16 vCPUs and up. |
