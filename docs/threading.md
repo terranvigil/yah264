@@ -88,8 +88,9 @@ analysis. Two rules keep the split sound:
   chain depends on which predecessor coded a delta, which under mb-tree, AQ or
   CRF makes output depend on where rows split.
 
-Lookahead, frame typing, scene cuts and mb-tree run serially in input order on
-lowres data and hand the wavefront finished per-macroblock maps. Rate control
+Lookahead, frame typing, scene cuts and mb-tree follow input order on lowres
+data and hand the wavefront finished per-macroblock maps. They run
+[ahead of the encode](#the-lookahead-and-mb-tree-ahead-of-the-encode). Rate control
 updates once per frame in coding order. Nothing reads a peer's in-flight
 size estimate.
 
@@ -129,6 +130,35 @@ planes, only when they finish a row. With few threads at 1080p that can take
 milliseconds, longer than the whole job. So the thread that submits such a job
 runs some of its tasks too (`ntp_help_hint`). The lookahead's downscaling and
 row analysis work the same way.
+
+### The lookahead and mb-tree ahead of the encode
+
+The encoder's own thread launches each burst. Whatever it computes between two
+launches delays the next one, and the pool can run dry while it does. So above
+one thread, two more threads do the lookahead's work and mb-tree's before that
+thread needs the results.
+
+The lookahead thread types frames `bframes + 1` ahead of the encode, or by less
+with a short window (`--sync-lookahead`). That lead is long enough for the next
+anchor. When an anchor is popped, every frame in the next anchor's window has
+been pushed already. The mb-tree thread computes the next anchor's offsets
+then, while the current burst is coded. It reads the same pixels and costs that
+the anchor would have read later, so the offsets are the same. The next anchor
+takes the result after checking that it was computed from its own inputs.
+
+An anchor computes its mb-tree itself at the start of the stream, at an IDR and
+where the stream ends inside its window. All of them do with `--open-gop`, with
+a lead of `bframes` or less, or with a window (`--rc-lookahead`) of less than
+`bframes + 3` frames.
+
+The mb-tree thread reads the next burst's B frames from the lookahead ring. New
+inputs reuse their slots once the encoder has popped them, so from the second
+input on its thread waits for the walk to end. In games at veryfast without a
+rate cap, that takes 16% to 38% of the wall with 8 threads and 52% to 68% with
+16. Most of it costs nothing, because the pool codes the current burst
+meanwhile. The pool has no work for 1% to 3% of the wall, or for 6% to 7% with
+16 threads on the EPYC. Spare slots in the ring would avoid the wait, but they
+[didn't pay](#what-didnt-work) under a rate cap.
 
 ### Cache domains
 
@@ -437,6 +467,7 @@ compensation.
 | deblocking and publishing inside a row's last macroblock | The row below waits for that macroblock. At veryfast with 16 threads it took 8% more wall than doing the work after it. |
 | paired rows on every frame | An encode alone on its CPUs took 1% to 3% more wall at medium with 8 threads, and up to 6% on riverbed. It gained nothing at veryfast. |
 | pairing only while no worker is idle, or only the top of the frame | Up to 4% more wall and 7% more CPU than pairing every row, likely because a single row below a pair keeps catching up with it. |
+| spare lookahead ring slots for the mb-tree computed ahead | One B run more of slots keeps the popped B frames readable, so the encoder never waits for the walk. Without a rate cap, 16 threads at veryfast took 4% less wall on the EPYC and 1% less on Graviton4. The capped encodes took 2% and 1% more. Nothing changed with 8 threads. It costs 20 MB at 1080p and up to 90 MB at 2160p. |
 
 ## Open questions
 

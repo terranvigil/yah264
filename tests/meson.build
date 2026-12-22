@@ -138,6 +138,13 @@ if rc_python.found()
     timeout : 300)
 endif
 
+# The lookahead's lead and the mb-tree computed ahead in it move no bits
+if rc_python.found()
+  test('lead', rc_python,
+    args : [files('lead_check.py'), yah264_cli_exe] + (get_option('dev_knobs') ? ['--dev-knobs'] : []),
+    timeout : 300)
+endif
+
 # Live control through the CLI: bad --control logs refused before a byte is
 # written, a live --control-fd run replayed from its --control-out log, and,
 # when tests/corpus has foreman, how a 10x step down lands

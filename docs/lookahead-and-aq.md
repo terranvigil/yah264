@@ -39,7 +39,9 @@ block passes the share of its cost that prediction saves, `1 - inter/intra`,
 onto the blocks it predicts from, splatted along its lowres motion vector.
 B frames split what they pass between their two references by temporal
 distance. The pyramid's reference B is a propagation target of its own and
-gets its own offset field (`Y264_MBT_BREF`). The walk stops at IDRs.
+gets its own offset field (`Y264_MBT_BREF`). The walk stops at IDRs. Above one
+thread, the next anchor's walk runs
+[while the current one is coded](threading.md#the-lookahead-and-mb-tree-ahead-of-the-encode).
 
 A block's offset is `-strength * log2(1 + propagated / (intra * AQ weight))`.
 With that offset, a block that much of the future depends on codes at a lower

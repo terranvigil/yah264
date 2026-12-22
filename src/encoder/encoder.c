@@ -55,13 +55,13 @@
  * Breaking either one makes the total unreadable -- summing an emit sync with
  * stair_drain's join on the chain DRIVER (which holds the burst's B analyze,
  * i.e. compute) reads as emission when it is not. Hence `emit_sync_wait` (emit
- * only) and `stair_chain_join` (compute) are separate, and `mbtree_warm_join`
+ * only) and `stair_chain_join` (compute) are separate, and `mbtree_ahead_join`
  * is separate from `compute_mbtree`. */
 enum { TP_LOWRES, TP_LOOKME, TP_MBTREE, TP_MBTWARM, TP_MBTWAIT, TP_CPLX, TP_PREP,
        TP_ANALYZE, TP_EMIT, TP_DEBLOCK, TP_DPBSTORE, TP_BORDERS, TP_NAL,
        TP_EMITWAIT, TP_STAIRJOIN, TP_PAD, TP_LAWAIT, TP_NUM };
 static const char *const g_tprof_name[TP_NUM] = {
-    "lowres_analyse", "lookahead_me", "compute_mbtree", "mbtree_warm_join",
+    "lowres_analyse", "lookahead_me", "compute_mbtree", "mbtree_ahead_join",
     "mbtree_chain_wait", "frame_complexity",
     "slice_prep(hpel)", "analyze(WAVEFRONT)", "entropy_emit", "deblock",
     "dpb_store(hpel+copy)", "extend/copy_planes", "append_nal",
@@ -160,9 +160,9 @@ static _Thread_local int s_la_chain_tls;    /* set for the la thread only */
  * have_prev_fin, since_idr, brun (the B-run length), anchor_lr/have/poc, anchor_mvx/mvy/
  * mv_have} and e->lr_subpel scratch, plus read-only config and warmed env
  * statics. Nothing in it reads encode-side state: code_panchor_lr (written
- * at mbtree time from the encode side) is read only by compute_mbtree /
- * mbt_pa_source, which stay on the consumer; the mbt_pa_* memos are written
- * and read only consumer-side (under a full-chain wait).
+ * at mbtree time from the encode side) and the entries' mb-tree memos are
+ * read and written only by the walk, on the API thread or, for the next
+ * anchor, on its own (mbt_ahead_launch), never both at once.
  *
  * So the chain runs on ONE dedicated thread, processing pushes in order; the
  * API thread pads into the ring slot and enqueues, and every consumer read
@@ -232,35 +232,54 @@ static int la_legs_in_window(const yah264_encoder_t *e, int head, int navail,
     return 0;
 }
 
-/* Everything compute_mbtree needs that is NOT config, filled at the anchor's
- * own pop on the GOP driver (head = la_head, anchor already popped). Passing
- * these explicitly keeps the computation off the API-thread-owned ring
- * cursors. */
+/* A buffered B as an mb-tree source. */
+struct mbt_bsrc {
+    int            poc;
+    long           push;
+    pixel         *plane[3];
+    const pixel   *lr;              /* its lowres, or NULL: downscale plane[0] */
+    const int32_t *dintra;
+    struct mbt_memo *memo;
+    int            seeded;          /* its lowres pair field: legs, or full-res mv */
+    int            poc0, poc1;
+    const y264_lr_blk *leg0, *leg1;
+    int16_t *const *mv;
+};
+
+/* Everything compute_mbtree needs that is NOT config: the state at the anchor's
+ * own pop (head = la_head, anchor already popped). */
 struct mbt_req {
     pixel *const  *anchor_planes;   /* anchor's padded source planes (Y,Cb,Cr) */
     const pixel   *anchor_lr;       /* anchor's lowres */
+    const int     *anchor_intra;    /* its lowres intra costs */
     int            anchor_poc;
     long           anchor_push;     /* anchor's lookahead push index (gpq key) */
     int            head;            /* ring index of the FIRST window entry */
     int            navail;          /* window entries available forward from head */
+    int            nb;
+    struct mbt_bsrc b[8];
+    int            past_have, past_poc;     /* the anchor coded before this one */
+    long           past_push;
     int8_t        *out_off;         /* nmb per-MB QP offsets */
     double        *out_mean;        /* mean offset (drives the CRF reclaim) */
+    int8_t        *out_boff;        /* the reference B's offsets */
+    int           *out_bvalid;
 };
 
-/* mb-tree Phase-A warm thread state; the argument lives at mbt_warm_window. */
-struct mbt_pre {
+/* The next anchor's mb-tree, computed on its own thread (mbt_ahead_launch). */
+struct mbt_ahead {
     ntp_bg_t       *bg;
-    pthread_mutex_t mx;
-    pthread_cond_t  cv_req;         /* worker waits for a request */
-    pthread_cond_t  cv_done;        /* driver waits for a result */
-    int             req;            /* a request is pending or running */
-    int             done;           /* the warm is complete */
-    int             exit;
-    int             warm_head, warm_navail;
-    long            warm_popseq, warm_pushed;
-    int             warm_d;         /* offset of the next anchor at the launch, -1 = none typed yet */
+    int             busy;           /* launched and not joined */
+    int             ready;          /* joined, not yet taken */
+    int             ok;             /* the walk finished */
+    long            pop_seq;        /* pops at the launch */
+    long            need;           /* the chain step that types its window */
+    struct mbt_req  rq;
+    struct mbt_memo memo[8];        /* the buffered Bs', by value */
+    int8_t         *off, *boff;
+    double          mean;
+    int             bvalid;
 };
-static void mbt_pre_main(void *arg);
 static void la_th_wait_step(yah264_encoder_t *e, long need);
 
 /* Y264_MBT_BREF: reference B frames as propagation TARGETS with their own
@@ -712,18 +731,6 @@ static int stair_wide_capable(const yah264_encoder_t *e)
         && e->b_pyramid && !stair_direct_blocks(e)
         && !e->vbv_on
         && e->wf_width >= Y264_MT_POOL_MIN;
-}
-
-static int stair_wide_rc_ok(const yah264_encoder_t *e);
-/* Width can engage for THIS ENCODE's configuration: capability AND the
- * rate-control half. The width-hardening gates (warm stand-down, settled-bound
- * tightening) key on THIS, not on capable alone: capable is true under ABR
- * where the zero-lag decide keeps width disengaged, and gating the hardening
- * on capable changes ABR bits for no protection gained. Config-invariant: env
- * + params + rc mode, never thread count or live state. */
-static int stair_wide_engaged_cfg(const yah264_encoder_t *e)
-{
-    return stair_wide_capable(e) && stair_wide_rc_ok(e);
 }
 
 /* And the rate-control half, for the same reason: stair_run_burst gates `wide`
@@ -4475,6 +4482,14 @@ static int la_lead_for(const yah264_param_t *param, int la_depth)
     return lead > 1 ? lead : 1;
 }
 
+/* The next anchor's mb-tree can run ahead: its window lies inside the lead, and
+ * the window's POCs are the coded ones (not across an open key). */
+static int mbt_ahead_on(const yah264_encoder_t *e)
+{
+    return e->la_buf > e->bframes && e->la_depth >= e->bframes + 3 && !e->open_gop &&
+           e->mbtree_on && !e->mbtree_skip && wf_width_for(&e->param) >= LA_POOL_MIN;
+}
+
 /* Public: the frames of input latency these parameters add, i.e. the resolved
  * lookahead lead. Clamped exactly as open clamps it. This is the ONLY cost of
  * the lead -- the bitstream is identical at any value -- so it is the number to
@@ -6771,26 +6786,16 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
                 e->pool ? ntp_pool_nthreads(e->pool) : 0,
                 e->la_depth, e->la_buf, e->la_th_on, e->la_inline);
 
-    /* The warm needs a window to warm (its lead comes from the ring, not from
- * spare ring capacity) and an off-driver chain to lead: mbt_warm_window
- * returns at its first line when there is no la thread, so without one the
- * thread would only be a cond-var round trip per anchor -- which is the
- * whole cost the warm would otherwise add at --threads 1. */
-    if (e->la_th_on && e->la_depth >= e->bframes + 3 && e->mbtree_on && !e->mbtree_skip) {
-        struct mbt_pre *mp = calloc(1, sizeof *mp);
-        if (mp) {
-            pthread_mutex_init(&mp->mx, NULL);
-            pthread_cond_init(&mp->cv_req, NULL);
-            pthread_cond_init(&mp->cv_done, NULL);
-            mp->bg = ntp_bg_create_named("y264-mbtree");
-            if (mp->bg) {
-                e->mbtp = mp;
-                ntp_bg_submit(mp->bg, mbt_pre_main, e);
-            } else {
-                pthread_mutex_destroy(&mp->mx);
-                pthread_cond_destroy(&mp->cv_req);
-                pthread_cond_destroy(&mp->cv_done);
-                free(mp);
+    if (e->la_th_on && mbt_ahead_on(e)) {
+        struct mbt_ahead *ma = calloc(1, sizeof *ma);
+        size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
+        if (ma) {
+            ma->off = malloc(nmb); ma->boff = malloc(nmb);
+            ma->bg = ma->off && ma->boff ? ntp_bg_create_named("y264-mbtree") : NULL;
+            if (ma->bg)
+                e->mbta = ma;
+            else {
+                free(ma->off); free(ma->boff); free(ma);
             }
         }
     }
@@ -8045,7 +8050,8 @@ static inline long blk8_satd_qp(const pixel *sb, int ss, const pixel *ref, int r
 struct mbt_anchor { int poc; const pixel *lr; const int32_t *dintra; pixel *const *full;
                     long push; };
 struct mbt_source { int poc, is_anchor, bbuf, laidx, laoff; const pixel *lr;
-                    const int32_t *dintra; pixel *const *full; long push; };
+                    const int32_t *dintra; pixel *const *full; long push;
+                    struct mbt_memo *memo; const struct mbt_bsrc *b; };
 
 /* Phase-A context: the per-source lowres ME (the expensive part of mb-tree) is
  * pixel-only and independent per source frame, so it runs on the pool. Each source
@@ -8096,31 +8102,7 @@ struct mbt_pa_ctx {
  * same set exists up to 18 times and 720p holds 124 MB of it -- the largest
  * resident term in the encoder after the input. The distinct anchors in a
  * window are ~11.
- *
- * One Phase A at a time owns the cache. mbt_pre's warm pass and the driver's
- * own walk can both reach Phase A, and rather than reason about whether they
- * ever overlap, the loser falls back to the per-worker sets.
- * Both paths compute the same bilinear either way, so the arm is byte-identical
- * whichever way the claim goes.
  */
-static pthread_mutex_t g_mbt_sub_mx = PTHREAD_MUTEX_INITIALIZER;
-
-static int mbt_sub_claim(yah264_encoder_t *e)
-{
-    int ok;
-    pthread_mutex_lock(&g_mbt_sub_mx);
-    ok = !e->mbt_sub_busy;
-    if (ok) e->mbt_sub_busy = 1;
-    pthread_mutex_unlock(&g_mbt_sub_mx);
-    return ok;
-}
-
-static void mbt_sub_release(yah264_encoder_t *e)
-{
-    pthread_mutex_lock(&g_mbt_sub_mx);
-    e->mbt_sub_busy = 0;
-    pthread_mutex_unlock(&g_mbt_sub_mx);
-}
 
 /* Grow the cache to n sets. Returns how many are usable (<= n). */
 static int mbt_sub_grow(yah264_encoder_t *e, int n)
@@ -8322,7 +8304,7 @@ static int mbt_ensure_ws(yah264_encoder_t *e, int nws)
  * here because Phase A, above the probe's other users, records its reuse
  * coverage into it. */
 static struct { double invq, bind, pa, pb, fin; long calls, srcs, misses;
-                long wcalls, wsrcs, wdone, mfresh, mpast, mfut; long mpos[64];
+                long launched, taken, mfresh, mpast, mfut; long mpos[64];
                 /* Phase-A REUSE COVERAGE: of the sources that actually run a
  * search, how many took the lookahead's pair fields instead.
  * `anc` and `noring` are
@@ -8427,12 +8409,12 @@ static int mbt_pair_seed(yah264_encoder_t *e, struct mbt_pa_ctx *c, int s,
         l0 = ce->leg[LR_LEG_ANCHOR]; l1 = ce->leg[LR_LEG_NEXT];
         p0 = ce->bleg_poc0; p1 = ce->bleg_poc1;
     } else if (c->src[s].bbuf >= 0) {
-        int b = c->src[s].bbuf;
-        if (!e->bseed_valid[b] || !e->bseed[b][0] || !e->bseed[b][3])
+        const struct mbt_bsrc *b = c->src[s].b;
+        if (!b->seeded)
             return 0;
-        b0x = e->bseed[b][0]; b0y = e->bseed[b][1];
-        b1x = e->bseed[b][2]; b1y = e->bseed[b][3];
-        p0 = e->bseed_poc0[b]; p1 = e->bseed_poc1[b];
+        if (b->leg0) { l0 = b->leg0; l1 = b->leg1; }
+        else { b0x = b->mv[0]; b0y = b->mv[1]; b1x = b->mv[2]; b1y = b->mv[3]; }
+        p0 = b->poc0; p1 = b->poc1;
     } else return 0;
 
     int p = c->src[s].poc, w0 = c->s_pastpoc[s], w1 = c->s_futpoc[s];
@@ -8666,7 +8648,7 @@ static int mbt_pa_setup(struct mbt_pa_ctx *c, int tid, int s, struct mbt_pa_st *
     double pa_t0 = mbt_split_env() ? tprof_ms() : 0.0, pa_t1 = 0.0; int pa_g = 7;
     const pixel *flr;
     double pa_ta = pa_t0 ? tprof_ms() : 0.0;
-    if (c->src[s].bbuf >= 0) {
+    if (!c->src[s].lr) {
         pixel *lr = own ? malloc((size_t)lw * lh * sizeof(pixel)) : NULL;
         st->flr_own = lr;
         if (!lr) lr = e->mbt_lrtmp[tid];
@@ -8760,7 +8742,7 @@ static int mbt_pa_setup(struct mbt_pa_ctx *c, int tid, int s, struct mbt_pa_st *
         .pseed = pseed, .sd0x = sd0x, .sd0y = sd0y, .sd1x = sd1x, .sd1y = sd1y,
         .bleg_ctab = bleg_ctab, .pa_t0 = pa_t0, .pa_t1 = pa_t1, .pa_g = pa_g,
         .flr_own = st->flr_own,
-        .worker_buf = st->worker_buf || (c->src[s].bbuf >= 0 && !st->flr_own) || !st->pswf_own,
+        .worker_buf = st->worker_buf || (!c->src[s].lr && !st->flr_own) || !st->pswf_own,
         .hex = (pastlr && !q0 && !bleg0 && !sd0x) ||
                (!c->src[s].is_anchor && futlr && !q1 && !bleg1 && !sd1x),
     };
@@ -8925,7 +8907,6 @@ static int mbt_pa_rows(const struct mbt_pa_ctx *c, int s, const struct mbt_pa_st
 /* free the setup's buffers and mark the owner's memo valid */
 static void mbt_pa_finish(const struct mbt_pa_ctx *c, int s, struct mbt_pa_st *st, int ok)
 {
-    yah264_encoder_t *e = c->e;
     free(st->pseed); free(st->pswf_own); free(st->flr_own);
     double pa_t0 = st->pa_t0, pa_t1 = st->pa_t1; int pa_g = st->pa_g;
     if (!ok) return;
@@ -8934,18 +8915,10 @@ static void mbt_pa_finish(const struct mbt_pa_ctx *c, int s, struct mbt_pa_st *s
     /* The slice was computed directly into its owner's memo arrays; mark the
  * owner valid under the current key. Each owner is written by exactly one
  * worker per parallel_for (distinct sources -> distinct slots). */
-    int laidx = c->src[s].laidx;
-    if (laidx >= 0) {
-        struct la_entry *ce = &e->la[laidx];
-        ce->mbt_pa_past_poc = c->s_pastpoc[s];
-        ce->mbt_pa_fut_poc  = c->s_futpoc[s];
-        ce->mbt_pa_valid = 1;
-    } else if (c->src[s].bbuf >= 0) {
-        struct mbt_bmemo *m = &e->bmbt[c->src[s].bbuf];
-        m->past_poc = c->s_pastpoc[s];
-        m->fut_poc  = c->s_futpoc[s];
-        m->valid = 1;
-    }
+    struct mbt_memo *m = c->src[s].memo;
+    m->past_poc = c->s_pastpoc[s];
+    m->fut_poc  = c->s_futpoc[s];
+    m->valid = 1;
 }
 
 static void mbt_pa_source_slice(void *ctx, int tid, int s)
@@ -9172,7 +9145,6 @@ static void mbt_pa_split_rows(void *ctx, int tid, int k)
  * "which part of this can be led?" is answered with a number. Phase A is
  * memoized and therefore prefetchable; Phase B's float accumulation order is
  * the bits, so it is pinned to the anchor. Probe only, printed at close. */
-static pthread_mutex_t g_mbt_split_mx = PTHREAD_MUTEX_INITIALIZER;
 /* Y264_MBT_BLEG_REUSE: in Phase A, when a leaf source's bleg pair fields
  * (lowres_bleg_me) exist for the SAME bracketing anchors, price the bleg MV
  * (satd at the MV + mv-rate, phase A's exact cost form) instead of running
@@ -9221,6 +9193,23 @@ static int mbt_misswhy_env(void)
     static int v = -1;
     if (v < 0) { const char *s = y264_env("Y264_MBT_MISSWHY"); v = s ? atoi(s) : 0; }
     return v;
+}
+
+static int mbt_memo_alloc(struct mbt_memo *m, int nmb)
+{
+    if (!m->pi) {
+        m->pi  = malloc((size_t)nmb * sizeof(long));
+        m->pin = malloc((size_t)nmb * sizeof(long));
+        m->plu = malloc((size_t)nmb);
+        m->pmv = malloc((size_t)nmb * 4 * sizeof(int));
+        m->psw = malloc((size_t)nmb * sizeof(double));
+    }
+    return m->pi && m->pin && m->plu && m->pmv && m->psw;
+}
+
+static void mbt_memo_free(struct mbt_memo *m)
+{
+    free(m->pi); free(m->pin); free(m->plu); free(m->pmv); free(m->psw);
 }
 
 static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq,
@@ -9273,7 +9262,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
      * field and apply it to its own reference B: the same class as sharing the
      * bytes, one level up, where what is shared is the claim that they are
      * current. */
-    e->bmbtree_valid[1] = 0;
+    *rq->out_bvalid = 0;
     /* NOT serial-only: encoder-global slots for this field (e->blowres,
      * e->bmbtree_off) are written by the walk and read by the B's emit, which
      * overlap under the stair/wavefront, so a later walk overwrites a field an
@@ -9281,18 +9270,22 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
      * three identical t8 runs. `struct stair_burst` owns the bytes
      * (bmbtoff[8]) and routing goes through `struct frame_work` so the serial
      * and stair paths cannot diverge. Verified t8 3/3 identical, t8 == t18. */
-    if (mbt_bref_probe() && (e->nbuf == 2 || e->nbuf == 3) && na < MAXA) {
+    if (mbt_bref_probe() && (rq->nb == 2 || rq->nb == 3) && na < MAXA) {
         refb_buf = 1;                        /* stair_refb_poc: bpoc[1] */
-        if (e->blowres[refb_buf] && e->bplane[refb_buf][0]) {
-            downscale(e->blowres[refb_buf], lw, lh,
-                      e->bplane[refb_buf][0], e->pstride[0]);
+        const struct mbt_bsrc *b = &rq->b[refb_buf];
+        const pixel *blr = b->lr;
+        if (!blr && e->blowres[refb_buf] && b->plane[0]) {
+            downscale(e->blowres[refb_buf], lw, lh, b->plane[0], e->pstride[0]);
             if (e->blowres_hp[refb_buf][0])
-                lr_hp_build(e->blowres_hp[refb_buf], e->bplane[refb_buf][0], e->pstride[0],
+                lr_hp_build(e->blowres_hp[refb_buf], b->plane[0], e->pstride[0],
                             e->padded_w, e->padded_h, lw, lh);
+            blr = e->blowres[refb_buf];
+        }
+        if (blr) {
             refb_anc = na;
-            anc[na].poc = e->bpoc[refb_buf]; anc[na].lr = e->blowres[refb_buf];
-            anc[na].dintra = NULL; anc[na].full = e->bplane[refb_buf];
-            anc[na].push = e->bpush[refb_buf]; na++;
+            anc[na].poc = b->poc; anc[na].lr = blr;
+            anc[na].dintra = NULL; anc[na].full = b->plane;
+            anc[na].push = b->push; na++;
         } else refb_buf = -1;
     }
     double *prop = calloc((size_t)na * nmb, sizeof(double));  /* per-anchor accumulators */
@@ -9329,14 +9322,17 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
         src[ns].poc = en->since_val * 2; src[ns].is_anchor = en->is_anchor;
         src[ns].lr = en->lowres; src[ns].dintra = en->d_intra;
         src[ns].full = en->plane; src[ns].bbuf = -1; src[ns].push = en->push_idx;
-        src[ns].laidx = (rq->head + i) % e->la_cap; src[ns].laoff = i; ns++;
+        src[ns].laidx = (rq->head + i) % e->la_cap; src[ns].laoff = i;
+        src[ns].memo = &en->memo; src[ns].b = NULL; ns++;
     }
-    for (int b = 0; b < e->nbuf && ns < MAXS; b++) {
-        src[ns].poc = e->bpoc[b]; src[ns].is_anchor = 0; src[ns].lr = NULL;
-        src[ns].dintra = e->bdintra_valid[b] ? e->bdintra[b] : NULL;
-        src[ns].full = e->bplane[b]; src[ns].bbuf = b;
-        src[ns].push = e->bpush[b];
-        src[ns].laidx = -1; src[ns].laoff = -1; ns++;
+    for (int b = 0; b < rq->nb && ns < MAXS; b++) {
+        const struct mbt_bsrc *B = &rq->b[b];
+        src[ns].poc = B->poc; src[ns].is_anchor = 0; src[ns].lr = B->lr;
+        src[ns].dintra = B->dintra;
+        src[ns].full = B->plane; src[ns].bbuf = b;
+        src[ns].push = B->push;
+        src[ns].laidx = -1; src[ns].laoff = -1;
+        src[ns].memo = B->memo; src[ns].b = B; ns++;
     }
     for (int i = 1; i < ns; i++) {                   /* insertion sort, poc descending */
         struct mbt_source t = src[i]; int j = i - 1;
@@ -9407,15 +9403,12 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
         /* Buffered B's past leg is the already-coded anchor (code_panchor), not a
  * tracked anc[] entry; key it by that anchor's real POC so the memo the B
  * carried out of the ring (same bracketing anchors) can hit. */
-        s_pastpoc[s] = past >= 0 ? anc[past].poc
-                     : (src[s].bbuf >= 0 && e->code_panchor_have ? e->code_panchor_poc
-                                                                 : INT_MIN);
+        int coded = past < 0 && src[s].bbuf >= 0 && rq->past_have;
+        s_pastpoc[s] = past >= 0 ? anc[past].poc : coded ? rq->past_poc : INT_MIN;
         s_futpoc[s]  = fut  >= 0 ? anc[fut].poc  : INT_MIN;
-        s_pastlr[s] = past >= 0 ? anc[past].lr
-                    : (src[s].bbuf >= 0 && e->code_panchor_have ? e->code_panchor_lr : NULL);
+        s_pastlr[s] = past >= 0 ? anc[past].lr : coded ? e->code_panchor_lr : NULL;
         s_futlr[s]  = fut  >= 0 ? anc[fut].lr : NULL;
-        s_pastpush[s] = past >= 0 ? anc[past].push
-                      : (src[s].bbuf >= 0 && e->code_panchor_have ? e->code_panchor_push : 0);
+        s_pastpush[s] = past >= 0 ? anc[past].push : coded ? rq->past_push : 0;
         s_futpush[s]  = fut >= 0 ? anc[fut].push : 0;
     }
 
@@ -9423,44 +9416,18 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
  * Allocation is serial here so the (parallel) Phase A never mallocs. */
     int alloc_ok = 1;
     for (int s = 0; s < ns; s++) {
-        int laidx = src[s].laidx;
-        if (laidx >= 0) {
-            struct la_entry *ce = &e->la[laidx];
-            if (!ce->mbt_pa_pi) {
-                ce->mbt_pa_pi  = malloc((size_t)nmb * sizeof(long));
-                ce->mbt_pa_pin = malloc((size_t)nmb * sizeof(long));
-                ce->mbt_pa_plu = malloc((size_t)nmb);
-                ce->mbt_pa_pmv = malloc((size_t)nmb * 4 * sizeof(int));
-                ce->mbt_pa_psw = malloc((size_t)nmb * sizeof(double));
-            }
-            pp_pi[s] = ce->mbt_pa_pi;   pp_pin[s] = ce->mbt_pa_pin;
-            pp_plu[s] = ce->mbt_pa_plu; pp_pmv[s] = ce->mbt_pa_pmv;
-            pp_psw[s] = ce->mbt_pa_psw;
-            need[s] = !(ce->mbt_pa_valid &&
-                        ce->mbt_pa_past_poc == s_pastpoc[s] &&
-                        ce->mbt_pa_fut_poc  == s_futpoc[s]);
-            if (need[s] && mbt_split_env()) {
-                if (!ce->mbt_pa_valid) g_mbt_split.mfresh++;
-                else if (ce->mbt_pa_past_poc != s_pastpoc[s]) g_mbt_split.mpast++;
-                else g_mbt_split.mfut++;
-            }
-        } else {
-            struct mbt_bmemo *m = &e->bmbt[src[s].bbuf];
-            if (!m->pi) {
-                m->pi  = malloc((size_t)nmb * sizeof(long));
-                m->pin = malloc((size_t)nmb * sizeof(long));
-                m->plu = malloc((size_t)nmb);
-                m->pmv = malloc((size_t)nmb * 4 * sizeof(int));
-                m->psw = malloc((size_t)nmb * sizeof(double));
-            }
-            pp_pi[s] = m->pi;   pp_pin[s] = m->pin;
-            pp_plu[s] = m->plu; pp_pmv[s] = m->pmv;
-            pp_psw[s] = m->psw;
-            need[s] = !(m->valid &&
-                        m->past_poc == s_pastpoc[s] && m->fut_poc == s_futpoc[s]);
-        }
-        if (!pp_pi[s] || !pp_pin[s] || !pp_plu[s] || !pp_pmv[s] || !pp_psw[s])
+        struct mbt_memo *m = src[s].memo;
+        if (!mbt_memo_alloc(m, nmb))
             alloc_ok = 0;
+        pp_pi[s] = m->pi;   pp_pin[s] = m->pin;
+        pp_plu[s] = m->plu; pp_pmv[s] = m->pmv;
+        pp_psw[s] = m->psw;
+        need[s] = !(m->valid && m->past_poc == s_pastpoc[s] && m->fut_poc == s_futpoc[s]);
+        if (need[s] && src[s].laidx >= 0 && mbt_split_env()) {
+            if (!m->valid) g_mbt_split.mfresh++;
+            else if (m->past_poc != s_pastpoc[s]) g_mbt_split.mpast++;
+            else g_mbt_split.mfut++;
+        }
     }
     if (!alloc_ok) {                    /* OOM: legacy fallback (as the slab OOM did) */
         free(s_past); free(s_fut); free(s_self); free(s_pastpoc); free(s_futpoc);
@@ -9468,11 +9435,9 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
         free(prop); free(Fw); return 0;
     }
 
-    /* wait for the step that finalizes every anchor inside the window, so the
- * reuse decision below can come from the window alone, never from how far
- * the chain or the lead has run */
-    if (e->la_th)
-        TPROF(TP_LAWAIT, la_th_wait(e, e->la_th->pop_seq + e->la_depth - 1));
+    /* the caller waited for the step that finalizes every anchor inside the
+ * window, so the reuse decision below comes from the window alone, never
+ * from how far the chain or the lead has run */
     unsigned char settled[MAXS];
     for (int s = 0; s < ns; s++)
         settled[s] = src[s].laidx >= 0 &&
@@ -9519,8 +9484,8 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
         free(s_pastlr); free(s_futlr); free(s_pastpush); free(s_futpush);
         free(prop); free(Fw); return 0;
     }
-    int sub0[MAXS], sub1[MAXS], subheld = 0;
-    if ((subheld = mbt_sub_claim(e))) {
+    int sub0[MAXS], sub1[MAXS];
+    {
         const pixel *pw0[MAXS], *pw1[MAXS];
         mbt_pa_plane_wants(&pac, ns, pw0, pw1);
         int nb = mbt_sub_plan(e, ns, need, pw0, pw1, s_pastpush, s_futpush, sub0, sub1);
@@ -9533,8 +9498,6 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
                 if (pw1[s2]) { g_lrs_plan[2]++; if (sub1[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
             }
         }
-    } else if (g_lrs_census > 0) {
-        g_lrs_plan[1]++;
     }
     int wide = y264_size_class(e->param.width, e->param.height) == 3;
     int nband = use_pool && wide ? pool_nt : 1;
@@ -9600,7 +9563,6 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     else
         for (int s = 0; s < ns; s++) mbt_pa_source(&pac, 0, s);   /* serial fallback (tid 0) */
     free(pst); free(pa_items);
-    if (subheld) mbt_sub_release(e);
 
     if (split_on) { double t = tprof_ms(); g_mbt_split.pa += t - t_s; t_s = t; }
     /* Phase B: deposit the ME importance onto the shared prop accumulators, in the
@@ -9851,7 +9813,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     double *ratio_c = malloc((size_t)nmb * sizeof(double));
     if (ratio_c) {
         for (int i = 0; i < nmb; i++) {
-            long li = (long)e->lr_intra[i];
+            long li = (long)rq->anchor_intra[i];
             double intra = li < 1 ? 1.0 : (double)li;
             double ic = intra * Fw[i];
             ratio_c[i] = log2((ic + prop[i]) / ic);
@@ -9862,7 +9824,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     int omin = 100, omax = -100;
     long osum = 0;                                    /* for the mean mb-tree offset */
     for (int i = 0; i < nmb; i++) {
-        long li = (long)e->lr_intra[i];
+        long li = (long)rq->anchor_intra[i];
         double intra = li < 1 ? 1.0 : (double)li;
         double ic = intra * Fw[i];                    /* intra cost times the AQ weight */
         double ratio = ratio_c ? ratio_c[i]
@@ -9897,7 +9859,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     /* Task #73 part 3: the reference B's accumulator slice becomes ITS OWN field.
  * Same formula as F's below, on its own slice; only F's was converted before
  * because only F is being coded. */
-    if (refb_anc > 0 && refb_buf >= 0 && e->bmbtree_off[refb_buf]) {
+    if (refb_anc > 0 && refb_buf >= 0 && rq->out_boff) {
         /* Built exactly as F's is, on the B's OWN inputs. Three things must be
  * the B's and not the anchor's, and getting any of them wrong shows up
  * as a net QP shift rather than an obvious break:
@@ -9914,7 +9876,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
  * probe that skips this entirely still leaves +2.2% -- the rest is
  * inherent (an extra anc[] target that every source now splats
  * onto), so the reuse is not worth its plumbing on its own. */
-            mbtree_invqscale_k(e, e->bpush[refb_buf], e->bplane[refb_buf], e->pstride[0], wmb, hmb,
+            mbtree_invqscale_k(e, rq->b[refb_buf].push, rq->b[refb_buf].plane, e->pstride[0], wmb, hmb,
                                e->aq_strength, b_invq, b_aq);
             int lim = 51;
             /* One intra pass, cached: the centring mean and the field both need
@@ -9926,8 +9888,8 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
                 for (int my = 0; my < hmb; my++)
                     for (int mx = 0; mx < wmb; mx++) {
                         int i = my * wmb + mx;
-                        const pixel *sb = e->blowres[refb_buf] + (my * 8) * lw + mx * 8;
-                        long li = e->bdintra_valid[refb_buf] ? (long)e->bdintra[refb_buf][i]
+                        const pixel *sb = anc[refb_anc].lr + (my * 8) * lw + mx * 8;
+                        long li = rq->b[refb_buf].dintra ? (long)rq->b[refb_buf].dintra[i]
                                                              : blk8_intra_dispatch(sb, lw, mx, my, LR_I10_MODE, e->lr_intra_pen);
                         double intra = li < 1 ? 1.0 : (double)li;
                         double ic = intra * pow(2.0, -(double)b_aq[i] / 6.0);
@@ -9956,9 +9918,9 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
                     int off = (int)lround(offd);
                     if (off < -lim) off = -lim;
                     else if (off > lim) off = lim;
-                    e->bmbtree_off[refb_buf][i] = (int8_t)off;
+                    rq->out_boff[i] = (int8_t)off;
                 }
-                e->bmbtree_valid[refb_buf] = 1;
+                *rq->out_bvalid = 1;
                 free(bratio);
             }
         }
@@ -9967,6 +9929,16 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     free(prop); free(Fw); free(ratio_c);
     if (split_on) g_mbt_split.fin += tprof_ms() - t_s;
     return 1;
+}
+
+/* Keep the coded anchor's lowres: the next B run's past reference. */
+static void mbt_note_coded(yah264_encoder_t *e, const struct mbt_req *rq)
+{
+    memcpy(e->code_panchor_lr, rq->anchor_lr, (size_t)e->lr_w * e->lr_h * sizeof(pixel));
+    lr_copy_hp(e, e->panchor_hp, rq->anchor_lr);
+    e->code_panchor_have = 1;
+    e->code_panchor_poc = rq->anchor_poc;
+    e->code_panchor_push = rq->anchor_push;
 }
 
 /* mb-tree: estimate how much each anchor macroblock is depended upon by the
@@ -10006,11 +9978,7 @@ static int compute_mbtree(yah264_encoder_t *e, const struct mbt_req *rq)
  * below, which stay as its fallback (helps motion/detail and 720p, at a small
  * accepted akiyo regression). */
     if (compute_mbtree_wholebuf(e, rq, aq_fold)) {
-        memcpy(e->code_panchor_lr, anchor_lr, (size_t)lw * lh * sizeof(pixel));
-        lr_copy_hp(e, e->panchor_hp, anchor_lr);
-        e->code_panchor_have = 1;
-        e->code_panchor_poc = rq->anchor_poc;
-        e->code_panchor_push = rq->anchor_push;
+        mbt_note_coded(e, rq);
         free(prop); free(anchor_invq); free(bq); free(aq_fold);
         return 1;
     }
@@ -10156,307 +10124,6 @@ static int compute_mbtree(yah264_encoder_t *e, const struct mbt_req *rq)
     }
     free(prop); free(anchor_invq); free(bq); free(aq_fold);
     return 1;
-}
-
-/* --- Phase-A pre-warm (the part of mb-tree that can actually be led) -----
- *
- * WHAT THE SPLIT SAYS. Y264_MBT_SPLIT on samsung t18: of the driver's 94.8 ms
- * of mb-tree, Phase A is 70.8 (74%), Phase B 18.4, the anchor's own invqscale
- * 4.1, binding and finish 1.5. Phase B is the float accumulation whose ORDER
- * is the bits, so it is pinned to the anchor. Phase A is not pinned to
- * anything: it is a pure function of (source frame, its two bracketing
- * anchors), it already lives in a per-owner memo, and that memo is already
- * reused across anchors -- 1020 sources over 47 anchors with only 195 misses.
- * Computing a memo earlier cannot change a value, only who paid for it, and
- * that is the whole byte-identity argument.
- *
- * WHY PHASE A CAN BE LED. A whole-anchor walk needs the mini-GOP's buffered B
- * pixels, which are copied at their pops, so it can start at most one encode
- * call early -- ~0.3 ms of driver work, measured, nothing to hide behind. Phase
- * A has no such dependency: a window entry's brackets are typed by the chain
- * ~bframes+1 steps after the entry itself, tens of frames before any anchor
- * consumes it. So this runs once per anchor and is joined at the NEXT one,
- * with a whole mini-GOP -- the burst, the drain, the B calls -- to run in.
- *
- * WHY IT CANNOT RACE. The warm only ever touches ring positions >= bframes+2
- * forward of the head it was launched with. At most bframes+1 pops happen
- * before the join, and a pop is the only thing that writes a window entry's
- * memo (the steal into e->bmbt), so the warm's range and the driver's writes
- * are disjoint by exactly one entry of margin. The join happens before
- * compute_mbtree, which is the only other writer.
- *
- * A KEY THAT MISSES IS FREE. If the warm derives different bracketing anchors
- * from the ones the consuming walk derives, the walk's `need[]` check sees a
- * stale key and recomputes exactly as it does today. So this can cost speed,
- * never bits -- which is why the derivation below mirrors the walk's rather
- * than sharing code with it: a shared helper drifting would be silent. */
-static void mbt_warm_window(yah264_encoder_t *e, int head, int navail,
-                            long pop_seq, long pushed, int d)
-{
-    enum { MAXA = 64, MAXS = 192 };
-    int lo = e->bframes + 2;                    /* pop margin, see above */
-    /* Under WIDE chains the pop-margin assumption above ("at most bframes+1
-     * pops happen before the join") breaks: up to K bursts retire late, so
-     * the walk's window can slide K mini-GOPs past the head this warm
-     * captured and reach entries the warm is still computing -- TSan reports
-     * two pool workers in mbt_pa_source on one source slice. Widen the margin
-     * to the wide pipeline's whole reach; the warm loses a little frontier
-     * coverage only where width is actually on. */
-    if (stair_wide_engaged_cfg(e))
-        lo = (Y264_STAIR_K + 1) * (e->bframes + 1) + 1;
-    /* THE SCAN MUST REACH PAST THE WALK'S CAP. The walk stops at la_depth-2,
- * so the entries it will newly see NEXT time -- the only ones that are
- * ever fresh misses, 174 of samsung's 195 -- sit beyond that cap, in the
- * ring capacity Y264_LA_BUF adds. Warming only what the walk can already
- * see finds every memo valid and computes NOTHING.
- *
- * Past the cap there is no la_th_wait_window to lean on, so the legality
- * of reading `typed` has to be established here: entry at offset k is
- * typed once chain step pop_seq+k+2 completes (the same numbering
- * la_th_wait_window derives its bound from), so an acquire load of the
- * chain's progress bounds the scan. No waiting -- a chain that has not got
- * there yet just means a shorter warm this pass. */
-    /* THE BOUND, and why it carries a margin. Entry at offset o is typed by
- * chain step pop_seq+o+2 (la_th_wait_window derives its own bound from the
- * same numbering), so done >= D makes offsets up to D-pop_seq-2 typed. The
- * driver may read exactly that far because it reads only the struct's type
- * fields. This warm holds ENTRY POINTERS across a parallel_for that runs
- * long after the load, while the chain keeps stepping -- and la_finalize
- * writes an entry's type fields and reaches back another bframes+1 entries
- * to fill B pair legs. TSan caught the difference on sintel 300f at the
- * unpadded bound, on the la_entry array itself. The margin below is the
- * finalize's whole reach plus one; the warm gives up a couple of entries
- * of reach for it, which costs a memo it would have warmed next pass
- * anyway. A racy warm would be worth exactly nothing, and this one is
- * already worth close to nothing. */
-    /* WAIT, DO NOT BOUND. Reading the chain's progress counter and scanning as
- * far as that allows is sound on paper -- entry at
- * offset o is typed by step pop_seq+o+2, the same numbering
- * la_th_wait_window derives its bound from -- and TSan still catches it on
- * sintel 300f, twice, on la_finalize's write of is_anchor/typed against
- * this thread's read of them. Reading a progress counter and then reading
- * what it licenses is a different thing from waiting for the step: the
- * bound has to be re-proved against every writer the chain has, including
- * the finalize's reach back over earlier entries, and this warm holds
- * entry pointers across a parallel_for that outlives the load.
- *
- * So it waits, which is what the whole round is about anyway, and takes
- * the driver's own guarantee one step further out. `pushed` is API-owned
- * and captured at the launch, so the step is known to be coming; the
- * chain drains everything enqueued, so this cannot hang. */
-    if (!e->la_th)
-        return;                     /* chain inline: no producer to wait on */
-    int lim = navail;
-    long room = pushed - pop_seq - 2;           /* offsets the chain will type */
-    if (room < lim) lim = (int)(room < 0 ? 0 : room);
-    if (lim <= lo)
-        return;
-    la_th_wait_step(e, pop_seq + lim + 1);      /* offsets 0..lim-1 now typed */
-    if (atomic_load_explicit(&e->la_th->done_atom, memory_order_acquire) <
-        pop_seq + lim + 1)
-        return;                                 /* close raced the wait */
-    if (lim <= lo)
-        return;
-    int wcap = e->la_depth > 1 ? e->la_depth - 2 : 0;
-    /* Warm the NEXT ANCHOR'S WALK, not "the window": the walk's own cap is
- * what generates the fresh misses, so a warm that stops where this
- * anchor's walk stopped finds every memo valid and computes nothing (0
- * computed). Find the next anchor F'
- * at offset d -- it is anc[0] of its own walk, exactly as F is of this one
- * -- and mirror the walk it will run: sources at offsets d+1 .. d+wcap,
- * breaking at the same untyped/IDR conditions, bracketed by the same
- * anchors. Reproducing the walk's TRUNCATION matters as much as its
- * content: a source the walk will key with no future bracket must be
- * warmed with no future bracket, or the key misses and the driver pays
- * twice. Requiring both brackets instead left 68 fresh misses. */
-    /* d comes from the launch (mbt_warm_launch), not from a scan here. The
- * entries before the next anchor are the ones the driver pops while this
- * warm runs, and with the ring full each freed slot takes the next push:
- * a scan from offset 0 on this thread read `typed` and `is_anchor` of
- * slots the chain was already retyping for new frames (TSan, capped VBR
- * at six threads, on every run). The anchor's own slot is not popped
- * before the join, so everything from d on is still what the launch saw. */
-    if (d < 0 || d >= lim)
-        return;
-    struct mbt_anchor anc[MAXA];
-    struct mbt_source src[MAXS];
-    int na = 0, ns = 0;
-    {
-        struct la_entry *fp = &e->la[(head + d) % e->la_cap];
-        anc[na].poc = fp->since_val * 2; anc[na].lr = fp->lowres;
-        anc[na].dintra = fp->d_intra; anc[na].full = fp->plane;
-        anc[na].push = fp->push_idx; na++;
-    }
-    for (int i = d + 1; i < lim && i <= d + wcap && ns < MAXS; i++) {
-        struct la_entry *en = &e->la[(head + i) % e->la_cap];
-        if (!en->typed || en->is_idr)
-            break;
-        if (en->is_anchor && na < MAXA) {
-            anc[na].poc = en->since_val * 2; anc[na].lr = en->lowres;
-            anc[na].dintra = en->d_intra; anc[na].full = en->plane;
-            anc[na].push = en->push_idx; na++;
-        }
-        if (i < lo)
-            continue;                           /* inside the pop margin */
-        src[ns].poc = en->since_val * 2; src[ns].is_anchor = en->is_anchor;
-        src[ns].lr = en->lowres; src[ns].dintra = en->d_intra;
-        src[ns].full = en->plane; src[ns].bbuf = -1; src[ns].push = en->push_idx;
-        src[ns].laidx = (head + i) % e->la_cap; src[ns].laoff = i;
-        ns++;
-    }
-    if (ns < 1)
-        return;
-    int nmb = e->width_in_mbs * e->height_in_mbs;
-    int *s_past = malloc((size_t)ns * sizeof(int));
-    int *s_fut  = malloc((size_t)ns * sizeof(int));
-    int *s_pastpoc = malloc((size_t)ns * sizeof(int));
-    int *s_futpoc  = malloc((size_t)ns * sizeof(int));
-    const pixel **s_pastlr = malloc((size_t)ns * sizeof(*s_pastlr));
-    const pixel **s_futlr  = malloc((size_t)ns * sizeof(*s_futlr));
-    long *s_pastpush = malloc((size_t)ns * sizeof(long));
-    long *s_futpush  = malloc((size_t)ns * sizeof(long));
-    long *pp_pi[MAXS], *pp_pin[MAXS];
-    signed char *pp_plu[MAXS];
-    int *pp_pmv[MAXS];
-    double *pp_psw[MAXS];
-    unsigned char need[MAXS];
-    if (!s_past || !s_fut || !s_pastpoc || !s_futpoc || !s_pastlr || !s_futlr
-        || !s_pastpush || !s_futpush) {
-        free(s_past); free(s_fut); free(s_pastpoc); free(s_futpoc);
-        free(s_pastlr); free(s_futlr); free(s_pastpush); free(s_futpush);
-        return;
-    }
-    int nneed = 0;
-    /* the highest offset this warm computes, with the finalize's reach back
-     * and the wide pipeline's reach as margin */
-    const int safe = lim - 2 - e->bframes
-                   - (stair_wide_engaged_cfg(e) ? Y264_STAIR_K * (e->bframes + 1) : 0);
-    /* the consuming walk's horizon, exclusive, and how much of it is typed */
-    const int wend = d + 1 + wcap, known = wend < lim ? wend : lim;
-    unsigned char settled[MAXS];
-    for (int s = 0; s < ns; s++) {
-        int past = -1, fut = -1, bp = -(1 << 30), bf = (1 << 30);
-        for (int a = 0; a < na; a++) {
-            if (anc[a].poc < src[s].poc && anc[a].poc > bp) { bp = anc[a].poc; past = a; }
-            if (anc[a].poc > src[s].poc && anc[a].poc < bf) { bf = anc[a].poc; fut  = a; }
-        }
-        /* A window source is never a buffered B, so the walk's code_panchor
- * substitution for a missing past leg cannot apply here: no bracket
- * means INT_MIN / NULL, exactly as the walk computes it. But a source
- * whose brackets are not BOTH resolved yet is skipped rather than
- * computed under a provisional key: the consuming walk would derive
- * the real bracket, miss, and recompute -- paying for the work twice
- * and warming nothing. It comes back into range next pass. */
-        s_past[s] = past; s_fut[s] = fut;
-        s_pastpoc[s] = past >= 0 ? anc[past].poc : INT_MIN;
-        s_futpoc[s]  = fut  >= 0 ? anc[fut].poc  : INT_MIN;
-        s_pastlr[s]  = past >= 0 ? anc[past].lr : NULL;
-        s_futlr[s]   = fut  >= 0 ? anc[fut].lr  : NULL;
-        s_pastpush[s] = past >= 0 ? anc[past].push : 0;
-        s_futpush[s]  = fut  >= 0 ? anc[fut].push : 0;
-        struct la_entry *ce = &e->la[src[s].laidx];
-        if (!ce->mbt_pa_pi) {
-            ce->mbt_pa_pi  = malloc((size_t)nmb * sizeof(long));
-            ce->mbt_pa_pin = malloc((size_t)nmb * sizeof(long));
-            ce->mbt_pa_plu = malloc((size_t)nmb);
-            ce->mbt_pa_pmv = malloc((size_t)nmb * 4 * sizeof(int));
-            ce->mbt_pa_psw = malloc((size_t)nmb * sizeof(double));
-        }
-        pp_pi[s] = ce->mbt_pa_pi;   pp_pin[s] = ce->mbt_pa_pin;
-        pp_plu[s] = ce->mbt_pa_plu; pp_pmv[s] = ce->mbt_pa_pmv;
-        pp_psw[s] = ce->mbt_pa_psw;
-        need[s] = !(ce->mbt_pa_valid &&
-                    ce->mbt_pa_past_poc == s_pastpoc[s] &&
-                    ce->mbt_pa_fut_poc  == s_futpoc[s]);
-        if (!pp_pi[s] || !pp_pin[s] || !pp_plu[s] || !pp_pmv[s] || !pp_psw[s])
-            need[s] = 0;                        /* OOM: leave it to the walk */
-        /* reuse and a fresh search differ under one memo key, so warm only
- * what the walk would decide the same way; a source the warm can't
- * judge yet is left to the walk, which costs coverage, never bits */
-        settled[s] = src[s].is_anchor ||
-                     la_legs_in_window(e, head, navail, src[s].laoff + 1, known);
-        if ((!settled[s] && known < wend) || src[s].laoff > safe)
-            need[s] = 0;
-        nneed += need[s];
-    }
-    if (mbt_split_env()) {          /* probe accounting: several GOP workers
- * fold into one global, so take the lock */
-        pthread_mutex_lock(&g_mbt_split_mx);
-        g_mbt_split.wcalls++; g_mbt_split.wsrcs += ns; g_mbt_split.wdone += nneed;
-        pthread_mutex_unlock(&g_mbt_split_mx);
-    }
-    if (nneed) {
-        struct mbt_pa_ctx pac = {
-            .e = e, .src = src, .nmb = nmb, .wmb = e->width_in_mbs,
-            .hmb = e->height_in_mbs, .lw = e->lr_w, .lh = e->lr_h,
-            .mvlambda = MBTREE_MVLAMBDA, .cost_inf = 1L << 40,
-            .s_past = s_past, .s_fut = s_fut, .s_pastlr = s_pastlr,
-            .settled = settled,
-            .s_futlr = s_futlr, .s_pastpoc = s_pastpoc, .s_futpoc = s_futpoc,
-            .s_pastpush = e->gpq ? s_pastpush : NULL,
-            .s_futpush  = e->gpq ? s_futpush  : NULL,
-            .pp_pi = pp_pi, .pp_pin = pp_pin, .pp_plu = pp_plu,
-            .pp_pmv = pp_pmv, .pp_psw = pp_psw, .need = need,
-        };
-        if (e->gpq) {               /* chain-wait bound: entries enumerated above */
-            long mp = 0;
-            for (int s2 = 0; s2 < ns; s2++) if (src[s2].push > mp) mp = src[s2].push;
-            for (int a2 = 0; a2 < na; a2++) if (anc[a2].push > mp) mp = anc[a2].push;
-            pac.gpq_maxpush = mp;
-        }
-        int pool_nt = e->pool ? ntp_pool_nthreads(e->pool) : 0;
-        int sub0[MAXS], sub1[MAXS], subheld = 0;
-        if ((subheld = mbt_sub_claim(e))) {
-            const pixel *pw0[MAXS], *pw1[MAXS];
-            mbt_pa_plane_wants(&pac, ns, pw0, pw1);
-            int nb = mbt_sub_plan(e, ns, need, pw0, pw1, s_pastpush, s_futpush, sub0, sub1);
-            if (mbt_split_env()) g_mbt_split.sub_built += nb;
-            pac.s_sub0 = sub0; pac.s_sub1 = sub1;
-            if (g_lrs_census > 0) {
-                g_lrs_plan[0]++;
-                for (int s2 = 0; s2 < ns; s2++) if (need[s2]) {
-                    if (pw0[s2]) { g_lrs_plan[2]++; if (sub0[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
-                    if (pw1[s2]) { g_lrs_plan[2]++; if (sub1[s2] >= 0) g_lrs_plan[3]++; else g_lrs_plan[4]++; }
-                }
-            }
-        } else if (g_lrs_census > 0) {
-            g_lrs_plan[1]++;
-        }
-        if (pool_nt > 1 && mbt_ensure_ws(e, pool_nt)) {
-            ntp_prof_tag("mbtree_warm"); ntp_home_hint();
-            ntp_parallel_for(e->pool, ns, mbt_pa_source, &pac);
-        } else if (mbt_ensure_ws(e, 1)) {
-            for (int s = 0; s < ns; s++) mbt_pa_source(&pac, 0, s);
-        }
-        if (subheld) mbt_sub_release(e);
-    }
-    free(s_past); free(s_fut); free(s_pastpoc); free(s_futpoc);
-    free(s_pastlr); free(s_futlr); free(s_pastpush); free(s_futpush);
-}
-
-/* The mb-tree warm thread: it runs each posted Phase-A warm (mbt_warm_window)
- * and signals completion; mbt_warm_join retires it. */
-static void mbt_pre_main(void *arg)
-{
-    yah264_encoder_t *e = arg;
-    struct mbt_pre *mp = e->mbtp;
-    pthread_mutex_lock(&mp->mx);
-    for (;;) {
-        while (!mp->exit && !(mp->req && !mp->done))
-            pthread_cond_wait(&mp->cv_req, &mp->mx);
-        if (mp->exit)
-            break;
-        int wh = mp->warm_head, wn = mp->warm_navail;
-        long wps = mp->warm_popseq, wpu = mp->warm_pushed;
-        int wd = mp->warm_d;
-        pthread_mutex_unlock(&mp->mx);
-        ntp_pool_home_bind(e->pool);
-        mbt_warm_window(e, wh, wn, wps, wpu, wd);
-        pthread_mutex_lock(&mp->mx);
-        mp->done = 1;
-        pthread_cond_broadcast(&mp->cv_done);
-    }
-    pthread_mutex_unlock(&mp->mx);
 }
 
 /* --- mb-tree oracle probe (Y264_MBT_REC / Y264_MBT_PLAY, default OFF) ---
@@ -10640,68 +10307,6 @@ static void mbt_oracle_record(yah264_encoder_t *e)
     pthread_mutex_unlock(&g_mbt_oracle.mx);
 }
 
-/* Take the anchor's mb-tree offsets: the prefetched ones if this is the anchor
- * they were computed for, else compute here exactly as before. */
-/* Post a Phase-A warm for the window this anchor just walked. Called from the
- * anchor path AFTER mbt_resolve, so the driver's own chain wait (or the lead
- * prefetch's, joined by the resolve) is the happens-before edge that makes the
- * warm's reads of `typed` legal -- it scans exactly the range that wait
- * covered and no further. Joined at the next anchor's resolve. */
-static void mbt_warm_launch(yah264_encoder_t *e)
-{
-    struct mbt_pre *mp = e->mbtp;
-    if (!mp || !e->mbtree_on || e->mbtree_skip || e->la_depth <= 1)
-        return;
-    /* Under WIDE-capable shapes the warm's step<->offset wait arithmetic
-     * keeps losing to the pipeline: TSan catches it reading an entry the chain
-     * types a beat later, and widening the bound twice does not fix it. The
-     * warm is pure memo prefill -- disabling it can never change bits (a missed
-     * key is a fresh compute) and it is worth close to nothing -- so where
-     * width can engage, it stands down instead of racing. */
-    if (stair_wide_engaged_cfg(e))
-        return;
-    /* The next anchor's offset, found HERE, on the thread that owns the pops.
- * Entry at offset i is typed by chain step pop_seq+i+2 and neither written
- * again nor popped before this returns, so an acquire load of the chain's
- * progress licenses each read; the scan stops at the first entry whose step
- * has not landed. */
-    int d = -1;
-    if (e->la_th) {
-        long done = atomic_load_explicit(&e->la_th->done_atom, memory_order_acquire);
-        for (int i = 0; i < e->la_n; i++) {
-            if (done < e->la_th->pop_seq + i + 2) break;
-            const struct la_entry *en = &e->la[(e->la_head + i) % e->la_cap];
-            if (!en->typed) break;
-            if (en->is_anchor) { d = i; break; }
-        }
-    }
-    pthread_mutex_lock(&mp->mx);
-    while (mp->req && !mp->done)                 /* previous warm still running */
-        pthread_cond_wait(&mp->cv_done, &mp->mx);
-    mp->req = 0; mp->done = 0;
-    mp->warm_head   = e->la_head;
-    mp->warm_navail = e->la_n;
-    mp->warm_popseq = e->la_th ? e->la_th->pop_seq : 0;
-    mp->warm_pushed = e->la_th ? e->la_th->pushed : 0;
-    mp->warm_d      = d;
-    mp->req = 1;
-    pthread_cond_signal(&mp->cv_req);
-    pthread_mutex_unlock(&mp->mx);
-}
-
-/* Retire an in-flight warm before anything touches the memos it writes. */
-static void mbt_warm_join(yah264_encoder_t *e)
-{
-    struct mbt_pre *mp = e->mbtp;
-    if (!mp)
-        return;
-    pthread_mutex_lock(&mp->mx);
-    while (mp->req && !mp->done)
-        pthread_cond_wait(&mp->cv_done, &mp->mx);
-    if (mp->req) { mp->req = 0; mp->done = 0; }
-    pthread_mutex_unlock(&mp->mx);
-}
-
 /* Y264_UNSAFE_NO_MBT=1: the driver's mb-tree consumer never runs. The anchor
  * keeps whatever offsets are in e->mbtree_off (zeros on the first anchor, the
  * previous anchor's after that), so the QPs are wrong and the OUTPUT IS NOT THE
@@ -10719,28 +10324,157 @@ static int mbt_unsafe_nombt(void)
     return v;
 }
 
+/* --- the next anchor's mb-tree, computed ahead ------------------------------
+ *
+ * The lookahead's lead is a whole B run plus one, so when an anchor is popped
+ * every frame the next anchor's walk reads is already pushed. The walk runs on
+ * its own thread while this anchor's burst is coded, from the ring instead of
+ * the B buffer: same pixels, same costs, same bytes. The next anchor takes the
+ * result if it is the anchor the walk was for, and walks itself otherwise. */
+static void mbt_ahead_main(void *arg)
+{
+    yah264_encoder_t *e = arg;
+    struct mbt_ahead *ma = e->mbta;
+    size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
+    ntp_pool_home_bind(e->pool);
+    la_th_wait_step(e, ma->need);
+    double *invq = malloc(nmb * sizeof *invq);
+    float *aq = malloc(nmb * sizeof *aq);
+    if (invq && aq) {
+        mbtree_invqscale_k(e, ma->rq.anchor_push, ma->rq.anchor_planes, e->pstride[0],
+                           e->width_in_mbs, e->height_in_mbs, e->aq_strength, invq, aq);
+        ma->ok = compute_mbtree_wholebuf(e, &ma->rq, aq);
+    }
+    free(invq); free(aq);
+}
+
+static void mbt_ahead_join(yah264_encoder_t *e)
+{
+    struct mbt_ahead *ma = e->mbta;
+    if (!ma || !ma->busy)
+        return;
+    ntp_bg_sync(ma->bg);
+    ma->busy = 0;
+}
+
+/* Called after an anchor's own mb-tree, whose window wait typed every entry read here. */
+static void mbt_ahead_launch(yah264_encoder_t *e)
+{
+    struct mbt_ahead *ma = e->mbta;
+    if (!ma || g_mbt_oracle.mode || mbt_unsafe_nombt())
+        return;
+    int d = 0, nmb = e->width_in_mbs * e->height_in_mbs;
+    struct la_entry *fp;
+    for (;; d++) {
+        fp = &e->la[(e->la_head + d) % e->la_cap];
+        if (d > e->bframes || d >= e->la_n || !fp->typed || fp->is_idr)
+            return;
+        if (fp->is_anchor)
+            break;
+    }
+    long pops = e->la_th->pop_seq, need = pops + d + e->la_depth;
+    if (need > e->la_th->pushed)
+        return;                     /* the stream ends inside the window */
+    ma->rq = (struct mbt_req){
+        .anchor_planes = fp->plane, .anchor_lr = fp->lowres, .anchor_intra = fp->d_intra,
+        .anchor_poc = fp->since_val * 2, .anchor_push = fp->push_idx,
+        .head = (e->la_head + d + 1) % e->la_cap, .navail = e->la_n - d - 1, .nb = d,
+        .past_have = e->code_panchor_have, .past_poc = e->code_panchor_poc,
+        .past_push = e->code_panchor_push,
+        .out_off = ma->off, .out_mean = &ma->mean,
+        .out_boff = ma->boff, .out_bvalid = &ma->bvalid,
+    };
+    for (int k = 0; k < d; k++) {
+        struct la_entry *en = &e->la[(e->la_head + k) % e->la_cap];
+        struct mbt_bsrc *b = &ma->rq.b[k];
+        if (!mbt_memo_alloc(&en->memo, nmb))
+            return;
+        ma->memo[k] = en->memo;     /* by value: the pop moves the entry's */
+        int poc = en->since_val * 2;
+        *b = (struct mbt_bsrc){
+            .poc = poc, .push = en->push_idx,
+            .plane = { en->plane[0], en->plane[1], en->plane[2] },
+            .lr = en->lowres, .dintra = en->d_intra, .memo = &ma->memo[k],
+            .seeded = en->bleg_have && en->bleg_poc0 < poc && poc < en->bleg_poc1,
+            .poc0 = en->bleg_poc0, .poc1 = en->bleg_poc1,
+            .leg0 = en->leg[LR_LEG_ANCHOR], .leg1 = en->leg[LR_LEG_NEXT],
+        };
+    }
+    ma->pop_seq = pops; ma->need = need;
+    ma->ok = 0; ma->busy = ma->ready = 1;
+    if (mbt_split_env()) g_mbt_split.launched++;
+    ntp_bg_submit(ma->bg, mbt_ahead_main, e);
+}
+
+/* 1 when the walk computed ahead was rq's own; its results are then rq's. */
+static int mbt_ahead_take(yah264_encoder_t *e, const struct mbt_req *rq)
+{
+    struct mbt_ahead *ma = e->mbta;
+    if (!ma || !ma->ready)
+        return 0;
+    mbt_ahead_join(e);
+    ma->ready = 0;
+    const struct mbt_req *a = &ma->rq;
+    /* the walk rewrote the Bs' memo arrays: whoever holds them now gets the new keys */
+    for (int k = 0; k < a->nb; k++) {
+        for (int i = 0; i < 8; i++)
+            if (e->bmbt[i].valid && e->bmbt[i].pi == ma->memo[k].pi) e->bmbt[i] = ma->memo[k];
+        for (int i = 0; i < e->la_cap; i++)
+            if (e->la[i].memo.valid && e->la[i].memo.pi == ma->memo[k].pi) e->la[i].memo = ma->memo[k];
+    }
+    int same = ma->ok && a->anchor_push == rq->anchor_push && a->anchor_poc == rq->anchor_poc
+            && a->head == rq->head && a->nb == rq->nb && rq->navail >= la_horizon(e)
+            && a->past_have == rq->past_have && a->past_poc == rq->past_poc
+            && a->past_push == rq->past_push;
+    for (int k = 0; same && k < a->nb; k++)
+        same = a->b[k].poc == rq->b[k].poc && a->b[k].push == rq->b[k].push
+            && a->b[k].seeded == rq->b[k].seeded
+            && (!a->b[k].seeded || (a->b[k].poc0 == rq->b[k].poc0 && a->b[k].poc1 == rq->b[k].poc1));
+    if (!same)
+        return 0;
+    size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
+    memcpy(rq->out_off, ma->off, nmb);
+    *rq->out_mean = ma->mean;
+    *rq->out_bvalid = ma->bvalid;
+    if (ma->bvalid) memcpy(rq->out_boff, ma->boff, nmb);
+    mbt_note_coded(e, rq);
+    if (mbt_split_env()) g_mbt_split.taken++;
+    return 1;
+}
+
+/* the anchor's mb-tree offsets: the ones computed ahead if they are its own */
 static void mbt_resolve(yah264_encoder_t *e, pixel *const *anchor_src)
 {
-    if (mbt_oracle_play(e))
+    if (mbt_oracle_play(e) || mbt_unsafe_nombt())
         return;
-    if (mbt_unsafe_nombt()) {
-        /* the launch side stays: this arm prices the CONSUMER, not the warm */
-        TPROF_MOVE(TP_MBTREE, TP_MBTWARM, mbt_warm_join(e));
-        return;
-    }
-    TPROF_MOVE(TP_MBTREE, TP_MBTWARM, mbt_warm_join(e));   /* a WAIT, not compute */
     struct mbt_req rq = {
         .anchor_planes = anchor_src, .anchor_lr = e->lowres_prev,
-        .anchor_poc = e->poc,
+        .anchor_intra = e->lr_intra, .anchor_poc = e->poc,
         /* The coded anchor's push index keys the walk's per-frame caches
  * (subpel sets, AQ fields); 0 left them unkeyed, so every call rebuilt the
  * current anchor's sets and, through code_panchor_push, the buffered B's
  * past-anchor sets as well. Same planes either way. */
         .anchor_push = e->cur_la_en ? e->cur_la_en->push_idx : 0,
         .head = e->la_head,        .navail = e->la_n,
+        .nb = e->nbuf,
+        .past_have = e->code_panchor_have, .past_poc = e->code_panchor_poc,
+        .past_push = e->code_panchor_push,
         .out_off = e->mbtree_off,  .out_mean = &e->mbtree_mean_off,
+        .out_boff = e->bmbtree_off[1], .out_bvalid = &e->bmbtree_valid[1],
     };
-    compute_mbtree(e, &rq);
+    for (int k = 0; k < e->nbuf; k++)
+        rq.b[k] = (struct mbt_bsrc){
+            .poc = e->bpoc[k], .push = e->bpush[k],
+            .plane = { e->bplane[k][0], e->bplane[k][1], e->bplane[k][2] },
+            .dintra = e->bdintra_valid[k] ? e->bdintra[k] : NULL, .memo = &e->bmbt[k],
+            .seeded = e->bseed_valid[k] && e->bseed[k][0] && e->bseed[k][3],
+            .poc0 = e->bseed_poc0[k], .poc1 = e->bseed_poc1[k], .mv = e->bseed[k],
+        };
+    int taken = 0;
+    if (e->mbta)
+        TPROF_MOVE(TP_MBTREE, TP_MBTWARM, taken = mbt_ahead_take(e, &rq));   /* a WAIT, not compute */
+    if (!taken)
+        compute_mbtree(e, &rq);
     mbt_oracle_record(e);
 }
 
@@ -12409,13 +12143,12 @@ static void la_th_wait(yah264_encoder_t *e, long need)
     pthread_mutex_unlock(&lt->mx);
 }
 
-/* la_th_wait for a caller that is NOT the API thread (the mb-tree prefetch).
+/* la_th_wait for a caller that is NOT the API thread (mbt_ahead_main).
  * It cannot clamp against `pushed` -- that field is API-owned, and a stale
  * (smaller) read would turn the clamp into an early return over untyped
  * entries. The launch checked `need <= pushed` instead, so the step is known
- * to be coming and this waits for it flatly. `exit` is the only other way out;
- * a caller that leaves on it must not use the entries (mbt_pre_main rechecks
- * done_atom for exactly that). */
+ * to be coming and this waits for it flatly: close joins the caller before it
+ * stops the chain. */
 static void la_th_wait_step(yah264_encoder_t *e, long need)
 {
     struct la_thread *lt = e->la_th;
@@ -12424,7 +12157,7 @@ static void la_th_wait_step(yah264_encoder_t *e, long need)
     if (atomic_load_explicit(&lt->done_atom, memory_order_acquire) >= need)
         return;
     pthread_mutex_lock(&lt->mx);
-    while (lt->done < need && !lt->exit)
+    while (lt->done < need)
         pthread_cond_wait(&lt->cv_done, &lt->mx);
     pthread_mutex_unlock(&lt->mx);
 }
@@ -12474,7 +12207,7 @@ static void la_push(yah264_encoder_t *e)
     IP_SCOPE_B(IP_LA);
     struct la_entry *en = &e->la[(e->la_head + e->la_n) % e->la_cap];
     e->la_n++;
-    en->mbt_pa_valid = 0;          /* ring slot reused: its mb-tree memo is stale */
+    en->memo.valid = 0;            /* ring slot reused: its mb-tree memo is stale */
     en->push_idx = ++e->la_push_seq;   /* 1-based, matches the chain's step number */
     if (e->la_th_on)
         la_th_enqueue(e, en);
@@ -17190,6 +16923,9 @@ static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t 
  * (la_cap, not la_depth: the ring's actual rotation period, widened
  * by Y264_LA_BUF's extra capacity). */
         struct la_entry *dst = &e->la[(e->la_head + e->la_n) % e->la_cap];
+        /* a slot popped after the launch holds one of its Bs */
+        if (e->mbta && e->mbta->busy && e->la_th->pop_seq > e->mbta->pop_seq)
+            TPROF(TP_MBTWARM, mbt_ahead_join(e));
         if (e->la_th)
             TPROF(TP_LAWAIT, la_th_wait(e, e->la_th->pushed + 1 - e->la_cap));
         TPROF(TP_PAD, pad_input_to(e, pic, dst->plane));
@@ -17205,7 +16941,7 @@ static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t 
             }
         }
         la_push(e);
-        if (e->la_n < e->la_cap)     /* ring (window + Y264_LA_BUF) still filling */
+        if (e->la_n < e->la_cap)    /* ring (window + Y264_LA_BUF) still filling */
             return 0;
         struct la_entry *en = &e->la[e->la_head];
         e->la_head = (e->la_head + 1) % e->la_cap;
@@ -17434,18 +17170,10 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * invalidated on reuse anyway. */
         {
             struct la_entry *en = e->cur_la_en;
-            struct mbt_bmemo *m = &e->bmbt[e->nbuf];
+            struct mbt_memo *m = &e->bmbt[e->nbuf];
             m->valid = 0;
-            if (en && en->mbt_pa_valid) {
-                long *tpi = m->pi;         m->pi = en->mbt_pa_pi;   en->mbt_pa_pi = tpi;
-                long *tpin = m->pin;       m->pin = en->mbt_pa_pin; en->mbt_pa_pin = tpin;
-                signed char *tplu = m->plu; m->plu = en->mbt_pa_plu; en->mbt_pa_plu = tplu;
-                int *tpmv = m->pmv;        m->pmv = en->mbt_pa_pmv; en->mbt_pa_pmv = tpmv;
-                double *tpsw = m->psw;     m->psw = en->mbt_pa_psw; en->mbt_pa_psw = tpsw;
-                m->past_poc = en->mbt_pa_past_poc;
-                m->fut_poc = en->mbt_pa_fut_poc;
-                m->valid = 1;
-                en->mbt_pa_valid = 0;
+            if (en) {
+                struct mbt_memo tm = *m; *m = en->memo; en->memo = tm;
             }
         }
         e->bpoc[e->nbuf] = poc;
@@ -17595,7 +17323,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
                 if (!mbt_oracle_prepare(e))
                     TPROF(TP_MBTWAIT, la_th_wait_window(e));
                 TPROF(TP_MBTREE, mbt_resolve(e, src_planes));          /* lower QP where dependents lean on it */
-                mbt_warm_launch(e);   /* the next anchor's Phase A, during this burst */
+                mbt_ahead_launch(e);
             }
             e->mbtree_mean_off = RCR_VAL(e->rcr, RCR_MBTMEAN, e->mbtree_mean_off);
             e->mbtree_apply = 1;
@@ -17698,7 +17426,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
             if (!mbt_oracle_prepare(e))  /* replay hit: the wait is not the driver's */
                 TPROF(TP_MBTWAIT, la_th_wait_window(e));
             TPROF(TP_MBTREE, mbt_resolve(e, src_planes));
-            mbt_warm_launch(e);
+            mbt_ahead_launch(e);
         }
         e->mbtree_mean_off = RCR_VAL(e->rcr, RCR_MBTMEAN, e->mbtree_mean_off);
         e->mbtree_apply = 1;
@@ -17904,21 +17632,12 @@ void yah264_encoder_close(yah264_encoder_t *e)
                 "%ld partitions took the escape\n",
                 e->stat_wp_p, e->stat_wp_frame, e->stat_wp_dup, e->stat_wp_bar,
                 atomic_load_explicit(&y264_wp_esc, memory_order_relaxed));
-    if (e->mbtp) {                  /* join before the pool: Phase A rides it */
-        struct mbt_pre *mp = e->mbtp;
-        pthread_mutex_lock(&mp->mx);
-        while (mp->req && !mp->done)        /* let an unclaimed warm retire */
-            pthread_cond_wait(&mp->cv_done, &mp->mx);
-        mp->exit = 1;
-        pthread_cond_broadcast(&mp->cv_req);
-        pthread_mutex_unlock(&mp->mx);
-        ntp_bg_sync(mp->bg);
-        ntp_bg_destroy(mp->bg);
-        pthread_mutex_destroy(&mp->mx);
-        pthread_cond_destroy(&mp->cv_req);
-        pthread_cond_destroy(&mp->cv_done);
-        free(mp);
-        e->mbtp = NULL;
+    if (e->mbta) {                  /* before the lookahead thread and the pool: it uses both */
+        mbt_ahead_join(e);
+        ntp_bg_destroy(e->mbta->bg);
+        free(e->mbta->off); free(e->mbta->boff);
+        free(e->mbta);
+        e->mbta = NULL;
     }
     if (e->la_th) {                 /* join the lookahead thread first: its pool
  * jobs must retire before pool destroy */
@@ -17950,8 +17669,8 @@ void yah264_encoder_close(yah264_encoder_t *e)
     {
         fprintf(stderr, "[mbt_pa_rows] %ld sources split by rows (%ld by wavefront), %ld whole\n",
                 g_mbt_split.pa_rowsplit, g_mbt_split.pa_wf, g_mbt_split.pa_whole);
-        fprintf(stderr, "[mbt_warm] %ld passes, %ld srcs seen, %ld computed\n",
-                g_mbt_split.wcalls, g_mbt_split.wsrcs, g_mbt_split.wdone);
+        fprintf(stderr, "[mbt_ahead] %ld of %ld launches taken\n",
+                g_mbt_split.taken, g_mbt_split.launched);
         fprintf(stderr, "[mbt_pa] searched %ld: gpu-full %ld gpu-half %ld reuse %ld "
                 "scaled %ld | no-reuse: anchor %ld not-in-ring %ld key-mismatch %ld\n",
                 (long)(g_mbt_split.pa_gpu2 + g_mbt_split.pa_gpu1 +
@@ -18070,12 +17789,10 @@ void yah264_encoder_close(yah264_encoder_t *e)
         free(e->la[i].d_intra);
         free(e->la[i].hint_lr); free(e->la[i].hint_di);
         for (int g = 0; g < LR_NLEGS; g++) free(e->la[i].leg[g]);
-        free(e->la[i].mbt_pa_pi);  free(e->la[i].mbt_pa_pin); free(e->la[i].mbt_pa_plu);
-        free(e->la[i].mbt_pa_pmv); free(e->la[i].mbt_pa_psw);
+        mbt_memo_free(&e->la[i].memo);
     }
     for (int i = 0; i < 8; i++) {
-        free(e->bmbt[i].pi);  free(e->bmbt[i].pin); free(e->bmbt[i].plu);
-        free(e->bmbt[i].pmv); free(e->bmbt[i].psw);
+        mbt_memo_free(&e->bmbt[i]);
     }
     free(e->la_lr_prev); free(e->la_anchor_lr);
     free(e->la_anchor_mvx); free(e->la_anchor_mvy);
