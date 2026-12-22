@@ -600,7 +600,7 @@ static int y264_direct_auto_env(void)
 static int direct_auto_wanted(const yah264_encoder_t *e)
 {
     int v = y264_direct_auto_env();
-    return v >= 0 ? v : e->param.direct == YAH264_DIRECT_AUTO;
+    return v >= 0 ? v : e->param.direct == YAH264_DIRECT_AUTO && e->param.subme != 1;
 }
 static int direct_auto_armed(const yah264_encoder_t *e)
 {

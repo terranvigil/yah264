@@ -446,8 +446,8 @@ typedef struct {
     int direct;             /* B direct MV derivation: YAH264_DIRECT_AUTO (the
  * default: each B slice picks spatial or temporal by
  * the running count of macroblocks each derivation
- * would have made skippable), _SPATIAL or _TEMPORAL
- * to pin one. The values are x264's; its   [x264-ok]
+ * would have made skippable; always spatial at
+ * subme 1), _SPATIAL or _TEMPORAL to pin one. The values are x264's; its   [x264-ok]
  * NONE (0) is not accepted. */
     int transform8x8;       /* 1 = allow 8x8 transform + intra (High profile) */
     int partitions;         /* which partition shapes the mode decision may try:
