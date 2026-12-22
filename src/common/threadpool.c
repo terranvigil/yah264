@@ -171,6 +171,9 @@ void ntp_tail_hint(void (*fn)(void *), void *ctx) { ntp_tls_tail = fn; ntp_tls_t
 static _Thread_local int ntp_tls_pair;
 void ntp_pair_hint(void) { ntp_tls_pair = 1; }
 
+static _Thread_local int ntp_tls_help;
+void ntp_help_hint(void) { ntp_tls_help = 1; }
+
 static void hints_clear(void)
 {
     ntp_tls_prio = ntp_tls_home = ntp_tls_pair = 0;
@@ -422,6 +425,7 @@ struct ntp_pool {
     uint64_t          slot_wait_ns;           /* job_register table-full waits */
     long              njobs;
     long              wakes_one, wakes_all, kicks;
+    _Atomic uint64_t  help_ns, help_rows;     /* units run by their submitters */
 };
 
 /* --- idle-stack wake primitives (pool mutex held for all of them) --- */
@@ -1027,6 +1031,34 @@ static void l3_watch(struct ntp_pool *p, struct ntp_wctx *w)
 #endif
 }
 
+/* prof: charge one parallel-for unit to its job's tag */
+static void tag_unit(struct ntp_pool *p, const struct ntp_job *j, uint64_t dt)
+{
+    if (j->tag_idx < 0) return;
+    atomic_fetch_add_explicit(&p->tag[j->tag_idx].busy_ns, dt, memory_order_relaxed);
+    atomic_fetch_add_explicit(&p->tag[j->tag_idx].rows, 1, memory_order_relaxed);
+}
+
+/* Every unit has run: release the submitter (pool mutex held). */
+static void job_finish(struct ntp_pool *p, struct ntp_job *j)
+{
+    j->done = 1;
+    if (p->prof) {
+        uint64_t now = prof_now();
+        if (j->tag_idx >= 0) {
+            atomic_fetch_add_explicit(&p->tag[j->tag_idx].span_ns,
+                                      now - j->t_reg, memory_order_relaxed);
+            atomic_fetch_add_explicit(&p->tag[j->tag_idx].jobs, 1,
+                                      memory_order_relaxed);
+        }
+        if (--p->live_jobs == 0) {
+            p->t_empty0 = now;
+            atomic_store_explicit(&p->empty_since, now, memory_order_release);
+        }
+    }
+    pthread_cond_broadcast(&j->done_cv);
+}
+
 static void *worker_main(void *arg)
 {
     struct ntp_pool *p = ((void **)arg)[0];
@@ -1261,12 +1293,7 @@ static void *worker_main(void *arg)
                     uint64_t dt = prof_now() - t0;
                     p->wprof[idx].busy_ns += dt;
                     p->wprof[idx].rows++;
-                    if (j->tag_idx >= 0) {
-                        atomic_fetch_add_explicit(&p->tag[j->tag_idx].busy_ns, dt,
-                                                  memory_order_relaxed);
-                        atomic_fetch_add_explicit(&p->tag[j->tag_idx].rows, 1,
-                                                  memory_order_relaxed);
-                    }
+                    tag_unit(p, j, dt);
                 }
                 int fin = atomic_fetch_add_explicit(&j->rows_done, 1,
                                                     memory_order_acq_rel) + 1;
@@ -1320,21 +1347,7 @@ static void *worker_main(void *arg)
                && !j->done)
             : (atomic_fetch_add_explicit(&j->rows_done, n,
                                     memory_order_relaxed) + n == j->nrows)) {
-            j->done = 1;
-            if (p->prof) {
-                uint64_t now = prof_now();
-                if (j->tag_idx >= 0) {
-                    atomic_fetch_add_explicit(&p->tag[j->tag_idx].span_ns,
-                                              now - j->t_reg, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&p->tag[j->tag_idx].jobs, 1,
-                                              memory_order_relaxed);
-                }
-                if (--p->live_jobs == 0) {
-                    p->t_empty0 = now;
-                    atomic_store_explicit(&p->empty_since, now, memory_order_release);
-                }
-            }
-            pthread_cond_broadcast(&j->done_cv);
+            job_finish(p, j);
         }
     }
     pthread_mutex_unlock(&p->mtx);
@@ -1603,6 +1616,8 @@ static void ntp_prof_dump(struct ntp_pool *p, uint64_t t_end)
             (double)tot.idle_ns[NPW_TAIL] * MS, tot.idle_cnt[NPW_TAIL],
             (double)tot.idle_ns[NPW_NOJOB] * MS, tot.idle_cnt[NPW_NOJOB],
             tot.claims, tot.rows);
+    fprintf(stderr, "  submitters ran %llu rows themselves, %.1f ms (in the tags below, not above)\n",
+            (unsigned long long)atomic_load(&p->help_rows), (double)atomic_load(&p->help_ns) * MS);
     fprintf(stderr, "  %% of %d x lifetime: busy %.1f%%  midrow %.1f%%  "
             "idle-spin %.1f%%  gate %.1f%%  ramp %.1f%%  tail %.1f%%  nojob %.1f%%  "
             "(unaccounted %.1f%%)\n", p->nthreads,
@@ -2040,12 +2055,33 @@ void ntp_parallel_for(ntp_pool_t *p, int n,
 {
     if (n <= 0)
         return;
+    int help = ntp_tls_help;
+    ntp_tls_help = 0;
     struct ntp_job *j = job_register(p, 1, n, 1, NULL, NULL, for_fn, ctx,
                                      NULL, NULL);
     if (!j) {                            /* progress OOM: run it here */
         for (int i = 0; i < n; i++)
             for_fn(ctx, 0, i);
         return;
+    }
+    if (help) {
+        int r, last = 0;
+        while ((r = job_claim_pfor(j, j->seq, n)) >= 0) {
+            uint64_t t0 = p->prof ? prof_now() : 0;
+            for_fn(ctx, p->nthreads, r);
+            if (p->prof) {
+                uint64_t dt = prof_now() - t0;
+                atomic_fetch_add_explicit(&p->help_ns, dt, memory_order_relaxed);
+                atomic_fetch_add_explicit(&p->help_rows, 1, memory_order_relaxed);
+                tag_unit(p, j, dt);
+            }
+            last = atomic_fetch_add_explicit(&j->rows_done, 1, memory_order_acq_rel) + 1 == n;
+        }
+        if (last) {
+            pthread_mutex_lock(&p->mtx);
+            if (!j->done) job_finish(p, j);
+            pthread_mutex_unlock(&p->mtx);
+        }
     }
     job_wait(p, j);
 }

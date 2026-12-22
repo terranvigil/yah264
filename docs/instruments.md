@@ -45,7 +45,8 @@ tree already under a name nobody remembered. Feature knobs live in
   driver stage, which separates a stage that idles the machine from one that
   overlaps the wavefront.
 - `Y264_NTP_PROF=1`, the idle split: busy, midrow, gate, ramp, tail and nojob
-  per worker, against the pool's empty clock.
+  per worker, against the pool's empty clock. Rows a submitter ran itself get
+  their own line.
 - `scripts/cloud/scaling.py` (Linux): why a machine loses speed as vCPUs are
   added, split into instructions, CPI, clock, kernel and idle time, with the
   idle split above per row. Its A/A column is the noise. It needs

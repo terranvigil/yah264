@@ -136,6 +136,11 @@ void ntp_tail_hint(void (*fn)(void *ctx), void *ctx);
  * 2 * nthreads. Scheduling-only. */
 void ntp_pair_hint(void);
 
+/* The thread that submits the next ntp_parallel_for runs units of it too
+ * (one-shot), with thread_idx = nthreads. For short jobs on a busy pool, whose
+ * workers come only when they finish a row. */
+void ntp_help_hint(void);
+
 /* Bind the calling thread to the home domain's CPUs (Linux; no-op unless homing
  * is on). Call it again between jobs: it undoes the bind once the pool gives
  * its domains up, or when the thread moves to a pool without homing. */
@@ -145,9 +150,10 @@ void ntp_pool_home_bind(ntp_pool_t *p);
  * Deterministic dynamic parallel-for over [0, n). `for_fn(ctx, thread_idx, i)` is
  * invoked exactly once per index i, on some worker, in NO guaranteed order and with
  * NO cross-index ordering. Use only when the per-index work is independent (writes
- * disjoint output). thread_idx is in [0, nthreads) so the body can pick per-worker
- * scratch. Blocks until every index is done. Determinism of the overall result is
- * the caller's responsibility: the bodies must not depend on each other's effects.
+ * disjoint output). thread_idx is in [0, nthreads), or nthreads itself for the
+ * submitter after ntp_help_hint, so the body can pick per-worker scratch. Blocks
+ * until every index is done. Determinism of the overall result is the caller's
+ * responsibility: the bodies must not depend on each other's effects.
  */
 void ntp_parallel_for(ntp_pool_t *p, int n,
                       void (*for_fn)(void *ctx, int thread_idx, int i),

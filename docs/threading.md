@@ -124,6 +124,12 @@ that could read how far a racing row has got would depend on scheduling. A
 pool exists only above a resolved width of 1, so `--threads 1` is the serial
 path.
 
+The workers take a job of short tasks, such as copying an input into its padded
+planes, only when they finish a row. With few threads at 1080p that can take
+milliseconds, longer than the whole job. So the thread that submits such a job
+runs some of its tasks too (`ntp_help_hint`). The lookahead's downscaling and
+row analysis work the same way.
+
 ### Cache domains
 
 Some x86 chips split their cores into groups that each have their own L3,

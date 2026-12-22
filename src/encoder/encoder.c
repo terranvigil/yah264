@@ -1061,7 +1061,7 @@ static void pad_input_to(yah264_encoder_t *e, const yah264_picture_t *pic,
         int nb = (e->padded_h + band - 1) / band;
         if (nb > 1) {
             struct pad_band_ctx c = { e, pic, dst, band };
-            ntp_prof_tag("pad_band"); ntp_prio_hint();
+            ntp_prof_tag("pad_band"); ntp_prio_hint(); ntp_help_hint();
             ntp_parallel_for(e->pool, nb, pad_band_one, &c);
             return;
         }
@@ -6965,8 +6965,8 @@ static inline pixel lr_clip(int v) { return (pixel)(v < 0 ? 0 : v > 255 ? 255 : 
  * a low-pass, so on fine texture under small motion it reads a residual the
  * true half-pel sample does not have, and the error grows with the distance
  * the vector spans. The rows and columns past the frame repeat the last one. */
-static void lr_hp_build(pixel *const hp[3], const pixel *src, int ss, int pw, int ph,
-                        int lw, int lh)
+static void lr_hp_rows(pixel *const hp[3], const pixel *src, int ss, int pw, int ph,
+                       int lw, int ya, int yb)
 {
 /* Each pair's mean rounds straight to the 8-bit scale, so a 10-bit plane
  * that is 8-bit content shifted up gives exactly the 8-bit planes. */
@@ -6981,7 +6981,7 @@ static void lr_hp_build(pixel *const hp[3], const pixel *src, int ss, int pw, in
 #if Y264_HAVE_SSE4_10
     const int hp_x86 = (y264_asm_on(Y264_ASM_MC) && xe >= 8) ? y264_cpu_tier() : Y264_TIER_C;
 #endif
-    for (int y = 0; y < lh; y++) {
+    for (int y = ya; y < yb; y++) {
         int y0 = 2 * y, y1 = y0 + 1 < ph ? y0 + 1 : ph - 1, y2 = y0 + 2 < ph ? y0 + 2 : ph - 1;
         const pixel *r0 = src + y0 * ss, *r1 = src + y1 * ss, *r2 = src + y2 * ss;
         pixel *restrict oh = hp[0] + y * lw, *restrict ov = hp[1] + y * lw, *restrict oc = hp[2] + y * lw;
@@ -7022,6 +7022,11 @@ static void lr_hp_build(pixel *const hp[3], const pixel *src, int ss, int pw, in
     }
 #undef LRHF
 #undef LRH2
+}
+static void lr_hp_build(pixel *const hp[3], const pixel *src, int ss, int pw, int ph,
+                        int lw, int lh)
+{
+    lr_hp_rows(hp, src, ss, pw, ph, lw, 0, lh);
 }
 
 /* The fifteen quarter-pel phase planes (the layout build_lr_subpel writes)
@@ -12249,6 +12254,22 @@ static int la_matte_at(const yah264_encoder_t *e, long push, int bars[4])
     return 1;
 }
 
+/* The planes la_lr_row reads, four macroblock rows of them. */
+enum { LA_DOWN_ROWS = 32 };
+static void la_down_band(void *ctx, int tid, int k)
+{
+    struct la_lr_ctx *c = ctx;
+    const yah264_encoder_t *e = c->e;
+    struct la_entry *en = c->en;
+    int y0 = k * LA_DOWN_ROWS, y1 = y0 + LA_DOWN_ROWS < e->lr_h ? y0 + LA_DOWN_ROWS : e->lr_h;
+    (void)tid;
+    if (!c->hint_di)
+        downscale(en->lowres + (size_t)y0 * e->lr_w, e->lr_w, y1 - y0,
+                  en->plane[0] + (size_t)(2 * y0) * e->pstride[0], e->pstride[0]);
+    if (en->lr_hp[0])
+        lr_hp_rows(en->lr_hp, en->plane[0], e->pstride[0], e->padded_w, e->padded_h, e->lr_w, y0, y1);
+}
+
 /* One step of the lookahead chain for a just-claimed entry: downscale, the
  * per-MB lowres analysis (own intra + inter vs the previous frame), and the
  * previous entry's deferred finalize. Runs on the API thread, or -- engaged
@@ -12268,10 +12289,6 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
     const int32_t *hdi = en->hint && e->la_have_prev ? en->hint_di : NULL;
     if (hdi)
         memcpy(en->lowres, en->hint_lr, lrsz * sizeof(pixel));
-    else
-        downscale(en->lowres, e->lr_w, e->lr_h, en->plane[0], e->pstride[0]);
-    if (en->lr_hp[0])
-        lr_hp_build(en->lr_hp, en->plane[0], e->pstride[0], e->padded_w, e->padded_h, e->lr_w, e->lr_h);
 
     /* Per-MB independent (disjoint writes, read-only source), so it runs a row
  * per task. The two cost sums are accumulated per ROW and reduced in row
@@ -12282,13 +12299,17 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
     if (!e->la_inline &&
         e->pool && ntp_pool_nthreads(e->pool) > 1 && hmb > 1)
         psum = ntp_pool_slot(e->pool, 5, (size_t)hmb * 2 * sizeof(long));
+    int nb = (e->lr_h + LA_DOWN_ROWS - 1) / LA_DOWN_ROWS;
     if (psum) {
         lc.ic = psum; lc.pc = psum + hmb;
-        ntp_prof_tag("lookahead_lr"); ntp_home_hint();
+        ntp_prof_tag("lookahead_down"); ntp_home_hint(); ntp_help_hint();
+        ntp_parallel_for(e->pool, nb, la_down_band, &lc);
+        ntp_prof_tag("lookahead_lr"); ntp_home_hint(); ntp_help_hint();
         ntp_parallel_for(e->pool, hmb, la_lr_row_task, &lc);
         for (int my = 0; my < hmb; my++) { ic += lc.ic[my]; pc += lc.pc[my]; }
     } else {
         long a, b;
+        for (int k = 0; k < nb; k++) la_down_band(&lc, 0, k);
         for (int my = 0; my < hmb; my++) {
             la_lr_row(&lc, my, &a, &b);
             ic += a; pc += b;
