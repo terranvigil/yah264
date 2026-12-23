@@ -13750,8 +13750,8 @@ static int code_b_pair(yah264_encoder_t *e, int m0, int m1, int depth,
         if (L->size == 0)
             { slice_overflow_warn(); return -1; }          /* CAVLC overflow: mirrors the serial ret 0 */
         /* A leaf B, never the open-GOP key: recovery 0. */
-        int r; TPROF(TP_NAL, r = append_slice_nal(e, off, 0, YAH264_NAL_SLICE,
-                                                  L->g.rbsp, L->size, 1, L->disp, 0));
+        int r; TPROF(TP_NAL, r = append_picture_nals(e, off, 0, YAH264_NAL_SLICE,
+                                                     L->g.rbsp, &L->sm, L->disp, 0));
         if (r < 0)
             return -1;
         if (e->rcp_on)
