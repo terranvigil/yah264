@@ -498,7 +498,9 @@ bound yet).
 | mb-tree split over the pool by rows and bands below 2160p | No less wall at 1080p on Graviton4 with 8 or 16 threads, for 1% more CPU. |
 | the lookahead's quarter-pel planes built in bands on the pool | No less wall at veryfast, for 1% to 2% more CPU on the EPYC. |
 | storing a reference's co-located motion in chunks on the pool | About 1% less wall on riverbed at medium with 16 threads on Graviton4, and inside the noise everywhere else. |
-| two B runs of automatic lookahead lead | At veryfast without a rate cap, 1% to 4% less wall with 16 threads. Nothing at medium, with 8 threads or under a cap, and it costs four more frames of latency. `--sync-lookahead 8` gets it. |
+| the lookahead's motion search in groups of four rows, from 8 threads up | At medium with 16 threads, about 2% less wall on the EPYC and 1% less on Graviton4, up to 5% on a static 720p clip and nothing at 4K. No gain with 8 threads on the EPYC. It took 1% more on the EPYC with one thread at superfast. Groups of eight took a further 0.5% to 1% off, inside the noise. |
+| keeping the EPYC's idle CPUs out of deep sleep (C2) | Wall time stayed within 3% on every clip with 8 and 16 threads, with no pattern. |
+| two B runs of automatic lookahead lead | At veryfast without a rate cap, 1% to 4% less wall with 16 threads. At medium with 16 threads, up to 8% less on the EPYC and up to 4% less on Graviton4, with no gain on several clips. Nothing with 8 threads or under a cap, and it costs four more frames of latency. `--sync-lookahead 8` gets it. |
 
 ## Open questions
 
