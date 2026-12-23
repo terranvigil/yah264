@@ -17621,6 +17621,8 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
             int l0n = e->fields ? e->fld_l0n[fp] : e->cur_l0n;
             e->colpoc[i] = (int16_t)(e->refidx[i] >= 0 && e->refidx[i] < l0n
                                      ? l0poc[e->refidx[i]] : -1);
+            if (e->refidx[i] < 0)                   /* intra: no motion was written */
+                e->colmvx[i] = e->colmvy[i] = 0;
         }
     }
     for (int i = 0; i < e->nbuf; i++) {              /* B's: list0=prev, list1=this */
