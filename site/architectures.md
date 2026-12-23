@@ -82,13 +82,12 @@ hence matching instruction counts:
 
 The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
-In the parity rows at the same file size, yah264 beats x264 at 1 to 16
-vCPUs on the AMD, Intel and Graviton4 machines, with AVX-512 or only AVX2.
-With auto threads on the whole 32-vCPU machine it loses on AMD and wins on
-Intel and Graviton4, as the [results page](results.md#by-processor) shows.
-Against Graviton4's own wall time, AMD trails at 8 and 16 vCPUs. With only
-AVX2 it matches Graviton4 at 1 and 2 vCPUs. Judged per physical core, Intel
-runs faster than Graviton4 at 1 to 8 cores.
+In the parity rows at the same file size, yah264 beats x264 at 1 to 16 vCPUs on
+the AMD, Intel and Graviton4 machines, with AVX-512 or only AVX2. With auto
+threads on the whole 32-vCPU machine it wins on average on all three, as the
+[results page](results.md#by-processor) shows. Against Graviton4's own wall
+time, AMD matches it at 1 to 4 vCPUs and trails at 8 and 16. Judged per
+physical core, Intel runs faster than Graviton4 at 1 to 8 cores.
 
 **AVX-512** is in every x86-64 build (`-Davx512=false` leaves it out) and runs
 only on chips that report it. Some chips lower the clock while it runs, which
@@ -161,8 +160,8 @@ timings point at the kernels where that's worth doing.
 
 In the order I'd expect them to pay:
 
-1. Scale better on the whole machine, where we still lose to x264 on the
-   EPYC. Auto runs up to 24 threads there, while x264 uses up to 48.
+1. Scale better past 4 threads on the EPYC, where its threads wait more than
+   Graviton4's do, and across L3 caches on the whole machine.
 2. Do less work. The block-decision search (motion search and mode decision) is
    still the largest share of our instructions.
 3. Fuse kernels. Several hot paths call three kernels back to back on one
