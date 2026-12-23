@@ -40,24 +40,16 @@ long y264_me_fpel_sad(const pixel *src, int ss, const pixel *ref, int rs,
                       int pw, int ph, int bx, int by, int w, int h,
                       int mvx, int mvy);
 
-/* Set the analysis effort (subme) for motion search; call once per encode. */
-void y264_me_set_subme(int subme);
-
-/* Set the ME method (the --me option), decoupled from the preset: 0 = auto
- * (follow the subme gate: hex at subme<8, UMH at >=8), 1 = dia, 2 = hex,
- * 3 = umh. Call once per encode before any worker runs ME. */
-void y264_me_set_method(int method);
+/* The encoder's search settings, for this thread: subme, the --me method
+ * (YAH264_ME_*) and the subpel pattern (-1 = auto). */
+void y264_me_set_effort(int subme, int method, int subpel);
 
 /* Whether the hex-parity compensation features (rich MV seeds, behaviour-matched
  * lowres MV field, terminal square refine, round-to-nearest fpel align) are
  * active for the current method/subme/env. Single source of truth shared by the
  * search (motion.c), the seed assembly (mbcode.c) and the lowres field
  * (encoder.c) so they switch together. */
-int y264_me_hex_features(void);
-
-/* Set the subpel refinement pattern (-1 = auto/square). Presets drive this.
- * Call once per encode before any worker runs ME. */
-void y264_me_set_subpel(int subpel);
+int y264_me_hex_features(int subme, int method);
 
 /* Reset the half-pel qpel-skip threshold. Call once at the start of
  * each MB's inter analysis (the threshold accumulates the best candidate cost

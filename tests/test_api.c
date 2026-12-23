@@ -81,6 +81,19 @@ static void fill_blocks(sample_t *p, int w, int h, int seed)
             p[(size_t)y * w + x] = (sample_t)((((x >> 4) + (y >> 4) + seed) & 1) ? 0xff : 0);
 }
 
+/* noise that pans and shears, so each search method finds different vectors */
+static void fill_moving(sample_t *p, int w, int h, int n)
+{
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            unsigned u = (unsigned)(x + n * (5 + y / 24)) >> 1, v = (unsigned)(y + 3 * n) >> 1;
+            unsigned k = (u * 73856093u) ^ (v * 19349663u);
+            p[(size_t)y * w + x] = (sample_t)(64 + ((k ^ (k >> 13)) & 0x7f));
+        }
+}
+
+static void (*run_fill)(sample_t *p, int w, int h, int n) = fill_blocks;
+
 struct run { yah264_encoder_t *e; unsigned char *buf; long len, cap; sample_t *y, *u, *v; int n; };
 
 static void run_take(struct run *r, const yah264_nal_t *nal, int cnt)
@@ -113,7 +126,7 @@ static int run_open(struct run *r, const yah264_param_t *prm)
 static int run_frame(struct run *r, const yah264_param_t *prm)
 {
     int W = prm->width, H = prm->height, n = r->n++;
-    fill_blocks(r->y, W, H, n); fill_blocks(r->u, W / 2, H / 2, n + 1); fill_blocks(r->v, W / 2, H / 2, n);
+    run_fill(r->y, W, H, n); run_fill(r->u, W / 2, H / 2, n + 1); run_fill(r->v, W / 2, H / 2, n);
     yah264_picture_t pic; memset(&pic, 0, sizeof pic);
     pic.csp = prm->csp; pic.width = W; pic.height = H; pic.pts = n;
     pic.plane[0] = r->y; pic.plane[1] = r->u; pic.plane[2] = r->v;
@@ -489,6 +502,29 @@ int main(void)
         CHECK(same_bytes(&rb, &lv1));
         free(ra.buf); free(rb.buf);
         free(lv1.buf); free(hi1.buf);
+    }
+
+    /* 8b. presets with different motion searches, open at once */
+    {
+        yah264_param_t fast, slow;
+        yah264_param_default(&fast);
+        fast.width = 192; fast.height = 160; fast.csp = YAH264_CSP_I420; fast.threads = 1;
+        fast.timebase.fps_num = 25; fast.timebase.fps_den = 1;
+        fast.rc.method = YAH264_RC_CRF; fast.rc.rf = 24;
+        slow = fast;
+        CHECK(yah264_param_apply_preset(&fast, "superfast") == 0);
+        CHECK(yah264_param_apply_preset(&slow, "slower") == 0);
+        run_fill = fill_moving;
+        struct run f1 = lc_alone(&fast), s1 = lc_alone(&slow), ra, rb;
+        lc_pair(&fast, &slow, &ra, &rb);
+        CHECK(same_bytes(&ra, &f1));
+        CHECK(same_bytes(&rb, &s1));
+        free(ra.buf); free(rb.buf);
+        lc_pair(&slow, &fast, &ra, &rb);
+        CHECK(same_bytes(&ra, &s1));
+        CHECK(same_bytes(&rb, &f1));
+        free(ra.buf); free(rb.buf); free(f1.buf); free(s1.buf);
+        run_fill = fill_blocks;
     }
 
     /* 9. the rate-control state export is versioned by its size field: no

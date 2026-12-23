@@ -6571,8 +6571,8 @@ static const int PART_MBTYPE_BITS[4] = { 1, 3, 3, 5 };
 static int temporal_seed(y264_frame_t *f, int mbx, int mby, int r, int *sx, int *sy);
 static int temporal_seeds(y264_frame_t *f, int mbx, int mby, int r, int *out, int max);
 static int temporal_seed_on(int subme);
-static int lr_seed_on(void);
-static int rich_seeds(void);
+static int lr_seed_on(const y264_frame_t *f);
+static int rich_seeds(const y264_frame_t *f);
 
 /* Y264_MEREUSE_TRACE: output-neutral census of discarded-MV class (a) --
  * reusing list-0 ref index (r-1)'s winning MV, temporal-distance-scaled, as a
@@ -6957,7 +6957,7 @@ static long eval_inter_part(y264_frame_t *f, int mbx, int mby, int part,
  * is a fourth corner, added only at the
  * medium tier so the subme-10 default stays byte-identical. */
                 int nbx = mbx * 4, nby = mby * 4;
-                int nsp4 = rich_seeds() ? 4 : 3;
+                int nsp4 = rich_seeds(f) ? 4 : 3;
                 mv_nb_t nb[4] = { nb_at(f, nbx - 1, nby), nb_at(f, nbx, nby - 1),
                                   nb_at(f, nbx + 4, nby - 1), nb_at(f, nbx - 1, nby - 1) };
                 for (int k = 0; k < nsp4; k++)
@@ -7000,20 +7000,20 @@ static long eval_inter_part(y264_frame_t *f, int mbx, int mby, int part,
                     if (r < 16) {
                         if (!(f->ts_have >> r & 1)) {
                             f->ts_n[r] = (int8_t)temporal_seeds(f, mbx, mby, r, f->ts_v[r],
-                                                                rich_seeds() ? 3 : 1);
+                                                                rich_seeds(f) ? 3 : 1);
                             f->ts_have |= (uint16_t)(1u << r);
                         }
                         for (int k = 0; k < 2 * f->ts_n[r]; k++) seeds[2 * nseeds + k] = f->ts_v[r][k];
                         nseeds += f->ts_n[r];
                     } else
                         nseeds += temporal_seeds(f, mbx, mby, r, seeds + 2 * nseeds,
-                                                 rich_seeds() ? 3 : 1);
+                                                 rich_seeds(f) ? 3 : 1);
                 }
                 /* Lowres (lookahead) MV of this MB vs ref0 -- the current-frame
  * motion the lookahead already measured. On accelerating pans the
  * collocated (previous-frame) seed is stale; this tracks the pan.
  * ref0 + 16x16 only (it chains into the sub-part searches). */
-                if (part == 0 && r == 0 && f->lr_seed_mvx && lr_seed_on()) {
+                if (part == 0 && r == 0 && f->lr_seed_mvx && lr_seed_on(f)) {
                     int li = mby * f->wmb + mbx;
                     seeds[2 * nseeds] = f->lr_seed_mvx[li];
                     seeds[2 * nseeds + 1] = f->lr_seed_mvy[li];
@@ -7338,15 +7338,15 @@ static int temporal_seed_on(int subme)
  * disabled (--me hex, the hex-only medium-ME parity path) hex has no wide
  * scan to compensate, so the richer predictors are exactly the distant seeds a
  * hex search starts from; auto-enable them there. */
-static int rich_seeds(void)
+static int rich_seeds(const y264_frame_t *f)
 {
-    return y264_me_hex_features();      /* on for --me hex + auto medium/fast tiers */
+    return y264_me_hex_features(f->subme, f->me_method);      /* on for --me hex + auto medium/fast tiers */
 }
 
 /* Lowres/lookahead MV seed for the P search; only when rich_seeds is on. */
-static int lr_seed_on(void)
+static int lr_seed_on(const y264_frame_t *f)
 {
-    return rich_seeds() != 0;
+    return rich_seeds(f) != 0;
 }
 
 /* Seed the B L0/L1 searches with the spatial-neighbour MVs, the direct MV, and
@@ -7359,9 +7359,9 @@ static int lr_seed_on(void)
  * Bit values (for A/B): 1 = all; bit0 L0-spatial, bit1 L1-spatial, bit2 temporal.
  * DEFAULT ON under --me hex (mirrors rich_seeds); the default UMH path is
  * untouched (byte-identical). */
-static int b_seeds_on(void)
+static int b_seeds_on(const y264_frame_t *f)
 {
-    return y264_me_hex_features();      /* mirrors rich_seeds */
+    return y264_me_hex_features(f->subme, f->me_method);      /* mirrors rich_seeds */
 }
 
 /* Direct motion inside the staircase's vertical bound: the list-0 test for a
@@ -9100,7 +9100,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
  * recon). */
     BPCUT(1);
     int seed0[16], ns0 = 0, seed1[16], ns1 = 0;
-    int bsm = b_seeds_on(); if (bsm == 1) bsm = 15;  /* 1=all; bit0 L0sp, bit1 L1sp,
+    int bsm = b_seeds_on(f); if (bsm == 1) bsm = 15;  /* 1=all; bit0 L0sp, bit1 L1sp,
  * bit2 tmp, bit3 lowres pair */
     if (bsm) {
         int nbx = mbx * 4, nby = mby * 4;
@@ -12911,6 +12911,7 @@ static void p_wf_init(void *ctx, int idx)
     y264_me_set_hpel((const y264_hpel_ref_t *)w->base->hpel_ctx,
                      w->base->hpel_n, w->base->hpel_stride);
     y264_me_set_mvlim(w->base->mv_xlim_q, w->base->mv_ylim_q);
+    y264_me_set_effort(w->base->subme, w->base->me_method, w->base->subpel);
 }
 static void p_wf_cell(void *ctx, int idx, int r, int c)
 {
@@ -12980,6 +12981,7 @@ static void b_wf_init(void *ctx, int idx)
     y264_me_set_hpel((const y264_hpel_ref_t *)w->base->hpel_ctx,
                      w->base->hpel_n, w->base->hpel_stride);
     y264_me_set_mvlim(w->base->mv_xlim_q, w->base->mv_ylim_q);
+    y264_me_set_effort(w->base->subme, w->base->me_method, w->base->subpel);
 }
 static void b_wf_cell(void *ctx, int idx, int r, int c)
 {
@@ -13053,6 +13055,7 @@ static void pcb_wf_init(void *ctx, int idx)
     y264_me_set_hpel((const y264_hpel_ref_t *)w->base->hpel_ctx,
                      w->base->hpel_n, w->base->hpel_stride);
     y264_me_set_mvlim(w->base->mv_xlim_q, w->base->mv_ylim_q);
+    y264_me_set_effort(w->base->subme, w->base->me_method, w->base->subpel);
 }
 static void pcb_wf_cell(void *ctx, int idx, int r, int c)
 {
@@ -13153,6 +13156,7 @@ static void bcb_wf_init(void *ctx, int idx)
     y264_me_set_hpel((const y264_hpel_ref_t *)w->base->hpel_ctx,
                      w->base->hpel_n, w->base->hpel_stride);
     y264_me_set_mvlim(w->base->mv_xlim_q, w->base->mv_ylim_q);
+    y264_me_set_effort(w->base->subme, w->base->me_method, w->base->subpel);
 }
 static void bcb_wf_cell(void *ctx, int idx, int r, int c)
 {
@@ -13488,6 +13492,7 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
  * unenforced and --mvrange would have been a flag that lies. Installed here,
  * on the one entry point every path goes through, before any search runs. */
     y264_me_set_mvlim(f->mv_xlim_q, f->mv_ylim_q);
+    y264_me_set_effort(f->subme, f->me_method, f->subpel);
     struct y264_emit_job *j = malloc(sizeof *j);
     j->slice_type = f->slice_type;
     j->cabac = f->cabac ? 1 : 0;
@@ -13784,7 +13789,7 @@ void y264_mb_warm_statics(void)
     (void)b_skip_exit_env();
     (void)bprof_env(); (void)bprof2_env();
     (void)est_scrtrace_on();
-        (void)part_earlyterm(); (void)lr_seed_on();
+        (void)part_earlyterm();
     (void)probe_trellis_on();
     (void)p_part_rd_on(); (void)p_part_rd_t(); (void)p_intra_cabac_on();
     (void)trellis_commit_on(10, 1); (void)direct_score_on();

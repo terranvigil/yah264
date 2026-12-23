@@ -17,45 +17,53 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-/* Analysis effort (subpel/analysis level). Atomic (relaxed) so concurrent GOP-parallel
- * encoder_open calls setting it don't race the ME reads under TSan; a relaxed
- * load/store is a plain load/store on the target archs (no cost). subme<8 (medium
- * and faster) uses the improved hex; >=8 (slow+) adds the wider UMH grid. The
- * threshold is >=8 rather than >=7 so that medium (subme 7) runs the parity hex
- * path (rich seeds + lowres field + square refine), measured -0.48% vs the
- * reference encoder's medium preset. --me overrides. */
-static _Atomic int s_me_subme = 10;
+/* All of ME's per-thread search state in ONE thread-local struct: on macOS
+ * every distinct _Thread_local object costs a _tlv_get_addr walk per function
+ * that touches it; one struct means one walk. Same TLS semantics per field. */
+static _Thread_local struct me_tls {
+    const y264_hpel_ref_t *hpel;     /* half-pel plane registry (see motion.h) */
+    int hpel_n, hpel_stride;
+    int hpel_thresh[2];              /* half-pel qpel-skip threshold, PER LIST */
+    int me_list;                     /* which list the current search is on */
+    int me_isb;                      /* oracle attribution: B-frame search */
+    int me_ymax;                     /* staircase vertical qpel cap */
+    int mv_xlim, mv_ylim;            /* level limits (qpel, |mv| < lim; 0 = none) */
+    int stq;                         /* single-thread quality mode: the
+ * integer early-out disengages,
+ * keyed on width */
+    int ref16_valid, ref16x, ref16y; /* this MB's 16x16 winner (Y264_SUB_FAR) */
+    int noqpel;                      /* stop after half-pel (the B reference loop) */
+    int qpo, qpox, qpoy;             /* quarter-pel only, from (qpox, qpoy) */
+    int me_xmax, me_xmaxf;           /* --intra-refresh horizontal qpel caps:
+ * whole-pel vectors, fractional vectors */
+    int subme, method, subpel;       /* the encoder's own search settings */
+} s_met = { NULL, 0, 0, { 0x7fffffff, 0x7fffffff }, 0, 0, INT_MAX, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, INT_MAX, INT_MAX,
+                10, YAH264_ME_AUTO, -1 };
 
-/* ME method (the --me option), decoupled from the preset. Values are
- * YAH264_ME_*, whose numbering is fixed by the ABI contract in
- * include/yah264.h: _AUTO follows the subme gate
- * above, _DIA is a bare hex (no wide grid, no hex-parity features), _HEX is the
- * improved hex-parity path, _UMH forces the wide grid on. Set once per encode
- * before any worker runs ME. Do NOT write a bare number here -- _AUTO is not 0,
- * and 0 is _DIA. */
-static _Atomic int s_me_method = YAH264_ME_AUTO;
-void y264_me_set_method(int m)
+void y264_me_set_effort(int subme, int method, int subpel)
 {
-    atomic_store_explicit(&s_me_method, m, memory_order_relaxed);
+    s_met.subme = subme > 0 ? subme : 10;
+    s_met.method = method;
+    s_met.subpel = subpel;
 }
-
 
 /* Whether the UMH wide grid is eligible this frame (before the per-search
  * small-block / cheap gates). Precedence: --me method > subme ladder
  * (>=8 = slow+). */
 static int umh_allowed(void)
 {
-    int m = atomic_load_explicit(&s_me_method, memory_order_relaxed);
+    int m = s_met.method;
     if (m == YAH264_ME_UMH) return 1;
     if (m == YAH264_ME_DIA || m == YAH264_ME_HEX) return 0;
-    return atomic_load_explicit(&s_me_subme, memory_order_relaxed) >= 8;
+    return s_met.subme >= 8;
 }
 
 /* --me esa / tesa: 1 = exhaustive, ranked by SAD; 2 = exhaustive, the best
  * SAD candidates re-ranked by SATD; 0 = a pattern search. */
 static int esa_mode(void)
 {
-    int m = atomic_load_explicit(&s_me_method, memory_order_relaxed);
+    int m = s_met.method;
     return m == YAH264_ME_ESA ? 1 : m == YAH264_ME_TESA ? 2 : 0;
 }
 
@@ -66,19 +74,18 @@ static int esa_mode(void)
  * -- i.e. --me hex or the auto medium+fast tiers; off for --me umh (has the
  * grid) and --me dia (deliberately bare/cheap). Consumed here and, via the same
  * predicate, in mbcode.c (seeds) and encoder.c (lowres field). */
-int y264_me_hex_features(void)
+int y264_me_hex_features(int subme, int m)
 {
-    int m = atomic_load_explicit(&s_me_method, memory_order_relaxed);
     if (m == YAH264_ME_UMH || m == YAH264_ME_DIA ||
         m == YAH264_ME_ESA || m == YAH264_ME_TESA) return 0;  /* no compensation */
     if (m == YAH264_ME_HEX) return 1;
-    return atomic_load_explicit(&s_me_subme, memory_order_relaxed) < 8;
+    return (subme > 0 ? subme : 10) < 8;
 }
 
 /* Precomputed MV-component bit costs: bits(d) = 1 for d==0, else 1 + 2*bitlen(|d|)
  * (the same value the loop below produces). Indexed by |difference| in quarter-
  * pel units; anything beyond the table falls through to the loop. Filled once in
- * y264_me_set_subme (before any worker thread runs ME). */
+ * y264_me_warm_statics (before any worker thread runs ME). */
 #define MVBITS_N 4096
 static uint8_t s_mvbits[MVBITS_N];
 
@@ -90,13 +97,6 @@ static void mvbits_init(void)
         while (t) { bits += 2; t >>= 1; }
         s_mvbits[d] = (uint8_t)bits;
     }
-}
-
-void y264_me_set_subme(int subme)
-{
-    atomic_store_explicit(&s_me_subme, subme > 0 ? subme : 10, memory_order_relaxed);
-    /* the table is subme-independent -> fill exactly once (race-free, no rewrite) */
-    pthread_once(&s_mvbits_once, mvbits_init);
 }
 
 /* Lambda-premultiplied MV-component cost tables : per
@@ -137,36 +137,6 @@ void y264_me_prime_lambda(int lambda)
                                                  memory_order_acquire))
         free(t);
 }
-
-/* Preset-selected subpel pattern: -1 = auto (square-to-convergence). Set once before any
- * worker runs ME, like y264_me_set_subme. */
-static _Atomic int s_me_subpel = -1;
-void y264_me_set_subpel(int subpel)
-{
-    atomic_store_explicit(&s_me_subpel, subpel, memory_order_relaxed);
-}
-
-/* All of ME's per-thread search state in ONE thread-local struct: on macOS
- * every distinct _Thread_local object costs a _tlv_get_addr walk per function
- * that touches it; one struct means one walk. Same TLS semantics per field. */
-static _Thread_local struct me_tls {
-    const y264_hpel_ref_t *hpel;     /* half-pel plane registry (see motion.h) */
-    int hpel_n, hpel_stride;
-    int hpel_thresh[2];              /* half-pel qpel-skip threshold, PER LIST */
-    int me_list;                     /* which list the current search is on */
-    int me_isb;                      /* oracle attribution: B-frame search */
-    int me_ymax;                     /* staircase vertical qpel cap */
-    int mv_xlim, mv_ylim;            /* level limits (qpel, |mv| < lim; 0 = none) */
-    int stq;                         /* single-thread quality mode: the
- * integer early-out disengages,
- * keyed on width */
-    int ref16_valid, ref16x, ref16y; /* this MB's 16x16 winner (Y264_SUB_FAR) */
-    int noqpel;                      /* stop after half-pel (the B reference loop) */
-    int qpo, qpox, qpoy;             /* quarter-pel only, from (qpox, qpoy) */
-    int me_xmax, me_xmaxf;           /* --intra-refresh horizontal qpel caps:
- * whole-pel vectors, fractional vectors */
-} s_met = { NULL, 0, 0, { 0x7fffffff, 0x7fffffff }, 0, 0, INT_MAX, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, INT_MAX, INT_MAX };
 
 void y264_me_set_hpel(const y264_hpel_ref_t *refs, int n, int stride)
 {
@@ -263,7 +233,7 @@ void y264_me_set_list(int l) { s_met.me_list = (l == 1); }
 
 static int hpel_thresh_on(void)
 {
-    return atomic_load_explicit(&s_me_subme, memory_order_relaxed) <= 7;
+    return s_met.subme <= 7;
 }
 
 /* --- Y264_ME_ETSTAT: what an integer-search EARLY-OUT would cost and save.
@@ -783,7 +753,7 @@ static int umh_range(void)
 static int subpel_mode(void)
 {
     /* the preset-set value (--subpel), else 0 (square) */
-    int s = atomic_load_explicit(&s_me_subpel, memory_order_relaxed);
+    int s = s_met.subpel;
     return s >= 0 ? s : 0;
 }
 
@@ -793,7 +763,7 @@ static int subpel_mode(void)
  * byte-identical. */
 static int hpel_sad(void)
 {
-    return atomic_load_explicit(&s_me_subme, memory_order_relaxed) <= 8;
+    return s_met.subme <= 8;
 }
 
 static int me_search_core(const pixel *src, int ss,
@@ -850,7 +820,7 @@ static int me_search_core(const pixel *src, int ss,
  * too far out -- systematic on radial/zoom motion (bus), where half the MVs
  * are negative -- so hex can land in the wrong basin. Round on the
  * hex-only path; keep truncation on the default path (byte-identity). */
-    int align_round = y264_me_hex_features();
+    int align_round = y264_me_hex_features(s_met.subme, s_met.method);
 #define FPEL_ALIGN(mv) (align_round ? (((mv) + 2) >> 2) * 4 : ((mv) & ~3))   /* *4: mv<0 (UB on <<) */
 
     /* Hoist the constant search state: shape dispatch, rate state, and the two
@@ -1279,7 +1249,7 @@ static int me_search_core(const pixel *src, int ss,
  * (the UMH grid already covers the diagonals). */
     static const int sqx[4] = { 4, 4, -4, -4 };
     static const int sqy[4] = { 4, -4, 4, -4 };
-    int sq_refine = y264_me_hex_features();
+    int sq_refine = y264_me_hex_features(s_met.subme, s_met.method);
     improved = !et_hit && !esa; iters = 0;
     /* Dedup vs the previous iteration's ring: with the square on, every 4-grid
  * position within Chebyshev 4 of the previous centre was evaluated there
@@ -1557,9 +1527,10 @@ void y264_me_stats_dump(void)
  * READ them, so there is no first-use race across GOP workers / the wavefront. */
 void y264_me_warm_statics(void)
 {
+    pthread_once(&s_mvbits_once, mvbits_init);
     (void)me_et_stat_on();
     (void)qpel_skipq(); (void)me_minw(); (void)me_hq(); (void)me_agree(); (void)sub_far(); (void)qpsq_minw();
 
-    (void)hex_oracle(); (void)umh_range(); (void)subpel_mode();
+    (void)hex_oracle(); (void)umh_range();
     (void)diag_nohpel();
 }
