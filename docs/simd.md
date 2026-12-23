@@ -52,16 +52,23 @@ The partial tiers have these kernels:
 | averaged SATD | 16x16, 16x8 | 16x16, 16x8 |
 | SA8D | 16x16 | 16x16 |
 | texture/AC | 16x16 | 16x16 |
-| SATD x4 | 8x8 | 8x8 |
+| SATD x4 | 8x8 | |
 | forward quant | yes | |
 | zigzag abs scan | | 8x8 |
 
-Because AVX-512 has no horizontal add, its Hadamard's last stage uses
-`|x+y| + |x-y| = 2·max(|x|, |y|)`. The single 8x8 SATD, every SAD and motion
+On every x86 tier the 8-bit Hadamard runs its first horizontal stage on bytes
+with a multiply-add. The single 4x4 SATD and the intra 4x4 search are the
+exceptions: they widen the residual to 16 bits and run the vertical stage
+first. The last stage is always `|x+y| + |x-y| = 2·max(|x|, |y|)`, so no
+horizontal add is needed. The 8x8 SATDs, single and x4, every SAD and motion
 compensation stay on AVX2. A four-row AVX-512 SAD made whole encodes slower
-than the AVX2 SAD on both AMD and Intel. The AVX-512 MC file
-(`src/dsp/x86/interp_avx512.c`) stays empty until an MC kernel beats AVX2 on
-both AMD and Intel.
+than the AVX2 SAD on both AMD and Intel, and an AVX-512 x4 SATD was slower than
+the AVX2 one on both. The AVX-512 MC file (`src/dsp/x86/interp_avx512.c`) stays
+empty until an MC kernel beats AVX2 on both AMD and Intel.
+
+The x86 8x8 inverse transform runs in 16-bit lanes when the coefficients'
+magnitudes sum to 14000 or less, which rules out overflow in any step, and in
+32-bit lanes otherwise.
 
 These stay C on every tier:
 
@@ -272,6 +279,7 @@ manual.
 | AVX-512 limited to pixel metrics and the 8x8 scan | The pixel kernels win on both vendors. MC has no AVX-512 kernel yet. |
 | SVE only at 256 bits or wider | At 128 bits it did no better than NEON. On Graviton3 it takes 0.976x NEON's CPU time on one binary. |
 | Unaligned loads everywhere | Frame planes are plain `malloc` with a border offset. Nothing promises alignment. |
+| On x86, rows are read back at the width they were written | A load that spans several recent stores stalls. Building the edge table in registers instead of a byte array took 19% to 29% off the intra 4x4 search. |
 | Per-class `Y264_ASM_OFF` bits | A profile in a dev_knobs build can price one kernel family without a rebuild. |
 | Tier cap at build time and run time | `-Dsimd=none` gives a truly pure-C binary. In a dev_knobs build, `Y264_SIMD_FORCE` lets one binary on one machine test every tier. |
 
@@ -328,6 +336,8 @@ chips.
 | The AVX2 scan-order mask in the 8x8 CABAC paths | Slower than the per-row tables there, dispatch included. |
 | BMI2 and LZCNT in the CABAC engine | No change on EPYC 9R14 or Xeon 8488C at one and two threads. |
 | The AVX2 quad-SAD fold | Under 0.5% end to end, and 1% slower on EPYC in the 16x16 kernel benchmark. |
+| 32-byte stores in the AVX2 intra prediction kernels | The prediction buffers are only 16-byte aligned. When they straddle cache lines, the six-mode 8x8 builder takes 2.5 times as long as with 16-byte stores. |
+| gcc without SLP vectorization, integer reassociation, `rep movs` copies or sibling calls | Under 1% in whole encodes, in either direction, on EPYC 9R14 and Xeon 8488C. |
 | AVX2 in place of AVX-512 across the tier | A `-Davx512=false` build took 4% to 9% more wall time at one pinned vCPU on both vendors, on riverbed and pedestrian 1080p, measured while the tier still had its own SAD batches. |
 | Building the C core for x86-64-v2 or v3 | No faster. v3 vectorizes much more of the C and still gains nothing. |
 | gcc LTO or PGO | Under 1%. |
