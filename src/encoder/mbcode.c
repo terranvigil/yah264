@@ -5,6 +5,7 @@
  */
 #include "mbcode.h"
 #include "../common/env.h"
+#include "../common/hugemem.h"
 #include "nr.h"
 #include "../common/iprof.h"
 #include <float.h>
@@ -13574,8 +13575,8 @@ static void *recs_alloc(size_t bytes)
             return (char *)b + RECS_HDR;
         }
     pthread_mutex_unlock(&g_recs_mx);
-    void *b = NULL;
-    if (posix_memalign(&b, RECS_HDR, bytes + RECS_HDR) != 0) return NULL;
+    void *b = y264_huge_malloc(bytes + RECS_HDR);
+    if (!b) return NULL;
     *(size_t *)b = bytes;
     return (char *)b + RECS_HDR;
 }
@@ -13590,7 +13591,7 @@ static void recs_release(void *recs)
         b = NULL;
     }
     pthread_mutex_unlock(&g_recs_mx);
-    free(b);
+    y264_huge_free(b);
 }
 
 void y264_recs_cache_ref(int delta)
@@ -13606,7 +13607,7 @@ void y264_recs_cache_ref(int delta)
         g_recs_nfree = 0;
     }
     pthread_mutex_unlock(&g_recs_mx);
-    for (int i = 0; i < n; i++) free(drop[i]);
+    for (int i = 0; i < n; i++) y264_huge_free(drop[i]);
 }
 
 /* One entry point for every path, so the frame-open pass runs exactly once per

@@ -278,7 +278,8 @@ manual.
 | AVX-512 built by default | On one binary with identical output, with the tier capped at run time, it takes 0.966x AVX2's one-thread CPU time on an AMD EPYC 9R14 and 0.964x on an Intel Xeon 8488C, measured while the tier still had its own SAD batches. The 4% to 9% under What didn't work compares a separate build by wall time. |
 | AVX-512 limited to pixel metrics and the 8x8 scan | The pixel kernels win on both vendors. MC has no AVX-512 kernel yet. |
 | SVE only at 256 bits or wider | At 128 bits it did no better than NEON. On Graviton3 it takes 0.976x NEON's CPU time on one binary. |
-| Unaligned loads everywhere | Frame planes are plain `malloc` with a border offset. Nothing promises alignment. |
+| Unaligned loads everywhere | A frame plane starts at a border offset inside its buffer. Nothing promises alignment. |
+| On Linux, planes and macroblock records of 2 MB or more get their own mappings and ask for huge pages | About 30% to 60% fewer page faults and a third or less of the L2 dTLB misses on EPYC 9R14, with the same output. At medium on 16 vCPUs, a 4K clip takes about 5% less wall time on EPYC 9R14 and 4% less on Xeon 8488C. With 2 and 8 threads on EPYC 9R14 and Graviton4, a 1080p60 superfast encode of a four-clip mosaic takes about 5% less CPU and wall time, and a game clip at veryfast about 3% less. Peak memory stays within 1%. It drops 11% to 35% when the CLI opens an encoder per GOP, because closed encoders give their memory back. The kernel's transparent huge pages must be set to `madvise` or `always` for the speed. |
 | On x86, rows are read back at the width they were written | A load that spans several recent stores stalls. Building the edge table in registers instead of a byte array took 19% to 29% off the intra 4x4 search. |
 | Per-class `Y264_ASM_OFF` bits | A profile in a dev_knobs build can price one kernel family without a rebuild. |
 | Tier cap at build time and run time | `-Dsimd=none` gives a truly pure-C binary. In a dev_knobs build, `Y264_SIMD_FORCE` lets one binary on one machine test every tier. |
@@ -340,6 +341,7 @@ per cycle, against 2.1 to 2.5 on the two x86 chips.
 | gcc without SLP vectorization, integer reassociation, `rep movs` copies or sibling calls | Under 1% in whole encodes, in either direction, on EPYC 9R14 and Xeon 8488C. |
 | AVX2 in place of AVX-512 across the tier | A `-Davx512=false` build took 4% to 9% more wall time at one pinned vCPU on both vendors, on riverbed and pedestrian 1080p, measured while the tier still had its own SAD batches. |
 | Building the C core for x86-64-v2 or v3 | No faster. v3 vectorizes much more of the C and still gains nothing. |
+| Huge pages for heap blocks in place of separate mappings | Blocks aligned to 2 MB were as fast, but peak memory doubled over 300 encoder opens in one process. Unaligned blocks gained 0% to 3% where separate mappings gain 3% to 5%. |
 | gcc LTO or PGO | Under 1%. |
 | clang PGO plus LTO to close the gap with arm64 | 9% to 10% faster on x86 at one thread, but 12% faster on Graviton4, so the ratio gap stays. Parity is judged with the same compiler on both. |
 
