@@ -313,7 +313,7 @@ static int run_metric2(const char *name, pixfn2 kern, y264_satd_fn cref,
 {
     int bad = 0;
     refs();
-    for (int t = 0; t < TRIALS; t++) {
+    for (int t = 0; t < TRIALS + 64; t++) {
         /* odd trials run at an odd stride */
         const int st = (t & 1) ? STRIDE - 1 : STRIDE;
         plane();
@@ -322,6 +322,13 @@ static int run_metric2(const char *name, pixfn2 kern, y264_satd_fn cref,
                       ca_fill_max(pb, st * PLANE_H); }
         if (t == 2) for (int i = 0; i < st * PLANE_H; i++) {
                         pa[i] = ca_rnd_edge(); pb[i] = ca_rnd_edge(); }
+        /* full-swing basis functions: all the energy in one coefficient */
+        if (t >= TRIALS)
+            for (int i = 0; i < st * PLANE_H; i++) {
+                int sgn = __builtin_parity(((i % st) & (t & 7)) ^ (((i / st) & (t >> 3 & 7)) << 3));
+                pa[i] = sgn ? (pixel)PIXEL_MAX : 0;
+                pb[i] = sgn ? 0 : (pixel)PIXEL_MAX;
+            }
         int r = cref(pa, st, pb, st);
         int o = kern(pa, st, pb, st);
         if (r != o) {
@@ -355,6 +362,10 @@ static int run_satd_quad(const char *name, satdx4fn kern)
         const int st = (t & 1) ? STRIDE - 1 : STRIDE;
         plane();
         if (t == 0) memcpy(pb, pa, st * PLANE_H * sizeof(pixel));
+        if (t == 1) { memset(pa, 0, st * PLANE_H * sizeof(pixel));
+                      ca_fill_max(pb, st * PLANE_H); }
+        if (t == 2 || t == 3) for (int i = 0; i < st * PLANE_H; i++) {
+                        pa[i] = ca_rnd_edge(); pb[i] = ca_rnd_edge(); }
         const pixel *r0 = pb, *r1 = pb + 1, *r2 = pb + st,
                     *r3 = pb + st + 3;
         int s[4];
@@ -585,6 +596,8 @@ static int run_intra16_satd_trio(const char *name, x3fn kern, pixfn2 satd16)
                       ca_fill_max(pb, st * PLANE_H); }
         if (t == 1) { ca_fill_max(pa, st * PLANE_H);
                       memset(pb, 0, st * PLANE_H * sizeof(pixel)); }
+        if (t == 2 || t == 3) for (int i = 0; i < st * PLANE_H; i++) {
+                        pa[i] = ca_rnd_edge(); pb[i] = ca_rnd_edge(); }
         const pixel *top = pa + 3 * st + 5, *left = pa + 9 * st + 1;
         static const int dcs[] = { 0, 1, 128, PIXEL_MAX };
         for (unsigned k = 0; k < sizeof(dcs) / sizeof(dcs[0]); k++) {

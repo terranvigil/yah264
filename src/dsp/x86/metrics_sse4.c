@@ -8,20 +8,15 @@
  * src/dsp/metrics.c -- not close, exact -- which is what lets the tier be a
  * runtime axis (Y264_SIMD_FORCE) that cannot move a byte of output.
  *
- * The shared 128-bit building blocks are in metrics_x86.h, including the two
+ * The shared 128-bit building blocks are in metrics_x86.h, including the
  * identities the SATD family rests on. What is decided HERE is the shape each
  * metric is decomposed into:
  *
- *   - every SATD in this encoder is a sum of 4x4-tile SATDs (the portable 8x8
- *     is two 8x4 halves and the 16x16 is eight of them), so one primitive over
- *     four rows of eight columns -- two tiles at a time -- serves the 4x4, the
- *     8x8, the 16x16, the batched x4 form and both fused intra costs.
- *   - SA8D, the 8x8 AC magnitude and the psy 8x8 term are the same 8x8
- *     Walsh-Hadamard under three different epilogues, so they share one.
- *   - the psy 4x4 term needs each tile's DC as a scalar for its rounded-mean
- *     correction, and that DC is already a lane of the tile's own transform:
- *     the first hadd pair leaves it in lane 0 for the left tile and lane 1 for
- *     the right, so the correction costs two extracts and no second pass.
+ *   - every SATD in this encoder is a sum of 4x4-tile SATDs, so one primitive
+ *     over four 16-byte registers serves them all: four rows of sixteen, or
+ *     eight rows of eight with rows i and i + 4 sharing register i.
+ *   - SA8D and the 8x8 AC magnitude are the same 8x8 Walsh-Hadamard, built on
+ *     the 4x4 one, so the texture kernel gets both of its terms from one pass.
  *
  * C11 intrinsics only. There is no assembly in this tree, and hygiene_check
  * refuses any inline form under this directory.
@@ -128,17 +123,40 @@ Y264_SADQUAD_8(4)
 
 /* ---- SATD ---------------------------------------------------------------- */
 
-/* Four rows of eight columns, as residual: the unit every SATD here is a sum
- * of. y264_satd_rows8 turns it into the 32 coefficient magnitudes of the two
- * 4x4 tiles it spans. */
-static inline __m128i satd_group8(const uint8_t *a, int as,
-                                  const uint8_t *b, int bs)
+/* two rows of eight */
+static inline __m128i rows8(const uint8_t *p, const uint8_t *q)
 {
-    __m128i d[4];
-    for (int i = 0; i < 4; i++)
-        d[i] = _mm_sub_epi16(_mm_cvtepu8_epi16(y264_ld64(a + i * as)),
-                             _mm_cvtepu8_epi16(y264_ld64(b + i * bs)));
-    return y264_satd_rows8(d[0], d[1], d[2], d[3]);
+    return _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(y264_ld64(p)),
+                                         (const double *)(const void *)q));
+}
+
+static inline __m128i satd_16x4(const uint8_t *a, int as,
+                                const uint8_t *b, int bs)
+{
+    __m128i s[4], r[4];
+    for (int i = 0; i < 4; i++) {
+        s[i] = y264_ld128(a + i * as);
+        r[i] = y264_ld128(b + i * bs);
+    }
+    return y264_satd_words(s, r);
+}
+
+static inline __m128i satd_8x8(const uint8_t *a, int as,
+                               const uint8_t *b, int bs)
+{
+    __m128i s[4], r[4];
+    for (int i = 0; i < 4; i++) {
+        s[i] = rows8(a + i * as, a + (i + 4) * as);
+        r[i] = rows8(b + i * bs, b + (i + 4) * bs);
+    }
+    return y264_satd_words(s, r);
+}
+
+static inline __m128i satd_16x8(const uint8_t *a, int as,
+                                const uint8_t *b, int bs)
+{
+    return y264_satd_widen(_mm_add_epi16(satd_16x4(a, as, b, bs),
+                                         satd_16x4(a + 4 * as, as, b + 4 * bs, bs)));
 }
 
 int y264_satd_4x4_sse4(const pixel *a, int as, const pixel *b, int bs)
@@ -148,134 +166,112 @@ int y264_satd_4x4_sse4(const pixel *a, int as, const pixel *b, int bs)
 
 int y264_satd_8x8_sse4(const pixel *a, int as, const pixel *b, int bs)
 {
-    return y264_hsum_epi32(_mm_add_epi32(
-        satd_group8(a, as, b, bs),
-        satd_group8(a + 4 * as, as, b + 4 * bs, bs)));
+    return y264_hsum_epi32(y264_satd_widen(satd_8x8(a, as, b, bs)));
 }
 
 int y264_satd_16x16_sse4(const pixel *a, int as, const pixel *b, int bs)
 {
-    __m128i acc = _mm_setzero_si128();
-    for (int y = 0; y < 16; y += 4)
-        for (int x = 0; x < 16; x += 8)
-            acc = _mm_add_epi32(acc, satd_group8(a + y * as + x, as,
-                                                 b + y * bs + x, bs));
-    return y264_hsum_epi32(acc);
+    return y264_hsum_epi32(_mm_add_epi32(
+        satd_16x8(a, as, b, bs), satd_16x8(a + 8 * as, as, b + 8 * bs, bs)));
 }
 
 void y264_satd_quad_8x8_sse4(const pixel *src, int ss, const pixel *r0,
                            const pixel *r1, const pixel *r2, const pixel *r3,
                            int rs, int scores[4])
 {
-    /* The source rows are widened once for all four candidates. Calling the
-     * single form four times reloads them each time: the scores are written
-     * through an int pointer the compiler must assume overlaps the source. */
+    /* the source's first stage is shared by the four candidates */
     const pixel *const r[4] = { r0, r1, r2, r3 };
-    __m128i s[8];
-    y264_load8x8(s, src, ss);
-    for (int k = 0; k < 4; k++) {
-        __m128i d[8];
-        for (int i = 0; i < 8; i++)
-            d[i] = _mm_sub_epi16(s[i],
-                                 _mm_cvtepu8_epi16(y264_ld64(r[k] + i * rs)));
-        scores[k] = y264_hsum_epi32(_mm_add_epi32(
-            y264_satd_rows8(d[0], d[1], d[2], d[3]),
-            y264_satd_rows8(d[4], d[5], d[6], d[7])));
+    const __m128i pp = _mm_set1_epi8(1), pm = _mm_set1_epi16((short)0xff01);
+    __m128i sa[4], sb[4], w[4];
+    for (int i = 0; i < 4; i++) {
+        __m128i s = rows8(src + i * ss, src + (i + 4) * ss);
+        sa[i] = _mm_maddubs_epi16(s, pp);
+        sb[i] = _mm_maddubs_epi16(s, pm);
     }
+    for (int k = 0; k < 4; k++) {
+        __m128i a[4], b[4];
+        for (int i = 0; i < 4; i++) {
+            __m128i v = rows8(r[k] + i * rs, r[k] + (i + 4) * rs);
+            a[i] = _mm_sub_epi16(sa[i], _mm_maddubs_epi16(v, pp));
+            b[i] = _mm_sub_epi16(sb[i], _mm_maddubs_epi16(v, pm));
+        }
+        w[k] = y264_satd_widen(_mm_add_epi16(y264_satd_col4(a), y264_satd_col4(b)));
+    }
+    _mm_storeu_si128((__m128i *)(void *)scores,
+                     _mm_hadd_epi32(_mm_hadd_epi32(w[0], w[1]),
+                                    _mm_hadd_epi32(w[2], w[3])));
 }
 
-/* ---- SA8D and the 8x8 AC magnitude --------------------------------------- */
+/* ---- SA8D and the psy texture terms --------------------------------------- */
 
-static int sa8d_8x8(const pixel *a, int as, const pixel *b, int bs)
+/* the two 8x8 blocks of a 16x8: left in the low two dwords */
+static inline __m128i sa8d_16x8(const uint8_t *a, int as,
+                                const uint8_t *b, int bs)
 {
-    __m128i d[8];
-    y264_load8x8_diff(d, a, as, b, bs);
-    /* Normalised as the portable kernel is, so the value compares directly
-     * against a 4x4-support SATD in the transform-size decision. */
-    return (y264_had8x8_absum(d) + 2) >> 2;
+    __m128i x[8], y[8], acc = _mm_setzero_si128();
+    for (int i = 0; i < 8; i++)
+        y264_hstage1(y264_ld128(a + i * as), y264_ld128(b + i * bs), &x[i], &y[i]);
+    for (int h = 0; h < 2; h++) {
+        const __m128i *q = h ? y : x;
+        __m128i ca[4], cb[4];
+        y264_vert4(q, ca);
+        y264_vert4(q + 4, cb);
+        for (int i = 0; i < 4; i++) {
+            ca[i] = y264_pairbfly(ca[i]);
+            cb[i] = y264_pairbfly(cb[i]);
+        }
+        acc = _mm_add_epi32(acc, y264_had8_join(ca, cb));
+    }
+    return acc;
 }
 
 int y264_sa8d_16x16_sse4(const pixel *a, int as, const pixel *b, int bs)
 {
-    return sa8d_8x8(a, as, b, bs)
-         + sa8d_8x8(a + 8, as, b + 8, bs)
-         + sa8d_8x8(a + 8 * as, as, b + 8 * bs, bs)
-         + sa8d_8x8(a + 8 * as + 8, as, b + 8 * bs + 8, bs);
+    /* Each quadrant carries the C reference's own rounding. */
+    __m128i q = _mm_hadd_epi32(sa8d_16x8(a, as, b, bs),
+                               sa8d_16x8(a + 8 * as, as, b + 8 * bs, bs));
+    return y264_hsum_epi32(_mm_srai_epi32(_mm_add_epi32(q, _mm_set1_epi32(2)), 2));
 }
 
-/* Sum of the 64 samples of an 8x8, which IS the DC coefficient of its
- * Walsh-Hadamard -- so the AC magnitude never forms the DC twice. */
-static inline int sum8x8(const uint8_t *p, int stride)
+/* Per dword tile DC: its distance from the nearest multiple of 16, minus
+ * itself (the C reference's flat-DC correction). */
+static inline __m128i tex_flatcorr(__m128i dc)
 {
-    const __m128i z = _mm_setzero_si128();
-    __m128i acc = z;
-    for (int y = 0; y < 8; y += 2)
-        acc = _mm_add_epi32(acc, _mm_sad_epu8(
-            _mm_unpacklo_epi64(y264_ld64(p + y * stride),
-                               y264_ld64(p + (y + 1) * stride)), z));
-    return y264_hsum_sad(acc);
+    __m128i flat = _mm_and_si128(_mm_add_epi32(dc, _mm_set1_epi32(8)),
+                                 _mm_set1_epi32(~15));
+    return _mm_sub_epi32(_mm_abs_epi32(_mm_sub_epi32(dc, flat)), dc);
 }
 
-/* ---- the psy texture terms ----------------------------------------------- */
-
-/* Four rows of eight, transformed as two 4x4 tiles, with each tile's DC handed
- * back: it is lane 0 (left tile) and lane 1 (right tile) of the first hadd
- * pair, before any magnitude is taken. */
-static inline __m128i tex_group8(const uint8_t *p, int stride, int dc[2])
-{
-    __m128i d[4];
-    for (int i = 0; i < 4; i++)
-        d[i] = _mm_cvtepu8_epi16(y264_ld64(p + i * stride));
-    {
-        __m128i t0 = _mm_add_epi16(d[0], d[1]), t1 = _mm_sub_epi16(d[0], d[1]);
-        __m128i t2 = _mm_add_epi16(d[2], d[3]), t3 = _mm_sub_epi16(d[2], d[3]);
-        __m128i o0 = _mm_add_epi16(t0, t2), o2 = _mm_sub_epi16(t0, t2);
-        __m128i o1 = _mm_add_epi16(t1, t3), o3 = _mm_sub_epi16(t1, t3);
-        __m128i h01 = _mm_hadd_epi16(o0, o1), g01 = _mm_hsub_epi16(o0, o1);
-        __m128i h23 = _mm_hadd_epi16(o2, o3), g23 = _mm_hsub_epi16(o2, o3);
-        __m128i c0 = _mm_hadd_epi16(h01, g01);
-        __m128i a = _mm_abs_epi16(c0);
-        __m128i b = _mm_abs_epi16(_mm_hsub_epi16(h01, g01));
-        __m128i c = _mm_abs_epi16(_mm_hadd_epi16(h23, g23));
-        __m128i e = _mm_abs_epi16(_mm_hsub_epi16(h23, g23));
-        __m128i s = _mm_add_epi16(_mm_add_epi16(a, b), _mm_add_epi16(c, e));
-        dc[0] = (int16_t)_mm_extract_epi16(c0, 0);
-        dc[1] = (int16_t)_mm_extract_epi16(c0, 1);
-        return _mm_madd_epi16(s, _mm_set1_epi16(1));
-    }
-}
-
-/* Each 4x4 tile scored against a flat block of its own rounded mean.
- * Subtracting a constant moves only the DC, so the tile's own magnitude sum
- * minus its DC plus the DC's distance from that flat value is the whole
- * answer -- and the tile's DC is its sample sum. */
-static inline long tex_correction(int dc)
-{
-    int flat = 16 * ((dc + 8) >> 4);
-    return (long)(dc < flat ? flat - dc : dc - flat) - (long)dc;
-}
-
+/* The AVX2 kernel's pass over eight rows at a time; the 8x8 term's DCs are the
+ * tile DCs summed. */
 void y264_texture_ac48_16x16_sse4(const pixel *p, int stride, long out[2])
 {
-    __m128i a4 = _mm_setzero_si128();
-    long corr = 0, e8 = 0;
-    /* Both terms walk the same quadrant: its eight rows feed the 8x8 transform
-     * for the SA8D-support term, and the four 4x4 tiles inside it feed the
-     * other, so the samples are loaded once for both. */
-    for (int qy = 0; qy < 16; qy += 8)
-        for (int qx = 0; qx < 16; qx += 8) {
-            const uint8_t *q = p + qy * stride + qx;
-            __m128i d[8];
-            y264_load8x8(d, q, stride);
-            e8 += (long)y264_had8x8_absum(d) - (long)sum8x8(q, stride);
-            for (int i = 0; i < 8; i += 4) {
-                int dc[2];
-                a4 = _mm_add_epi32(a4, tex_group8(q + i * stride, stride, dc));
-                corr += tex_correction(dc[0]) + tex_correction(dc[1]);
+    const __m128i one = _mm_set1_epi16(1);
+    __m128i a4 = _mm_setzero_si128(), a8 = a4;
+    for (int y = 0; y < 16; y += 8, p += 8 * stride)
+        for (int h = 0; h < 2; h++) {
+            const __m128i w = h ? _mm_set1_epi16((short)0xff01) : _mm_set1_epi8(1);
+            __m128i r[8], ca[4], cb[4], m = _mm_setzero_si128();
+            for (int i = 0; i < 8; i++)
+                r[i] = _mm_maddubs_epi16(y264_ld128(p + i * stride), w);
+            y264_vert4(r, ca);
+            y264_vert4(r + 4, cb);
+            if (!h) {
+                __m128i da = _mm_madd_epi16(ca[0], one), db = _mm_madd_epi16(cb[0], one);
+                a4 = _mm_add_epi32(a4, _mm_add_epi32(tex_flatcorr(da), tex_flatcorr(db)));
+                a8 = _mm_sub_epi32(a8, _mm_add_epi32(da, db));
             }
+            for (int i = 0; i < 4; i++) {
+                ca[i] = y264_pairbfly(ca[i]);
+                cb[i] = y264_pairbfly(cb[i]);
+                m = _mm_add_epi16(m, _mm_add_epi16(_mm_abs_epi16(ca[i]),
+                                                   _mm_abs_epi16(cb[i])));
+            }
+            a4 = _mm_add_epi32(a4, _mm_madd_epi16(m, one));
+            a8 = _mm_add_epi32(a8, y264_had8_join(ca, cb));
         }
-    out[0] = (long)y264_hsum_epi32(a4) + corr;
-    out[1] = e8;
+    out[0] = (long)y264_hsum_epi32(a4);
+    out[1] = (long)y264_hsum_epi32(a8);
 }
 
 /* ---- variance ------------------------------------------------------------ */
@@ -313,41 +309,49 @@ void y264_intra4_mode_search_sse4(const pixel *src, int ss, const pixel *rec, in
     }
 }
 
-/* All three I16x16 predictions are broadcasts -- V repeats the top row, H
- * repeats one left sample across a row, DC is a single value -- so none of them
- * reaches memory: one pass of source loads forms all three residuals in
- * registers and the three SATDs share the loop. */
+/* The transform is linear, so the source is transformed once and each
+ * prediction is taken off in the transform domain, where a broadcast has few
+ * coefficients: V only the zero vertical frequency, H only the zero horizontal
+ * one, DC only their crossing. The other coefficients are shared. */
 void y264_intra16_satd_trio_sse4(const pixel *src, int ss, const pixel *top,
                                    const pixel *left, int dc, int costs[3])
 {
-    const __m128i z = _mm_setzero_si128();
-    __m128i vt = y264_ld128(top);
-    __m128i tl = _mm_unpacklo_epi8(vt, z), th = _mm_unpackhi_epi8(vt, z);
-    __m128i vd = _mm_set1_epi16((short)dc);
-    __m128i av = z, ah = z, ad = z;
+    const __m128i pp = _mm_set1_epi8(1), pm = _mm_set1_epi16((short)0xff01);
+    const __m128i vt = y264_ld128(top), vd = _mm_set1_epi16((short)(8 * dc));
+    const __m128i ta = _mm_slli_epi16(_mm_maddubs_epi16(vt, pp), 2);
+    const __m128i tb = _mm_slli_epi16(_mm_maddubs_epi16(vt, pm), 2);
+    __m128i av = _mm_setzero_si128(), ah = av, ad = av;
 
     for (int y = 0; y < 16; y += 4) {
-        __m128i sl[4], sh[4], hb[4];
+        __m128i a[4], b[4], l[4], ma, mb, b0, v, h, d;
+        /* twice each left sample, everywhere */
+        __m128i lw = _mm_cvtepu8_epi16(y264_ld32(left + y));
+        lw = _mm_add_epi16(lw, lw);
         for (int i = 0; i < 4; i++) {
             __m128i s = y264_ld128(src + (y + i) * ss);
-            sl[i] = _mm_unpacklo_epi8(s, z);
-            sh[i] = _mm_unpackhi_epi8(s, z);
-            hb[i] = _mm_set1_epi16((short)left[y + i]);
+            a[i] = _mm_maddubs_epi16(s, pp);
+            b[i] = _mm_maddubs_epi16(s, pm);
+            l[i] = _mm_shuffle_epi8(lw, _mm_set1_epi16((short)(0x0100 + 0x0202 * i)));
         }
-#define Y264_X3(acc, p0, p1, p2, p3, q0, q1, q2, q3)                           \
-        acc = _mm_add_epi32(acc,                                               \
-            _mm_add_epi32(y264_satd_rows8(_mm_sub_epi16(sl[0], p0),            \
-                                          _mm_sub_epi16(sl[1], p1),            \
-                                          _mm_sub_epi16(sl[2], p2),            \
-                                          _mm_sub_epi16(sl[3], p3)),           \
-                          y264_satd_rows8(_mm_sub_epi16(sh[0], q0),            \
-                                          _mm_sub_epi16(sh[1], q1),            \
-                                          _mm_sub_epi16(sh[2], q2),            \
-                                          _mm_sub_epi16(sh[3], q3))))
-        Y264_X3(av, tl, tl, tl, tl, th, th, th, th);
-        Y264_X3(ah, hb[0], hb[1], hb[2], hb[3], hb[0], hb[1], hb[2], hb[3]);
-        Y264_X3(ad, vd, vd, vd, vd, vd, vd, vd, vd);
-#undef Y264_X3
+        y264_vert4(a, a);
+        y264_vert4(b, b);
+        y264_vert4(l, l);
+        ma = _mm_add_epi16(_mm_add_epi16(y264_pairmax(a[1]), y264_pairmax(a[2])),
+                           y264_pairmax(a[3]));
+        mb = _mm_add_epi16(_mm_add_epi16(y264_pairmax(b[1]), y264_pairmax(b[2])),
+                           y264_pairmax(b[3]));
+        b0 = y264_pairmax(b[0]);
+        v = _mm_add_epi16(_mm_add_epi16(ma, mb),
+                          _mm_add_epi16(y264_pairmax(_mm_sub_epi16(a[0], ta)),
+                                        y264_pairmax(_mm_sub_epi16(b[0], tb))));
+        d = _mm_add_epi16(_mm_add_epi16(ma, mb),
+                          _mm_add_epi16(y264_pairmax(_mm_sub_epi16(a[0], vd)), b0));
+        h = _mm_add_epi16(mb, b0);
+        for (int i = 0; i < 4; i++)
+            h = _mm_add_epi16(h, y264_pairmax(_mm_sub_epi16(a[i], l[i])));
+        av = _mm_add_epi32(av, y264_satd_widen(v));
+        ah = _mm_add_epi32(ah, y264_satd_widen(h));
+        ad = _mm_add_epi32(ad, y264_satd_widen(d));
     }
     costs[0] = y264_hsum_epi32(av);
     costs[1] = y264_hsum_epi32(ah);
@@ -517,64 +521,81 @@ Y264_SADMULTIN_8(16)
 Y264_SADMULTIN_8(8)
 Y264_SADMULTIN_8(4)
 
-/* ---- SATD by partition shape ---------------------------------------------
- *
- * The two rectangular partitions in one call each. A SATD of any shape here
- * is the sum of its 4x4 tiles, so these are four passes of the same
- * four-rows-by-eight-columns unit the square forms use. */
+/* ---- SATD by partition shape --------------------------------------------- */
+
 int y264_satd_16x8_sse4(const pixel *a, int as, const pixel *b, int bs)
 {
-    __m128i acc = _mm_setzero_si128();
-    for (int y = 0; y < 8; y += 4)
-        for (int x = 0; x < 16; x += 8)
-            acc = _mm_add_epi32(acc, satd_group8(a + y * as + x, as,
-                                                 b + y * bs + x, bs));
-    return y264_hsum_epi32(acc);
+    return y264_hsum_epi32(satd_16x8(a, as, b, bs));
 }
 
 int y264_satd_8x16_sse4(const pixel *a, int as, const pixel *b, int bs)
 {
-    __m128i acc = _mm_setzero_si128();
-    for (int y = 0; y < 16; y += 4)
-        acc = _mm_add_epi32(acc, satd_group8(a + y * as, as, b + y * bs, bs));
-    return y264_hsum_epi32(acc);
+    return y264_hsum_epi32(y264_satd_widen(_mm_add_epi16(
+        satd_8x8(a, as, b, bs), satd_8x8(a + 8 * as, as, b + 8 * bs, bs))));
 }
 
 /* ---- SATD against the rounded average of two blocks ----------------------
  *
  * A quarter-pel sample is (p + q + 1) >> 1 of its two nearest half-pel or
- * whole samples, and PAVGB is that expression exactly. So the candidate never
- * has to be stored: the average is formed in the register, widened, and
- * subtracted from the source on the way into the same four-row unit every
- * SATD here is built from. p and q share one stride. */
-static inline __m128i satd_avg_group8(const uint8_t *src, int ss,
-                                      const uint8_t *p, const uint8_t *q,
-                                      int ps)
+ * whole samples, and PAVGB is that expression exactly, so the candidate is
+ * formed in the register and never stored. p and q share one stride. */
+static inline __m128i satd_avg_16x4(const uint8_t *src, int ss, const uint8_t *p,
+                                    const uint8_t *q, int ps)
 {
-    __m128i d[4];
-    for (int i = 0; i < 4; i++)
-        d[i] = _mm_sub_epi16(
-            _mm_cvtepu8_epi16(y264_ld64(src + i * ss)),
-            _mm_cvtepu8_epi16(_mm_avg_epu8(y264_ld64(p + i * ps),
-                                           y264_ld64(q + i * ps))));
-    return y264_satd_rows8(d[0], d[1], d[2], d[3]);
+    __m128i s[4], r[4];
+    for (int i = 0; i < 4; i++) {
+        s[i] = y264_ld128(src + i * ss);
+        r[i] = _mm_avg_epu8(y264_ld128(p + i * ps), y264_ld128(q + i * ps));
+    }
+    return y264_satd_words(s, r);
 }
 
-#define Y264_SATD_AVG(w, h)                                                    \
-int y264_satd_avg_##w##x##h##_sse4(const pixel *src, int ss, const pixel *p,   \
-                                   const pixel *q, int ps)                     \
-{                                                                              \
-    __m128i acc = _mm_setzero_si128();                                         \
-    for (int y = 0; y < (h); y += 4)                                           \
-        for (int x = 0; x < (w); x += 8)                                       \
-            acc = _mm_add_epi32(acc, satd_avg_group8(src + y * ss + x, ss,     \
-                                                     p + y * ps + x,           \
-                                                     q + y * ps + x, ps));     \
-    return y264_hsum_epi32(acc);                                               \
+static inline __m128i satd_avg_8x8(const uint8_t *src, int ss, const uint8_t *p,
+                                   const uint8_t *q, int ps)
+{
+    __m128i s[4], r[4];
+    for (int i = 0; i < 4; i++) {
+        s[i] = rows8(src + i * ss, src + (i + 4) * ss);
+        r[i] = _mm_avg_epu8(rows8(p + i * ps, p + (i + 4) * ps),
+                            rows8(q + i * ps, q + (i + 4) * ps));
+    }
+    return y264_satd_words(s, r);
 }
-Y264_SATD_AVG(16, 16)
-Y264_SATD_AVG(16, 8)
-Y264_SATD_AVG(8, 16)
-Y264_SATD_AVG(8, 8)
+
+static inline __m128i satd_avg_16x8(const uint8_t *src, int ss, const uint8_t *p,
+                                    const uint8_t *q, int ps)
+{
+    return y264_satd_widen(_mm_add_epi16(
+        satd_avg_16x4(src, ss, p, q, ps),
+        satd_avg_16x4(src + 4 * ss, ss, p + 4 * ps, q + 4 * ps, ps)));
+}
+
+int y264_satd_avg_16x16_sse4(const pixel *src, int ss, const pixel *p,
+                             const pixel *q, int ps)
+{
+    return y264_hsum_epi32(_mm_add_epi32(
+        satd_avg_16x8(src, ss, p, q, ps),
+        satd_avg_16x8(src + 8 * ss, ss, p + 8 * ps, q + 8 * ps, ps)));
+}
+
+int y264_satd_avg_16x8_sse4(const pixel *src, int ss, const pixel *p,
+                            const pixel *q, int ps)
+{
+    return y264_hsum_epi32(satd_avg_16x8(src, ss, p, q, ps));
+}
+
+int y264_satd_avg_8x16_sse4(const pixel *src, int ss, const pixel *p,
+                            const pixel *q, int ps)
+{
+    return y264_hsum_epi32(y264_satd_widen(_mm_add_epi16(
+        satd_avg_8x8(src, ss, p, q, ps),
+        satd_avg_8x8(src + 8 * ss, ss, p + 8 * ps, q + 8 * ps, ps))));
+}
+
+int y264_satd_avg_8x8_sse4(const pixel *src, int ss, const pixel *p,
+                           const pixel *q, int ps)
+{
+    return y264_hsum_epi32(y264_satd_widen(satd_avg_8x8(src, ss, p, q, ps)));
+}
 
 #endif /* Y264_HAVE_SSE4 */
