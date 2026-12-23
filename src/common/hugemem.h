@@ -18,7 +18,13 @@
 #define Y264_HUGE_ASAN 1
 #endif
 #endif
-#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(Y264_HUGE_ASAN)
+#if defined(__SANITIZE_ADDRESS__) && !defined(Y264_HUGE_ASAN)
+#define Y264_HUGE_ASAN 1
+#endif
+#ifdef Y264_HUGE_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+#if defined(__linux__) && !defined(Y264_HUGE_ASAN)
 #define Y264_HUGE_MMAP 1
 #include <sys/mman.h>
 #include <unistd.h>
@@ -65,6 +71,27 @@ static inline void y264_huge_free(void *buf)
     }
 #endif
     free(hdr);
+}
+
+/* The room an array takes in a shared block: 64-byte aligned, and address
+ * sanitizer builds add a gap that reports an overrun. */
+static inline size_t y264_huge_part(size_t bytes)
+{
+#ifdef Y264_HUGE_ASAN
+    bytes += 64;
+#endif
+    return (bytes + 63) & ~(size_t)63;
+}
+
+/* an array of `bytes` at *at, which moves past it */
+static inline void *y264_huge_carve(uint8_t **at, size_t bytes)
+{
+    uint8_t *p = *at;
+    *at += y264_huge_part(bytes);
+#ifdef Y264_HUGE_ASAN
+    ASAN_POISON_MEMORY_REGION(p + bytes, (size_t)(*at - p) - bytes);
+#endif
+    return p;
 }
 
 #endif
