@@ -14,6 +14,7 @@ With --dev-knobs (a build that reads them) it also reports how many anchors took
 the mb-tree computed ahead, and a case where none did fails. There
 Y264_PSY_FLAT_LOG=1 makes each slice count its flat blocks itself instead of
 taking the lookahead's count, and that must not move the stream either.
+One encoder at a bitrate must also flush to the same bytes, wherever the clip ends.
 """
 import os, random, re, shlex, subprocess, sys, tempfile
 
@@ -32,6 +33,9 @@ CASES = [
     ("--preset fast --crf 26 --open-gop --keyint 30", 0),
     ("--preset superfast --crf 26", 0),
 ]
+
+FLUSH = "--preset veryfast --bitrate 150 --rc-lookahead 20 --threads 3"
+FLUSH_FRAMES = range(26, 44)
 
 
 def clip(path):
@@ -85,6 +89,26 @@ def main():
                 print("%s %s, %d threads%s%s" % ("ok  " if ok else "FAIL", flags, threads,
                       "" if same else ": the lead moved the stream" if out[0] != out[2] else ": the flat count moved it",
                       ", %d mb-trees ahead" % took if knobs else ""))
+        one = os.path.join(d, "one")
+        with open(one, "w") as f:       # a control file keeps the CLI to one encoder
+            f.write("#livectl 1\n")
+        moved = []
+        for n in FLUSH_FRAMES:
+            out = []
+            for lead in (["--sync-lookahead", "0"], []):
+                o = os.path.join(d, "o.264")
+                p = subprocess.run([*WRAP, cli, "--input-y4m", src, *FLUSH.split(), *lead, "--frames", str(n),
+                                    "--control", one, "--no-progress", "-o", o], capture_output=True, text=True)
+                if p.returncode:
+                    print("FAIL %s: exit %d\n%s" % (FLUSH, p.returncode, p.stderr[-400:]))
+                    return 1
+                with open(o, "rb") as f:
+                    out.append(f.read())
+            if out[0] != out[1]:
+                moved.append(n)
+        bad += bool(moved)
+        print("%s %s, one encoder%s" % ("FAIL" if moved else "ok  ", FLUSH,
+              ": the lead moved the stream at %s frames" % moved if moved else ""))
     print("%d bad" % bad)
     return 1 if bad else 0
 
