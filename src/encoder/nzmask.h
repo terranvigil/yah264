@@ -49,6 +49,18 @@ static inline uint32_t y264_nzmask8(const dctcoef *p)
 #endif
 }
 
+/* p[0] = 0 as a write of eight coefficients: after a narrow one the next wide
+ * load of the row stalls */
+static inline void y264_clear_dc(dctcoef *p)
+{
+#if defined(Y264_NZMASK_SSE2) && Y264_BIT_DEPTH <= 8
+    __m128i v = _mm_loadu_si128((const __m128i *)p);
+    _mm_storeu_si128((__m128i *)p, _mm_insert_epi16(v, 0, 0));
+#else
+    p[0] = 0;
+#endif
+}
+
 /* coefficients p[0..n-1], n <= 16; reads nothing past p[n-1] */
 static inline uint32_t y264_nzmask_n(const dctcoef *p, int n)
 {
