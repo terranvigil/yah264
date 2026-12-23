@@ -263,17 +263,17 @@ static inline __m128i y264_avg_trunc(__m128i a, __m128i b)
 static inline void y264_i4_edge_tab(__m128i t[4], const uint8_t *rec, int rs,
                                     int ht, int hl, int htl, int htr)
 {
-    uint8_t e[24], top[8], left[4];
-    int tl = 0, st = 0, sl = 0, dc;
+    int l[4] = { 0, 0, 0, 0 }, tl = 0, st = 0, sl = 0, dc;
+    __m128i t8 = _mm_setzero_si128(), lo, e0, e1, e2;
 
-    for (int i = 0; i < 4; i++) {
-        top[i]  = ht ? rec[-rs + i] : 0;
-        left[i] = hl ? rec[i * rs - 1] : 0;
-        st += top[i];
-        sl += left[i];
+    if (ht) {
+        for (int i = 0; i < 4; i++)
+            st += rec[-rs + i];
+        t8 = htr ? y264_ld64(rec - rs) : y264_ld32(rec - rs);
     }
-    for (int i = 4; i < 8; i++)
-        top[i] = htr ? rec[-rs + i] : top[3];
+    if (hl)
+        for (int i = 0; i < 4; i++)
+            sl += l[i] = rec[i * rs - 1];
     if (htl)
         tl = rec[-rs - 1];
 
@@ -282,21 +282,21 @@ static inline void y264_i4_edge_tab(__m128i t[4], const uint8_t *rec, int rs,
     else if (hl)    dc = (sl + 2) >> 2;
     else            dc = 1 << (Y264_BIT_DEPTH - 1);
 
-    e[0] = left[3]; e[1] = left[3]; e[2] = left[2];
-    e[3] = left[1]; e[4] = left[0]; e[5] = (uint8_t)tl;
-    for (int i = 0; i < 8; i++)
-        e[6 + i] = top[i];
-    for (int i = 14; i < 24; i++)
-        e[i] = top[7];
-
-    {
-        __m128i e0 = y264_ld128(e), e1 = y264_ld128(e + 1), e2 = y264_ld128(e + 2);
-        /* (a + 2b + c + 2) >> 2 == (((a + c) >> 1) + b + 1) >> 1 */
-        t[0] = _mm_avg_epu8(y264_avg_trunc(e0, e2), e1);
-        t[1] = _mm_avg_epu8(e0, e1);
-        t[2] = e0;
-        t[3] = _mm_set1_epi8((char)dc);
-    }
+    /* E and its two shifts, in registers: from a byte array each load would
+     * stall on the stores */
+    t8 = _mm_shuffle_epi8(t8, htr
+        ? _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7)
+        : _mm_setr_epi8(0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3));
+    lo = _mm_cvtsi64_si128((int64_t)l[3] | (int64_t)l[3] << 8 | (int64_t)l[2] << 16 |
+                           (int64_t)l[1] << 24 | (int64_t)l[0] << 32 | (int64_t)tl << 40);
+    e0 = _mm_or_si128(lo, _mm_slli_si128(t8, 6));
+    e1 = _mm_or_si128(_mm_srli_si128(lo, 1), _mm_slli_si128(t8, 5));
+    e2 = _mm_or_si128(_mm_srli_si128(lo, 2), _mm_slli_si128(t8, 4));
+    /* (a + 2b + c + 2) >> 2 == (((a + c) >> 1) + b + 1) >> 1 */
+    t[0] = _mm_avg_epu8(y264_avg_trunc(e0, e2), e1);
+    t[1] = _mm_avg_epu8(e0, e1);
+    t[2] = e0;
+    t[3] = _mm_set1_epi8((char)dc);
 }
 
 #endif /* YAH264_DSP_X86_PIXEL_X86_H */

@@ -565,6 +565,19 @@ static int run_intra4_mode_search(const char *name, i4x9fn kern, pixfn2 satd4)
                             }
                     }
     }
+    /* a top row alone, with and without its top right */
+    for (int htr = 0; htr <= 1 && !bad; htr++)
+        for (int tail = 0; tail <= 1; tail++) {
+            ca_pg g;
+            const int w = htr ? 8 : 4;
+            pixel *top = ca_pg_alloc(&g, w * sizeof(pixel), tail);
+            int c9[9];
+            ca_pg_fill_pix(&g, w);
+            ca_pg_arm(name);
+            kern(pb, STRIDE, top + STRIDE, STRIDE, 1, 0, 0, htr, c9);
+            ca_pg_disarm();
+            ca_pg_free(&g);
+        }
     if (ca_bench) {
         const pixel *rc = pa + PORG;
         int c9[9];
