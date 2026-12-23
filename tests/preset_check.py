@@ -29,7 +29,16 @@ On synthetic clips, no corpus and no ffmpeg needed:
   graphics;
 - the lookahead at --subme 4 and below keeps the B frames of a wide or dim pan,
   tracks fine texture and reads fewer quarter-pel blocks;
-- the skip screen changes nothing (--dev-knobs, a build that reads Y264_*).
+- subme 1 ignores --psy-rd, runs --direct auto as spatial, codes the same
+  stream in C and in every SIMD tier, in 8 and 10 bits, whether or not the
+  reconstruction is read and whatever the heap held, and refuses another
+  subme's saved scan;
+- subme 1 keeps sharp scrolling text as clean as the 4x4 transform does and
+  flat areas uncovered in a B frame clean, spends bits on faint text at the top
+  QPs like veryfast, codes P intra under 14/16 of the inter SATD and still
+  follows pans, fine texture and tiles that part;
+- the skip and chroma screens change nothing (--dev-knobs, a build that reads
+  Y264_*).
 """
 import json, math, os, random, re, shlex, subprocess, sys, tempfile
 
@@ -64,12 +73,13 @@ def grain(path, amps):
             f.write(b"FRAME\n" + (ramp + int.from_bytes(noise, "little")).to_bytes(W * H, "little") + chroma)
 
 
-def write(path, lumas):
-    chroma = bytes([128]) * (W * H // 2)
+def write(path, lumas, depth=8, chroma=None):
+    widen = lambda p: p if depth == 8 else b"".join(v.to_bytes(2, "little") for v in (x << depth - 8 for x in p))
+    grey = widen(bytes([128]) * (W * H // 2))
     with open(path, "wb") as f:
-        f.write(b"YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n" % (W, H))
-        for y in lumas:
-            f.write(b"FRAME\n" + y + chroma)
+        f.write(b"YUV4MPEG2 W%d H%d F25:1 Ip A1:1 %s\n" % (W, H, b"C420jpeg" if depth == 8 else b"C420p10"))
+        for k, y in enumerate(lumas):
+            f.write(b"FRAME\n" + widen(y) + (widen(chroma[k]) if chroma else grey))
 
 
 def lumas(path):
@@ -113,8 +123,8 @@ GLYPHS = ("0E11111F111111 1E11111E11111E 0E11101010110E 1F10101E10101F 1111111F1
           "0E04040404040E 1010101010101F 0E11111111110E 1F040404040404 11191515131111")
 
 
-def text(fg, bg, n):
-    """n frames of soft 5x7 text at twice its size, scrolling up 2 px a frame"""
+def text(fg, bg, n, soft=True):
+    """n frames of 5x7 text at twice its size, scrolling up 2 px a frame"""
     rng = random.Random(3)
     font = [bytes.fromhex(g) for g in GLYPHS.split()]
     page = [[bg] * W for _ in range(H + 2 * n + 20)]
@@ -127,6 +137,8 @@ def text(fg, bg, n):
                 for x in range(10):
                     if g[y // 2] >> (4 - x // 2) & 1:
                         page[y0 + y][x0 + x] = fg
+    if not soft:
+        return [b"".join(map(bytes, page[2 * k:2 * k + H])) for k in range(n)]
     page = [bytes((2 * r[x] + r[x - 1] + r[(x + 1) % W]) >> 2 for x in range(W)) for r in page]
     return [b"".join(page[2 * k:2 * k + H]) for k in range(n)]
 
@@ -146,9 +158,9 @@ def cpu(enc, src, *args):
     return best
 
 
-def encode(enc, src, *args):
+def encode(enc, src, *args, env=None):
     r = subprocess.run([*WRAP, enc, "--input-y4m", src, "--threads", "1", *args, "-o", "-"],
-                       capture_output=True, check=True)
+                       capture_output=True, check=True, env=dict(os.environ, **env or {}))
     m = re.search(rb"mbtree=(\d)", r.stdout)
     return r.stdout, int(m[1]) if m else None
 
@@ -289,8 +301,150 @@ def no_rdoq(enc, d, check, dev_knobs):
             runs = {m: subprocess.run([*WRAP, enc, "--input-y4m", src, "--threads", "1", *vf, "--crf", crf, "-o", "-"],
                                       env=dict(os.environ, Y264_BSKIP_SCREEN=m), capture_output=True, check=True)
                     for m in "012"}
-            check(runs["0"].stdout == runs["1"].stdout == runs["2"].stdout, f"the skip screen changes nothing at --crf {crf}")
+            check(runs["0"].stdout == runs["1"].stdout == runs["2"].stdout, f"the skip screens change nothing at --crf {crf}")
             check(b"BSKIP_SCREEN: probes=" in runs["2"].stderr, "and its cross-check ran")
+
+
+def subme1(enc, d, check, dev_knobs):
+    src, rec, stats = (os.path.join(d, n) for n in ("s1.y4m", "rec.y4m", "s1.json"))
+    sf, vf = ("--preset", "superfast"), ("--preset", "veryfast")
+
+    def frames(*args):
+        out = encode(enc, src, *args, "--frame-stats", stats, "--dump-recon", rec)[0]
+        return sorted(map(json.loads, open(stats)), key=lambda r: r["frame"]), lumas(rec), len(out)
+
+    # the options it settles
+    page = [bytes(a + b - 90 for a, b in zip(*r)) for r in zip(blobs(4, W + 120, 16, 24), blobs(9, W + 120, 3, 24))]
+    swing = [b"".join(r[x:x + W] for r in page) for x in (int(60 + 40 * math.sin(k / 5)) for k in range(24))]
+    write(src, swing)
+    out = lambda *args: encode(enc, src, *args)[0]
+    psy = lambda *args: re.sub(rb"psy[-_a-z]*=[\d.:]+", b"", out(*args))
+    for args, same in (sf, True), (vf, False):
+        check((psy(*args, "--psy-rd", "1") == psy(*args, "--psy-rd", "2")) == same, f"--psy-rd at {args[1]}: ignored {same}")
+    check(out(*sf) == out(*sf, "--dump-recon", rec), "the stream doesn't depend on a reader of the reconstruction")
+    direct = lambda mode: re.sub(rb"direct=\w+", b"", out(*sf, "--direct", mode))
+    check(direct("auto") == direct("spatial") != direct("temporal"), "--direct auto at superfast is spatial")
+
+    # one stream from C and every tier; a tier this machine lacks runs the next one down
+    for depth in 8, 10:
+        write(src, swing[:12] + text(200, 32, 6), depth)
+        for preset in "superfast", "ultrafast":
+            args = "--preset", preset, "--bframes", "3"
+            want = out(*args, "--no-asm")
+            check(want == out(*args), f"{preset}, {depth}-bit: C and SIMD code the same stream")
+            for tier in ("none", "sse4", "avx2", "neon") if dev_knobs else ():
+                check(want == encode(enc, src, *args, env={"Y264_SIMD_FORCE": tier})[0], f"{preset}, {depth}-bit: and {tier}")
+    if dev_knobs:
+        # chroma that differs from its prediction by a level or so
+        tint = [bytes(118 + (v * (7 + k % 3) >> 5) for v in f[:W * H // 2]) for k, f in enumerate(swing)]
+        write(src, swing[:12] + text(120, 32, 12), chroma=tint)
+        for crf in "24", "34":
+            runs = [encode(enc, src, *sf, "--crf", crf, env={"Y264_BSKIP_SCREEN": m})[0] for m in "012"]
+            check(runs[0] == runs[1] == runs[2], f"nor do they at superfast, --crf {crf}")
+
+    # a brighter frame of other content, the fade test's worst match, over
+    # whatever the heap held (glibc fills it with MALLOC_PERTURB_)
+    lit = bytes(min(255, 16 + (v - 16) * 3 // 2) if v > 16 else v for v in range(256))
+    clip = pan(blobs(4, W + 80, 16, 60), 2, 14)
+    clip[5] = pan(blobs(9, W + 80, 5, 60), 3, 6)[5].translate(lit)
+    write(src, clip)
+    for preset in "superfast", "ultrafast":
+        a, b = (encode(enc, src, "--preset", preset, "--weightp", "1", "--crf", "26", "--bframes", "0", env={"MALLOC_PERTURB_": v})[0]
+                for v in ("85", "170"))
+        check(a == b, f"a flash at {preset} doesn't depend on the heap")
+
+    # a saved scan names the blocks it read
+    scan = os.path.join(d, "s1.scan")
+    write(src, swing)
+    cut = "--cut-split", "--threads", "2"
+    encode(enc, src, "--preset", "medium", *cut, "--scan-out", scan)
+    r = subprocess.run([*WRAP, enc, "--input-y4m", src, *sf, *cut, "--scan-in", scan, "-o", os.devnull], capture_output=True)
+    check(r.returncode != 0 and b"--scan-in" in r.stderr, "superfast refuses medium's scan")
+    check(out(*sf, *cut, "--scan-out", scan) == out(*sf, *cut, "--scan-in", scan), "and takes its own")
+
+    # ringing round sharp glyphs: bytes times error, against the 4x4 transform alone
+    for fg, bg in (20, 235), (210, 32):
+        clip = text(fg, bg, 24, soft=False)
+        write(src, clip)
+        for crf in "23", "28":
+            cost = [size * sum(10 ** (-psnr(x, y) / 10) for x, y in zip(clip, o)) / len(clip) * 255 ** 2
+                    for _, o, size in (frames(*sf, "--crf", crf, *a) for a in ((), ("--no-transform-8x8",)))]
+            check(cost[0] < 1.25 * cost[1], f"sharp text, {fg} on {bg}, at --crf {crf}: bytes times MSE "
+                  f"{cost[0]:.0f}, {cost[1]:.0f} without the 8x8 transform")
+
+    # 32x32 tiles that turn flat or textured at random: a B frame's flat ones are in neither reference
+    sq = [(v - 225) ** 2 for v in range(256)]
+    rng = random.Random(2)
+    maps = [[[rng.random() < .5 for _ in range(W // 32)] for _ in range(H // 32)] for _ in range(16)]
+    for mid, amp, qp, mean, over in (60, 40, "30", .3, 3), (60, 40, "34", .3, 3), (180, 40, "30", .18, 1), (225, 24, "34", 5.4, 25):
+        rng = random.Random(2)
+        tex = [bytes(min(255, rng.randrange(mid - amp, mid + amp + 1)) for _ in range(W + 64)) for _ in range(H)]
+        write(src, [b"".join(bytes([225]) * 32 if m[y // 32][x] else tex[y][32 * x + 3 * k % 60:][:32]
+                             for y in range(H) for x in range(W // 32)) for k, m in enumerate(maps)])
+        recs, o, _ = frames(*sf, "--b-adapt", "0", "--no-scenecut", "--qp", qp)
+        err = [sum(sq[v] for y in range(32 * r, 32 * r + 32) for v in o[f["frame"]][y * W + 32 * x:y * W + 32 * x + 32]) / 1024
+               for f in recs if f["type"] in "Bb" for r in range(H // 32) for x in range(W // 32) if maps[f["frame"]][r][x]]
+        check(sum(err) < mean * len(err) and sum(e > 15 for e in err) < over, f"flat tiles by {mid} +-{amp}, B frames at --qp {qp}: "
+              f"MSE {sum(err) / len(err):.2f}, worst {max(err):.0f}, {sum(e > 15 for e in err)} of {len(err)} over 15")
+
+    # a coded macroblock per refused skip may not swell the top QPs
+    write(src, text(90, 32, 60))
+    for qp in "44", "51":
+        one, two = (len(out(*a, "--qp", qp)) for a in (sf, vf))
+        check(one < 1.2 * two, f"faint scrolling text at --qp {qp}: {one} bytes, {two} at veryfast")
+
+    # P intra once SATD puts it under 14/16 of inter, and not before
+    rng = random.Random(7)
+    noise = [rng.random() * 2 - 1 for _ in range(256)]
+    stripe = [[135 - abs((x + y) % 16 * 11.25 - 90) for x in range(16)] for y in range(16)]
+    size = []
+    for amp in 47, 50:
+        noisy, clean = ([bytes(max(0, min(255, int(stripe[y][x] + a * noise[y * 16 + x]))) for x in range(16)) * (W // 16)
+                         for y in range(16)] for a in (amp, 0))
+        write(src, [b"".join(noisy) * (H // 16), b"".join(clean) * (H // 16)])
+        size.append(frames(*sf, "--bframes", "0", "--no-scenecut", "--qp", "30")[0][1]["bytes"])
+    check(2 * size[1] < size[0], f"P intra goes ahead under 14/16 of the inter SATD: {size[0]}, then {size[1]} bytes")
+
+    # a picture in neither reference still codes well without B intra
+    still, other = picture(lambda x, y: 60 + (x * 3 + y * 5) % 97), picture(lambda x, y: 200 - (x * 7 ^ y * 3) % 89)
+    write(src, [still, other, still, still])
+    db = [psnr(other, frames(*sf, "--b-adapt", "0", "--no-scenecut", "--qp", "30", *a)[1][1]) for a in ((), ("--subme", "2"))]
+    check(db[0] > db[1] - 1, f"a B frame like neither reference: {db[0]:.1f} dB, {db[1]:.1f} at --subme 2")
+
+    # motion the short search and the sparse fields must still find
+    rows = cells([bytes(100 + rng.randrange(24) for _ in range((W + 32 * 12) // 2)) for _ in range(H // 2)])
+    fine = cells([bytes(100 + rng.randrange(12) for _ in range((W + 8 * 24) // 2)) for _ in range(H // 2)])
+    slow = blobs(4, W + 8 * 24, 16, 8)
+    grit = blobs(6, W + 40, 3, 40)
+    half = [bytes((a + b + 1) >> 1 for a, b in zip(r, r[1:])) for r in grit]
+    bed = blobs(8, W + 16, 6, 60)      # 32x32 tiles, each on its own way
+    walk = [[8 + 4 * ((k ^ t) & 1) - 2 * (t % 3) for t in range(99)] for k in range(12)]
+    shake = [b"".join(bed[y][x + d[y // 32 * 11 + x // 32]:][:32] for y in range(H) for x in range(0, W, 32)) for d in walk]
+    odd = [b"".join(r[3 * k // 2:3 * k // 2 + W] for r in (half if k & 1 else grit)) for k in range(12)]
+    for what, clip, crf in (("a 32-pixel pan", pan(rows, 32, 12), "26"), ("fine texture", pan(fine, 8, 24), "20"),
+                            ("a faint pan", pan(slow, 8, 24), "34"), ("a swing", swing, "28"),
+                            ("tiles that shake apart, no lookahead", shake, "28"), ("1.5 pixels a frame", odd, "28")):
+        write(src, clip)
+        ponly = ("--bframes", "0", "--rc-lookahead", "0") if clip in (shake, odd) else ()
+        a, b = (frames(*sf, "--crf", crf, "--subme", s, *ponly) for s in "12")
+        types = ["".join(r["type"] for r in f[0]) for f in (a, b)]
+        check(2 * types[0].count("B") >= types[1].count("B"), f"{what}: {types[0]}, {types[1]} at --subme 2")
+        qa, qb = (sum(map(psnr, clip, f[1])) / len(clip) for f in (a, b))
+        check(a[2] < 1.15 * b[2] * 2 ** ((qa - qb) / 6), f"{what}: {a[2]} bytes at {qa:.1f} dB, {b[2]} at {qb:.1f} at --subme 2")
+
+    # the faults a loose skip leaves
+    for fg, crf in (200, "36"), (120, "40"), (56, "32"):
+        clip = text(fg, 32, 40)
+        write(src, clip)
+        db = sorted(map(psnr, clip, frames(*sf, "--crf", crf)[1]))
+        check(db[0] > db[20] - TEXT_DROP, f"scrolling text, {fg - 32} codes, at --crf {crf}: worst frame {db[0]:.1f} dB, median {db[20]:.1f}")
+    for what, clip in ("once", swing), ("twice", [f for f in swing[:12] for _ in "xx"]):
+        write(src, clip)
+        for crf in "32", "36":
+            worst = [min(psnr(clip[f["frame"]], o[f["frame"]]) for f in fr if f["type"] in "Bb" and not f["ref"])
+                     for fr, o, _ in (frames(*sf, "--crf", crf, "--trellis", t) for t in "01")]
+            check(worst[0] > worst[1] - BLUR_DROP, f"a swinging texture, each frame {what}, at --crf {crf}: "
+                  f"worst B {worst[0]:.1f} dB, {worst[1]:.1f} with RDOQ")
 
 
 def main():
@@ -349,6 +503,7 @@ def main():
             check(same != moves, f"--rd-surv-rank 1 {'moves' if moves else 'leaves'} --subme {subme}")
 
         no_rdoq(enc, d, check, "--dev-knobs" in sys.argv)
+        subme1(enc, d, check, "--dev-knobs" in sys.argv)
 
         src = os.path.join(d, "grain.y4m")
         grain(src, [4] * 6 + [90] * 40)

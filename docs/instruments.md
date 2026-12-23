@@ -163,6 +163,7 @@ the build-time twin.
   weak** (better prediction can code worse), so treat it as a bound, never a
   selector. t1, md5-identical.
 - `Y264_BSKIP_SCREEN=2`: checks the exact skip screen against the full probe
+  (the default, 1, also skips the transform of chroma planes it proves zero)
   and aborts on any disagreement, printing probes, accept rate, and 4x4 blocks
   and chroma planes proven. It covers the strict B probe, whose 4x4 transforms
   before and after the screen it prints too, and at `--trellis 0` with

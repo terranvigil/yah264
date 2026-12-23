@@ -36,6 +36,15 @@ At `--subme 4` and below, a B frame's search against its two anchors is
 cheaper. It stops at whole-pel and takes its predictor unsearched where that
 leaves a SAD under 2 per lowres pixel.
 
+At `--subme 1` without mb-tree no macroblock's QP depends on the fields. All of
+them stop at whole-pel, so no half-pel planes are built, and every other block
+takes the vector and cost of the block to its right. That also makes the
+vectors agree more, which saves bits on scrolling text. The costs against the
+previous frame come from half the blocks, or from a quarter with scene cuts off.
+A quarter misses cuts in dark footage. Scene cuts, `--b-adapt`, the
+frame complexity rate control works from and the P partition gate read these
+costs.
+
 **mb-tree.** The walk starts at the end of the window and works back. Each
 block passes the share of its cost that prediction saves, `1 - inter/intra`,
 onto the blocks it predicts from, splatted along its lowres motion vector.

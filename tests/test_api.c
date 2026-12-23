@@ -71,6 +71,42 @@ static int encode_n(yah264_param_t *prm, int nframes, long *bytes_out, int *nal_
     return 0;
 }
 
+/* Section 2a: at subme 1 a picture nothing refers to has no finished
+ * reconstruction, unless a callback asked for them all. */
+static void count_recon(void *ctx, const yah264_picture_t *pic, int disp, int depth)
+{
+    (void)pic; (void)disp; (void)depth;
+    ++*(int *)ctx;
+}
+static void check_get_recon(yah264_param_t prm, int subme, int with_cb)
+{
+    CHECK(yah264_param_apply_preset(&prm, "superfast") == 0);
+    prm.subme = subme; prm.threads = 1; prm.bframes = 1; prm.badapt = 0;
+    yah264_encoder_t *e = yah264_encoder_open(&prm);
+    CHECK(e != NULL);
+    if (!e) return;
+    int called = 0, raw = 0, coded = 0;
+    if (with_cb) yah264_encoder_set_recon_cb(e, count_recon, &called);
+    static sample_t y[64 * 48], c[32 * 24];
+    for (int n = 0; n < 40; n++) {
+        yah264_picture_t pic, rec;
+        yah264_nal_t *nal; int cnt;
+        memset(&pic, 0, sizeof pic);
+        pic.csp = prm.csp; pic.width = 64; pic.height = 48; pic.pts = n;
+        pic.plane[0] = y; pic.plane[1] = pic.plane[2] = c;
+        pic.stride[0] = 64; pic.stride[1] = pic.stride[2] = 32;
+        fill(y, 64, 48, n); fill(c, 32, 24, n + 100);
+        CHECK(yah264_encoder_encode(e, &nal, &cnt, n < 12 ? &pic : NULL) >= 0);
+        if (!cnt) continue;
+        coded += cnt;
+        int unref = nal[cnt - 1].ref_idc == 0;
+        raw += unref;
+        CHECK((yah264_encoder_get_recon(e, &rec) == -1) == (unref && subme == 1 && !with_cb));
+    }
+    CHECK(coded == 12 && raw > 3 && called == (with_cb ? 12 : 0));
+    yah264_encoder_close(e);
+}
+
 /* Section 8: two encoders in one process. A high-contrast picture of 16x16
  * blocks, so an intra DC at QP 0 quantises far past the CAVLC prefix-15
  * bound (2063) and the level cap changes the bytes. */
@@ -284,6 +320,8 @@ int main(void)
     p.threads = 0;
     CHECK(encode_n(&p, 6, &bytes, &nals) == 0);
     CHECK(bytes > 0);
+
+    for (int k = 0; k < 4; k++) check_get_recon(p, 1 + (k & 1), k >> 1);
 
     /* 2b. size defaults: subme 1 to 7 from a longer side of 1920, never over
      * a value the caller chose, never above medium or at constant QP */

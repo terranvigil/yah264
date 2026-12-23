@@ -1,7 +1,8 @@
 /*
  * test_cutscan.c - the streamed cut scan returns the whole-input scan's IDR
  * map frame for frame, and the streamed shot scan returns its IDR map and
- * shot table bit for bit, at any batch size and thread count.
+ * shot table bit for bit, at any batch size and thread count. At subme 1 the
+ * encoder places its IDRs on the scan's.
  * Copyright (c) 2026, the yah264 authors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -49,11 +50,86 @@ static void make(unsigned char **fr, int n)
     for (int t = 0; t < 4; t++) free(tex[t]);
 }
 
-static void run(int n, int keyint, int bframes)
+/* the IDR map of a real encode */
+static void encode_idr(const yah264_param_t *p, const void *const *luma, int n, unsigned char *idr)
+{
+    yah264_encoder_t *e = yah264_encoder_open(p);
+    CHECK(e != NULL, "encoder_open");
+    if (!e) return;
+    static unsigned short chroma[W * H / 4];
+    for (int i = 0; i < W * H / 4; i++)
+        if (yah264_bit_depth() > 8) chroma[i] = (unsigned short)(1 << (yah264_bit_depth() - 1));
+        else memset(&chroma[i], 128, 2);
+    int coded = 0;
+    for (int i = 0, count = 1; i <= n || count > 0; i++) {
+        yah264_picture_t pic;
+        memset(&pic, 0, sizeof pic);
+        pic.csp = p->csp; pic.width = W; pic.height = H; pic.pts = i;
+        for (int c = 0; c < 3; c++) {
+            pic.plane[c] = c ? (void *)chroma : i < n ? (void *)luma[i] : NULL;
+            pic.stride[c] = c ? W / 2 : W;
+        }
+        yah264_nal_t *nal;
+        int bytes = yah264_encoder_encode(e, &nal, &count, i < n ? &pic : NULL);
+        CHECK(bytes >= 0, "encode %d", i);
+        for (int k = 0; k < count; k++)
+            if (nal[k].type == YAH264_NAL_SLICE || nal[k].type == YAH264_NAL_SLICE_IDR) {
+                if (coded < n) idr[coded] = nal[k].type == YAH264_NAL_SLICE_IDR;
+                coded++;
+            }
+    }
+    CHECK(coded == n, "%d of %d frames coded", coded, n);
+    yah264_encoder_close(e);
+}
+
+/* At subme 1 the cut sums read every other macroblock. The cut at 40 changes
+ * only those, and the one-frame flash at 70 returns only in those: sums over
+ * every macroblock answer both the other way. */
+static void run_half(int lookahead, int bframes)
+{
+    enum { N = 100 };
+    yah264_param_t p;
+    yah264_param_default(&p);
+    p.width = W; p.height = H; p.keyint = 250; p.bframes = bframes;
+    p.subme = 1; p.no_mbtree = 1; p.rc.lookahead = lookahead;
+    const int big = yah264_bit_depth() > 8, up = yah264_bit_depth() - 8;
+    static unsigned char tex[3][H][W];
+    unsigned seed = 5;
+    for (int t = 0; t < 3; t++)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) tex[t][y][x] = (unsigned char)(rnd(&seed) & 0xff);
+    const void *luma[N];
+    int stride[N];
+    for (int f = 0; f < N; f++) {
+        unsigned char *b = malloc(W * H * 2);
+        unsigned short *s = (unsigned short *)(void *)b;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int read = !((x / 16 + y / 16) & 1);
+                int t = f < 40 ? 0 : read ? 1 : 0;
+                if (f == 70 && read) t = 2;
+                if (f > 70 && !read && bframes) t = 2;
+                if (big) s[y * W + x] = (unsigned short)(tex[t][y][x] << up);
+                else     b[y * W + x] = tex[t][y][x];
+            }
+        luma[f] = b; stride[f] = W;
+    }
+    unsigned char a[N] = { 0 }, b[N] = { 0 };
+    yah264_scan_idr_frames(&p, luma, stride, N, 1, yah264_bit_depth(), a);
+    encode_idr(&p, luma, N, b);
+    CHECK(a[40] && (!bframes || !a[70]), "the scan reads half: %d %d", a[40], a[70]);
+    for (int i = 0; i < N; i++) {
+        CHECK(a[i] == b[i], "rc-lookahead %d bframes %d frame %d: scan %d encoder %d", lookahead, bframes, i, a[i], b[i]);
+        free((void *)(size_t)luma[i]);
+    }
+}
+
+static void run(int n, int keyint, int bframes, int subme)
 {
     yah264_param_t p;
     yah264_param_default(&p);
     p.width = W; p.height = H; p.keyint = keyint; p.bframes = bframes;
+    if (subme) { p.subme = subme; p.no_mbtree = 1; p.rc.lookahead = 1; }
     unsigned char **fr = malloc((size_t)n * sizeof *fr);
     const void **luma = malloc((size_t)n * sizeof *luma);
     int *stride = malloc((size_t)n * sizeof *stride);
@@ -89,6 +165,12 @@ static void run(int n, int keyint, int bframes)
     }
     CHECK(na == nb, "counts %d vs %d", na, nb);
     CHECK(cuts >= 2, "the clip should hold cuts (%d)", cuts);
+    if (subme) {
+        memset(b, 0, (size_t)n);
+        encode_idr(&p, luma, n, b);
+        for (int i = 0; i < n; i++)
+            CHECK(a[i] == b[i], "subme %d frame %d: scan %d encoder %d", subme, i, a[i], b[i]);
+    }
 
     yah264_shot_t *sa = calloc((size_t)n, sizeof *sa), *sb = calloc((size_t)n, sizeof *sb);
     int nsa = yah264_scan_shots(&p, luma, stride, n, 1, yah264_bit_depth(), NULL, sa, n);
@@ -125,10 +207,13 @@ static void run(int n, int keyint, int bframes)
 
 int main(void)
 {
-    run(360, 250, 3);
-    run(360, 100, 3);
-    run(360, 250, 0);
-    run(151, 60, 3);
+    run(360, 250, 3, 0);
+    run(360, 100, 3, 0);
+    run(360, 250, 0, 0);
+    run(151, 60, 3, 0);
+    run(360, 250, 3, 1);
+    run_half(1, 3);
+    run_half(0, 0);
     if (fails) { printf("%d failure(s)\n", fails); return 1; }
     printf("cutscan: OK\n");
     return 0;

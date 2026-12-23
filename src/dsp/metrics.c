@@ -397,6 +397,16 @@ static void intra4_mode_search_c(const pixel *src, int ss, const pixel *rec, int
     }
 }
 
+static int satd_avg_c_16x16(const pixel *src, int ss, const pixel *p,
+                            const pixel *q, int rs)
+{
+    pixel avg[256];
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++)
+            avg[y * 16 + x] = (pixel)((p[y * rs + x] + q[y * rs + x] + 1) >> 1);
+    return satd_c_16x16(src, ss, avg, 16);
+}
+
 /* I16x16 V/H/DC costs; the reference is the loop it replaces. */
 static void intra16_satd_trio_c(const pixel *src, int ss, const pixel *top,
                                const pixel *left, int dc, int costs[3])
@@ -433,6 +443,7 @@ void y264_pixel_init_c(y264_pixel_fn_t *pf)
     pf->satd8x8 = satd_c_8x8;
     pf->satd_quad_8x8 = satd_quad_c_8x8;
     for (int pu = 0; pu < Y264_PU_COUNT; pu++) { pf->satd_avg[pu] = NULL; pf->satd_pu[pu] = NULL; }
+    pf->satd_avg[Y264_PU_16x16] = satd_avg_c_16x16;
     pf->satd16x16 = satd_c_16x16;
     pf->sa8d16x16 = sa8d_c_16x16;
     pf->texture_ac48_16x16 = texture_ac48_c_16x16;

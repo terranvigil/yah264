@@ -98,9 +98,8 @@ typedef struct {
     y264_satd_fn satd8x8;
     y264_satd_quad_fn satd_quad_8x8;    /* NULL is legal: callers fall back to satd8x8 */
     /* SATD of src against (p + q + 1) >> 1 without building the average, by
-     * partition shape; p and q share stride ps. A NULL entry is legal (the
-     * shapes under 8x8, and every shape on tiers without a kernel): callers
-     * build the average and SATD it. */
+     * partition shape; p and q share stride ps. A NULL entry is legal except
+     * at 16x16: callers build the average and SATD it. */
     int (*satd_avg[Y264_PU_COUNT])(const pixel *src, int ss, const pixel *p,
                                    const pixel *q, int ps);
     /* SATD by partition shape, one call per block where a tier has the

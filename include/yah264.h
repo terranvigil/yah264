@@ -446,8 +446,8 @@ typedef struct {
     int direct;             /* B direct MV derivation: YAH264_DIRECT_AUTO (the
  * default: each B slice picks spatial or temporal by
  * the running count of macroblocks each derivation
- * would have made skippable), _SPATIAL or _TEMPORAL
- * to pin one. The values are x264's; its   [x264-ok]
+ * would have made skippable; always spatial at
+ * subme 1), _SPATIAL or _TEMPORAL to pin one. The values are x264's; its   [x264-ok]
  * NONE (0) is not accepted. */
     int transform8x8;       /* 1 = allow 8x8 transform + intra (High profile) */
     int partitions;         /* which partition shapes the mode decision may try:
@@ -479,7 +479,8 @@ typedef struct {
  * when that leaves under this much SAD per lowres
  * pixel (0 = off; see explicit_set). At subme 4 and
  * below, B frames' anchor searches ignore this and
- * lr_subgate */
+ * lr_subgate, and at subme 1 without mb-tree every
+ * search does */
     int lr_subgate;         /* skip the lowres subpel refine when the
  * whole-pel winner is under this much SATD per
  * lowres pixel (0 = off) */
@@ -505,7 +506,8 @@ typedef struct {
     int sar_num;            /* sample aspect ratio W:H (0 = unspecified/square) */
     int sar_den;
     int level_idc;          /* forced H.264 level*10 (e.g. 31 = 3.1); 0 = auto */
-    float psy_rd;           /* psy-RD strength (0 = off, ~1.0 typical) */
+    float psy_rd;           /* psy-RD strength (0 = off, ~1.0 typical);
+ * at subme 1 only 0 or not matters */
     float psy_trellis;      /* psy-trellis strength (0 = off; ~1.0-1.2 for grain) */
     int trellis;            /* RDOQ placement, x264-compatible: 0 = off (plain   [x264-ok]
  * deadzone quantiser everywhere), 1 = on the final
@@ -1122,8 +1124,12 @@ YAH264_EXPORT int yah264_encoder_encode(yah264_encoder_t *enc,
 /* Point *pic at the encoder's reconstruction of the most recently encoded
  * picture (cropped to the coded width/height). The planes are owned by the
  * encoder and valid until the next encode call. Returns 0 on success, -1 if no
- * frame has been encoded yet. Used to verify that the encoder's internal
- * reconstruction matches an independent decoder's output. */
+ * frame has been encoded yet. At subme 1 it also returns -1 for a picture no
+ * other picture refers to: a B, or a P coded in a B's place before an IDR or at
+ * the end. Its reconstruction is only finished for a recon callback
+ * (yah264_encoder_set_recon_cb), registered before the first encode call. Used
+ * to verify that the encoder's internal reconstruction matches an independent
+ * decoder's output. */
 YAH264_EXPORT int yah264_encoder_get_recon(yah264_encoder_t *enc, yah264_picture_t *pic);
 
 /* Register a callback invoked once per emitted frame, in coding order, with the
@@ -1131,7 +1137,8 @@ YAH264_EXPORT int yah264_encoder_get_recon(yah264_encoder_t *enc, yah264_picture
  * the only way to capture every frame's recon when B-frames reorder coding vs
  * display order: a single encode call can emit an anchor plus several B's.
  * The picture planes are valid only for the duration of the callback. Pass
- * cb = NULL to clear.
+ * cb = NULL to clear. At subme 1, register it before the first encode call: a
+ * picture already being coded without one may arrive undeblocked.
  *
  * `depth` is the sample width of rec->plane, 8 or 10: the picture carries
  * void* planes now, and a caller that registers ONE callback across both

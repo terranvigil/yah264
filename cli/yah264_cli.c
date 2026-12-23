@@ -1543,7 +1543,8 @@ static void usage(const char *argv0)
         "                     (positive) or fewer (negative), -100..100 (default 0).\n"
         "                     100 keeps a B wherever anything predicts it better\n"
         "                     than intra; -100 codes no B frames at all.\n"
-        "  --psy-rd F         psychovisual RD strength (0 = off)\n"
+        "  --psy-rd F         psychovisual RD strength (0 = off); no effect at\n"
+        "                     --subme 1\n"
         "  --psy-trellis F    psy-trellis strength (0 = off; ~1.0 for grain/detail);\n"
         "                     no effect at --trellis 0\n"
         "  -t, --trellis N    RDOQ placement (x264-compatible): 0 = off, 1 = final\n"   /* x264-ok */
@@ -1563,7 +1564,8 @@ static void usage(const char *argv0)
         "  --tune NAME        grain, film, animation, psnr, ssim, zerolatency,\n"
         "                     stillimage, fastdecode\n"
         "  --direct MODE      B direct MV mode: auto (default: each B slice picks\n"
-        "                     spatial or temporal by skippability), spatial, temporal\n"
+        "                     spatial or temporal by skippability; spatial at\n"
+        "                     --subme 1), spatial, temporal\n"
         "  --me METHOD        motion search: dia, hex, umh (default: follow --preset;\n"
         "                     medium+faster = hex, slow+ = umh), esa (every whole-pel\n"
         "                     vector within --merange, by SAD) or tesa (the same,\n"
@@ -1596,7 +1598,8 @@ static void usage(const char *argv0)
         "                     and below, else 0 = off; medium and fast under rate\n"
         "                     control take 2 from a longer side of 3840). Reaches\n"
         "                     both the lookahead's field and the mb-tree walk,\n"
-        "                     but at --subme 4 and below no B frame's field.\n"
+        "                     but at --subme 4 and below no B frame's field,\n"
+        "                     and none at --subme 1 without mb-tree.\n"
         "  --lr-subgate N     skip the lowres subpel refine when the whole-pel\n"
         "                     winner is under N of SATD per lowres pixel\n"
         "                     (default 0 = off). Reaches what --lr-settle does.\n"
@@ -7699,6 +7702,8 @@ static int cli_main(int argc, char **argv)
     if (psy_trellis > 0.f && param.trellis == 0)
         LOGF(LOG_WARN, "y264: warning: --psy-trellis has no effect at --trellis 0%s\n",
              trellis_opt < 0 ? ", this preset's default; add --trellis 1" : "");
+    if (psy_rd > 0.f && param.subme == 1)
+        LOGF(LOG_WARN, "y264: warning: --psy-rd has no effect at --subme 1\n");
     if (direct >= 0)
         param.direct = direct;
     /* --- which rate-control mode, when more than one was asked for -----------

@@ -600,7 +600,7 @@ static int y264_direct_auto_env(void)
 static int direct_auto_wanted(const yah264_encoder_t *e)
 {
     int v = y264_direct_auto_env();
-    return v >= 0 ? v : e->param.direct == YAH264_DIRECT_AUTO;
+    return v >= 0 ? v : e->param.direct == YAH264_DIRECT_AUTO && e->param.subme != 1;
 }
 static int direct_auto_armed(const yah264_encoder_t *e)
 {
@@ -1647,15 +1647,7 @@ static void l0_dup(const pixel *l0p[16][3], int *l0poc, int *l0fn, int *l0par,
  * region), cached per anchor for the v3 depth wp substitute. */
 static uint64_t src_luma_sum(const yah264_encoder_t *e, const pixel *src)
 {
-    uint64_t sum = 0;
-    int W = e->width, H = e->height, ss = e->pstride[0];
-    for (int y = 0; y < H; y++) {
-        uint32_t row = 0;           /* vectorises; a 64-bit sum doesn't */
-        for (int x = 0; x < W; x++)
-            row += src[y * ss + x];
-        sum += row;
-    }
-    return sum;
+    return plane_sum(src, e->width, e->height, e->pstride[0]);
 }
 
 /* The POC no reference of the picture being coded may sit below, or -1 for no
@@ -3146,7 +3138,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.aq_abr = e->aq_rabr;
     f.aq_pull = (float)e->aq_pull;
     f.aq_anchor = (float)e->aq_bref;
-    f.psy_rd = e->param.psy_rd;
+    f.psy_rd = e->param.subme == 1 ? 0.0f : e->param.psy_rd;    /* SATD picks the modes there */
     f.psy4k = psy4k_on(&e->param);
     f.size_class = y264_size_class(e->param.width, e->param.height);
     f.uhdlite = uhd_lite_on(&e->param);
@@ -3159,16 +3151,16 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.psy_lattice = 0;
     f.psy_trellis = e->param.psy_trellis;
     f.mbvar = NULL;
-    {
+    /* a frame picture's blocks are the AQ pass's blocks: keep the sums
+     * (one encoding thread, so no other prep can overwrite them mid-read) */
+    uint32_t *keep = (e->mbvar && !e->fld_pic && e->param.threads == 1)
+                   ? e->mbvar : NULL;
+    if (keep || e->param.trellis || psy_flat_log()) {     /* the flat share sets psy-trellis */
         int wmb = e->width_in_mbs, hmb = e->height_in_mbs, flat = 0, tex = 0;
         /* var*256^2 domain, on the coded samples: the 8-bit limit times
          * 4^(depth - 8) (y264_aq_vscale) */
         int64_t t = psy_flat_limit();
         int64_t tv = (int64_t)(64 / y264_aq_vscale()) << 16;  /* textured, for the log */
-        /* a frame picture's blocks are the AQ pass's blocks: keep the sums
-         * (one encoding thread, so no other prep can overwrite them mid-read) */
-        uint32_t *keep = (e->mbvar && !e->fld_pic && e->param.threads == 1)
-                       ? e->mbvar : NULL;
         /* the lookahead counted the frame's flat blocks already */
         int counted = e->cur_flat >= 0 && !keep && !e->fields && !psy_flat_log();
         if (counted) flat = e->cur_flat;
@@ -3480,6 +3472,13 @@ static int append_picture_nals(yah264_encoder_t *e, size_t *off, int ref_idc,
     return 0;
 }
 
+/* 1 when nothing reads this picture's finished reconstruction, so subme 1
+ * leaves it without deblocking or borders */
+static int recon_raw(const yah264_encoder_t *e, int is_ref)
+{
+    return e->param.subme == 1 && !is_ref && !e->recon_cb;
+}
+
 static size_t build_slice(yah264_encoder_t *e, int type, int is_idr, int is_ref,
                           pixel *const src[3], struct slice_map *sm)
 {
@@ -3504,7 +3503,7 @@ static size_t build_slice(yah264_encoder_t *e, int type, int is_idr, int is_ref,
     TPROF(TP_ANALYZE, job = y264_frame_analyze(&f));
     TPROF(TP_EMIT, emit_picture(&f, job, &hdr, &bs, &cb, cabac, sm));
     qp_trace_frame(e, &f, type);
-    if (deblock)
+    if (deblock && !recon_raw(e, is_ref))
         TPROF(TP_DEBLOCK, y264_deblock_frame(&f));
     return slice_map_bytes(sm);
 }
@@ -5247,8 +5246,9 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         /* Y264_BSKIP_SCREEN: an exact screen in front of the skip
  * probes. It proves the probe's answer from the skip candidate's SSD, which
  * the RD cost has already paid for, and runs the transforms only where the
- * proof fails, so the output cannot move. Default ON; 0 is the escape and
- * reproduces the unscreened path, 2 = cross-check mode. */
+ * proof fails, so the output cannot move. At 1 it also proves chroma planes
+ * zero before their transform. Default ON; 0 is the escape and reproduces the
+ * unscreened path, 2 = cross-check mode. */
         v = y264_env("Y264_BSKIP_SCREEN");
         e->bskip_screen = (v && *v) ? atoi(v) : 1;
         /* The three HD-parity stage 2 gates, read from their params (the env
@@ -7364,6 +7364,26 @@ static int lr_quick(const yah264_param_t *p)
 {
     return p->subme > 0 && p->subme <= 4;
 }
+/* subme 1 without mb-tree: no per-block QP hangs on the lowres fields, so they
+ * are whole-pel and search every other block. Rate control and scene cuts still
+ * read their sums. Returns 0, or n where the previous-frame costs keep one block
+ * in n: a quarter of the blocks misses cuts in dark footage. */
+static int lr_sparse_p(const yah264_param_t *p)
+{
+    if (p->subme != 1 || !(p->no_mbtree || p->rc.method == YAH264_RC_CQP))
+        return 0;
+    return p->scenecut < 0 ? 4 : 2;
+}
+static int lr_sparse(const yah264_encoder_t *e)
+{
+    return e->mbtree_skip ? lr_sparse_p(&e->param) : 0;
+}
+/* the previous-frame costs keep one block in n (2 or 4), staggered by row; the
+ * rest take the block to their left */
+static int lr_prev_skip(int n, int mx, int my)
+{
+    return mx && ((mx + n / 2 * (my & 1)) & (n - 1));
+}
 
 /* Best integer-pel inter cost of an 8x8 lowres block via a shrinking-step diamond
  * search; returns the cost and writes the winning lowres MV. */
@@ -7478,9 +7498,17 @@ static void lowres_row(yah264_encoder_t *e, int my)
     NLED_SITE(Y264_LED_SITE_LOWRES);
     int lw = e->lr_w, wmb = e->width_in_mbs;
     const pixel *cur = e->lowres_cur, *prev = e->lowres_prev;
+    const int sparse = lr_sparse(e);
     for (int mx = 0; mx < wmb; mx++) {
         const pixel *sb = cur + (my * 8) * lw + mx * 8;
         int idx = my * wmb + mx, mvx = 0, mvy = 0;
+        if (sparse && lr_prev_skip(sparse, mx, my)) {
+            e->lr_intra[idx] = e->lr_intra[idx - 1];
+            e->lr_inter[idx] = e->lr_inter[idx - 1];
+            e->lr_mvx[idx] = e->lr_mvx[idx - 1];
+            e->lr_mvy[idx] = e->lr_mvy[idx - 1];
+            continue;
+        }
         e->lr_intra[idx] = (int)blk8_intra_dispatch_p(sb, lw, mx, my,
                                  e->sc_have_prev ? prev + (my * 8) * lw + mx * 8 : NULL, LR_I10_MODE, e->lr_intra_pen);
         e->lr_inter[idx] = e->sc_have_prev
@@ -11276,6 +11304,7 @@ struct lr_fme_ctx {
     int stage;
     int settle, subgate;        /* HD parity stage 3, candidates 1 and 2 */
     int psub;                   /* subpel predictor rival (lr_me_block) */
+    int sparse;                 /* search every other block */
 };
 static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my);
 /* Flipped-axis wavefront cell: (r, c) -> (my, mx) = (hmb-1-r, wmb-1-c). */
@@ -11307,9 +11336,10 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
 {
     *fc = (struct lr_fme_ctx){ e, cur, d_intra, ref, subpel, colx, coly,
                                colsf256, colsub, mvlambda, price, leg,
-                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1 };
+                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1, 0 };
+    fc->sparse = lr_sparse(e);
     /* a B pair field settles early and stays whole-pel */
-    if (!price && lr_quick(&e->param)) {
+    if (fc->sparse || (!price && lr_quick(&e->param))) {
         fc->settle = LR_QUICK_SETTLE;
         fc->subgate = LR_QUICK_WPEL;
     }
@@ -11376,8 +11406,12 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
         {
             int i = my * wmb + mx;
             const pixel *sb = cur + (my * 8) * lw + mx * 8;
-            int mvc[4][2], predx, predy;
-            int nmvc = lr_field_pred(leg, wmb, hmb, mx, my, mvc, &predx, &predy);
+            if (fc->sparse && ((mx + my) & 1) && mx + 1 < wmb) {
+                leg[i] = leg[i + 1];
+                return;
+            }
+            int cand[8][2], predx, predy;
+            int nc = lr_field_pred(leg, wmb, hmb, mx, my, cand, &predx, &predy);
             /* Fast skip: near-zero residual on a zero predictor. */
             if (!predx && !predy) {
                 long z = blk8_satd(sb, lw, ref + (my * 8) * lw + mx * 8, lw);
@@ -11387,10 +11421,6 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
                     leg[i] = (y264_lr_blk){ (int32_t)c, 0, 0, 0 };
                     return;                 /* one block per call now */
                 }
-            }
-            int cand[8][2]; int nc = 0;
-            for (int k = 0; k < nmvc; k++) {
-                cand[nc][0] = mvc[k][0]; cand[nc][1] = mvc[k][1]; nc++;
             }
             if (colx) {                     /* colocated motion propagation */
                 int cvx = (colx[i] * colsf256 + 128) >> 8;
@@ -11493,6 +11523,7 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
     int o = (int)((num + (num >= 0 ? N * scale / 2 : -(N * scale / 2))) / (N * scale));
     const y264_lr_blk *leg = en->leg[LR_LEG_ANCHOR];
     int stage = lr_me_stage(e);
+    int subgate = lr_sparse(e) ? LR_QUICK_WPEL : 0;     /* no half-pel planes there */
     long sp = 0, sw = 0;
     for (int my = 0; my < hmb; my++)
         for (int mx = (my & 1); mx < wmb; mx += 2) {
@@ -11507,9 +11538,9 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
             int cand[2][2] = { { b->mvx, b->mvy }, { 0, 0 } };
             int vx, vy; long satd_p, satd_w;
             lr_me_block(sb, lw, ref, lw, (pixel *const *)e->lr_subpel[0], lw, lh, mx * 8, my * 8,
-                        b->mvx, b->mvy, (const int (*)[2])cand, 2, stage, 0, 0, 0, &vx, &vy, &satd_p);
+                        b->mvx, b->mvy, (const int (*)[2])cand, 2, stage, 0, subgate, 0, &vx, &vy, &satd_p);
             lr_me_block(ib, 8, ref, lw, (pixel *const *)e->lr_subpel[0], lw, lh, mx * 8, my * 8,
-                        b->mvx, b->mvy, (const int (*)[2])cand, 2, stage, 0, 0, 0, &vx, &vy, &satd_w);
+                        b->mvx, b->mvy, (const int (*)[2])cand, 2, stage, 0, subgate, 0, &vx, &vy, &satd_w);
             sp += satd_p; sw += satd_w * w / scale;
         }
     if (!sp) return -1;
@@ -11530,7 +11561,7 @@ static void lowres_anchor_me(yah264_encoder_t *e, struct la_entry *en)
     const pixel *ref = e->la_anchor_lr;
     int thave = e->la_anchor_mv_have && e->la_anchor_mvx && e->la_anchor_mvy;
 
-    if (stage >= 3) {
+    if (stage >= 3 && !lr_sparse(e)) {
         /* The previous anchor's planes were built one anchor ago, as the
  * future reference of its own B pair legs (lowres_bleg_me writes them to
  * lr_subpel[1] from the lowres that became la_anchor_lr). Take them over
@@ -11611,7 +11642,7 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
     int en_poc = en->since_val * 2;
     int D = (en_poc - prev_poc) / 2;        /* frames between the anchors */
     if (D <= 1) return;                     /* no B in between */
-    if (stage >= 3) {
+    if (stage >= 3 && !lr_sparse(e)) {
         if (g_lrs_census > 0) g_lrs_site[4]++;
         lr_sub_fresh(e, 1);
         build_lr_subpel(e, e->lr_subpel[1], en->lowres, lw, lh);
@@ -11744,16 +11775,22 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
         /* Flash test: does the successor (nen) predict well from the pre-cut
  * frame (la_fin_prev_lr)? If so, the candidate is a brief flash, not a
  * real scene change -- clear the cut and the successor's candidacy. */
-        long ic1 = 0, pc1 = 0;
+        const int sparse = lr_sparse(e);
+        long ic1 = 0, pc1 = 0, last = 0;
         for (int my = 0; my < hmb; my++)
             for (int mx = 0; mx < wmb; mx++) {
                 int i = my * wmb + mx, mvx, mvy;
+                if (sparse && lr_prev_skip(sparse, mx, my)) {
+                    ic1 += nen->d_intra[i];
+                    pc1 += last;
+                    continue;
+                }
                 const pixel *sb = nen->lowres + (my * 8) * e->lr_w + mx * 8;
                 long ii = nen->d_intra[i];
                 long pp = blk8_inter(sb, e->lr_w, e->la_fin_prev_lr, e->lr_w,
                                      e->lr_w, e->lr_h, mx * 8, my * 8, &mvx, &mvy);
                 ic1 += ii;
-                pc1 += ii < pp ? ii : pp;
+                pc1 += last = ii < pp ? ii : pp;
             }
         if (!scenecut_decide(&sc, ic1, pc1, e->la_since_idr + 1)) {
             raw_cut = 0;
@@ -11916,7 +11953,7 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
                     ? lr_wp_vote(e, en, e->la_anchor_lr) : -1;
     }
     memcpy(e->la_anchor_lr, en->lowres, lrsz * sizeof(pixel));
-    if (e->la_anchor_hp[0] && en->lr_hp[0])
+    if (e->la_anchor_hp[0] && en->lr_hp[0] && !lr_sparse(e))
         for (int k = 0; k < 3; k++) memcpy(e->la_anchor_hp[k], en->lr_hp[k], lrsz * sizeof(pixel));
     e->la_anchor_have = 1;
     e->la_anchor_poc = en->since_val * 2;
@@ -11931,9 +11968,21 @@ static void la_lr_row(struct la_lr_ctx *c, int my, long *ic_out, long *pc_out)
     NLED_SITE(Y264_LED_SITE_LOWRES);
     yah264_encoder_t *e = c->e;
     struct la_entry *en = c->en;
+    const int sparse = lr_sparse(e);
     long ic = 0, pc = 0;
     for (int mx = 0; mx < c->wmb; mx++) {
         int i = my * c->wmb + mx;
+        if (e->la_var)
+            y264_dsp.var16x16(en->plane[0] + (size_t)(my * 16) * e->pstride[0] + mx * 16,
+                              e->pstride[0], e->la_var + 2 * i);
+        if (sparse && lr_prev_skip(sparse, mx, my)) {
+            en->d_intra[i] = en->d_intra[i - 1];
+            en->leg[LR_LEG_PREV][i] = en->leg[LR_LEG_PREV][i - 1];
+            long di = en->d_intra[i], dp = en->leg[LR_LEG_PREV][i].d_inter;
+            ic += di;
+            pc += di < dp ? di : dp;
+            continue;
+        }
         const pixel *sb = en->lowres + (my * 8) * e->lr_w + mx * 8;
         int mvx, mvy;
         long ii = c->hint_di ? c->hint_di[i]
@@ -11950,9 +11999,6 @@ static void la_lr_row(struct la_lr_ctx *c, int my, long *ic_out, long *pc_out)
             e->la_have_prev ? (int16_t)mvy : 0 };
         ic += ii;
         pc += ii < pp ? ii : pp;
-        if (e->la_var)
-            y264_dsp.var16x16(en->plane[0] + (size_t)(my * 16) * e->pstride[0] + mx * 16,
-                              e->pstride[0], e->la_var + 2 * i);
     }
     *ic_out = ic; *pc_out = pc;
 }
@@ -12071,7 +12117,7 @@ static void la_down_band(void *ctx, int tid, int k)
     if (!c->hint_di)
         downscale(en->lowres + (size_t)y0 * e->lr_w, e->lr_w, y1 - y0,
                   en->plane[0] + (size_t)(2 * y0) * e->pstride[0], e->pstride[0]);
-    if (en->lr_hp[0])
+    if (en->lr_hp[0] && !lr_sparse(e))
         lr_hp_rows(en->lr_hp, en->plane[0], e->pstride[0], e->padded_w, e->padded_h, e->lr_w, y0, y1);
 }
 
@@ -12449,11 +12495,13 @@ static int emit_frame_w2(yah264_encoder_t *e, size_t *off, int type, int is_idr,
     y264_emit_job_t *job;
     TPROF(TP_ANALYZE, job = y264_frame_analyze(&f));
     qp_trace_frame(e, &f, type);
-    if (deblock)
+    e->rec_raw = recon_raw(e, is_ref);
+    if (deblock && !e->rec_raw)
         TPROF(TP_DEBLOCK, y264_deblock_frame(&f));   /* recon final before next frame reads it */
 
     /* recon-phase tail (needs e->rec, valid until the next analyze). */
-    TPROF(TP_BORDERS, extend_borders(e, e->rec));
+    if (!e->rec_raw)
+        TPROF(TP_BORDERS, extend_borders(e, e->rec));
     for (int c = 0; c < 3; c++) e->rec_out[c] = e->rec[c];
     /* Both of these are per DISPLAY FRAME, so a field pair reports itself once,
  * on its second field. The serial path always said so; this one did not,
@@ -12858,7 +12906,8 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
     }
     /* The recon may serve as a reference (copied into the ring / DPB / ref1):
  * replicate its edges outward so out-of-frame MC reads the borders. */
-    if (!RCR_PLAY(e))
+    e->rec_raw = recon_raw(e, is_ref);
+    if (!RCR_PLAY(e) && !e->rec_raw)
         TPROF(TP_BORDERS, extend_borders(e, e->rec));
     for (int c = 0; c < 3; c++) e->rec_out[c] = e->rec[c];
     int nal_type = is_idr ? YAH264_NAL_SLICE_IDR : YAH264_NAL_SLICE;
@@ -13320,7 +13369,7 @@ struct fpipe_leaf {
     y264_cabac_t    cb;
     struct slice_hdr hdr;           /* this picture's header, written per slice */
     struct slice_map sm;            /* what each slice cost, filled by the task */
-    int             cabac, dblk, fqp, disp;
+    int             cabac, dblk, raw, fqp, disp;
     size_t          size;           /* RBSP bytes over every slice (0 = overflow) */
     /* staircase reference-B commit: the POC set captured at this leaf's prep
  * (dpb_store reads e->cur_l0poc, which later preps overwrite). */
@@ -13529,6 +13578,7 @@ static int fpipe_prep_leaf(yah264_encoder_t *e, struct fpipe_leaf *L, int m,
     fw.refidx = L->g.refidx; fw.refidx1 = L->g.refidx1;  /* reset the LEAF's fields */
     build_slice_prep(e, 2, 0, 0, e->bplane[m], L->g.rbsp, e->rbsp_cap, &fw,
                      &L->bs, &L->f, &L->fqp, &L->dblk, &L->hdr);
+    L->raw = recon_raw(e, 0);
     e->cur_bseed = -1;
     if (!fpipe_hpel_private(e, &L->f))
         return 0;
@@ -13573,7 +13623,7 @@ static void fpipe_leaf_task(void *arg)
     y264_emit_job_t *job = y264_frame_analyze(f);
     emit_picture(f, job, &L->hdr, &L->bs, &L->cb, L->cabac, &L->sm);
     L->size = slice_map_bytes(&L->sm);
-    if (L->dblk)
+    if (L->dblk && !L->raw)
         y264_deblock_frame(f);
 }
 
@@ -13631,6 +13681,7 @@ static int code_b_pair(yah264_encoder_t *e, int m0, int m1, int depth,
         if (e->rcp_on)
             rcp_fill(e, 8.0 * (double)L->size, L->disp);
         for (int c = 0; c < 3; c++) e->rec_out[c] = L->rec[c];
+        e->rec_raw = L->raw;
         y264_note_emit(e, L->disp);
         if (e->recon_cb) {
             yah264_picture_t rp;
@@ -13852,7 +13903,7 @@ struct stair_burst {
  * picture: a burst holds at most 8 B pictures and each is cut into
  * param.slices of them. */
     struct { size_t off, len; int ref_idc, first, disp; } stash_item[8 * Y264_SLICES_MAX];
-    struct { pixel *pl[3]; int disp; } replay[9];
+    struct { pixel *pl[3]; int disp, raw; } replay[9];
     int      nreplay;
     int      anchor_out_rec;        /* anchor replay event recorded */
     int      anchor_billed;         /* the drain split: this burst's ANCHOR
@@ -14749,12 +14800,13 @@ static int stair_row_ready(void *ctx, int mby)
  * order. All replays FIRE at stair_drain, on the API thread -- never from the
  * chain, which may be running on the driver (v3). Buffers recorded here must
  * stay untouched until the drain (leaf pinning / DPB residency). */
-static void stair_record_replay(struct stair_burst *B, pixel *const pl[3], int disp)
+static void stair_record_replay(struct stair_burst *B, pixel *const pl[3], int disp, int raw)
 {
     if (B->nreplay >= (int)(sizeof B->replay / sizeof B->replay[0]))
         return;                             /* can't happen: anchor + <= 7 B's + 1 */
     for (int c = 0; c < 3; c++) B->replay[B->nreplay].pl[c] = pl[c];
     B->replay[B->nreplay].disp = disp;
+    B->replay[B->nreplay].raw = raw;
     B->nreplay++;
 }
 
@@ -14766,7 +14818,7 @@ static void stair_record_anchor_out(struct stair_burst *B)
     if (B->anchor_out_rec)
         return;
     B->anchor_out_rec = 1;
-    stair_record_replay(B, B->f.rec, B->disp);
+    stair_record_replay(B, B->f.rec, B->disp, 0);
 }
 
 /* Stash one coded B's RBSP until the drain appends it (after the anchor NAL). */
@@ -14946,6 +14998,7 @@ static int stair_drain(yah264_encoder_t *e, size_t *off)
     B->stash_len = 0;
     for (int k = 0; k < B->nreplay; k++) {
         for (int c = 0; c < 3; c++) e->rec_out[c] = B->replay[k].pl[c];
+        e->rec_raw = B->replay[k].raw;
         y264_note_emit(e, B->replay[k].disp);
         if (e->recon_cb) {
             yah264_picture_t rp;
@@ -15183,6 +15236,7 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     fw.dauto_temporal = B->dauto_temporal;
     build_slice_prep(e, 2, 0, is_ref, B->bplane[m], L->g.rbsp, e->rbsp_cap, &fw,
                      &L->bs, &L->f, &L->fqp, &L->dblk, &L->hdr);
+    L->raw = recon_raw(e, is_ref);
     e->cur_bseed = -1;
     if (!fpipe_hpel_private(e, &L->f))
         return 0;
@@ -15261,7 +15315,7 @@ static int stair_emit_stash(yah264_encoder_t *e, struct stair_burst *B,
     STPROF(B, TP_BORDERS, extend_borders(e, e->rec));
     if (stair_stash_picture(B, is_ref ? 2 : 0, e->rbsp, &sm, e->cur_disp) < 0)
         return -1;
-    stair_record_replay(B, e->rec, e->cur_disp);
+    stair_record_replay(B, e->rec, e->cur_disp, recon_raw(e, is_ref));
     return 0;
 }
 
@@ -15394,7 +15448,7 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
     y264_me_set_hpel((const y264_hpel_ref_t *)f->hpel_ctx, f->hpel_n, f->hpel_stride);
     y264_emit_job_t *job;
     STPROF(B, TP_ANALYZE, job = y264_frame_analyze(f));
-    if (L->dblk)
+    if (L->dblk && !L->raw)
         STPROF(B, TP_DEBLOCK, y264_deblock_frame(f));
     /* Recon replay, coding order (recorded here; FIRED at the drain, on the
  * API thread). The FIRST B of a burst always list-1-references the anchor,
@@ -15403,7 +15457,7 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
     if (stair_refb_join(e, B) < 0)          /* v5: its NAL precedes this leaf's */
         return -1;
     stair_record_anchor_out(B);
-    stair_record_replay(B, f->rec, L->disp);
+    stair_record_replay(B, f->rec, L->disp, L->raw);
     g_ew_site = 9;
     if (stair_bemit_drain(e, B) < 0)        /* previous B's NAL, coding order */
         return -1;
@@ -15510,7 +15564,7 @@ static int stair_refb_join(yah264_encoder_t *e, struct stair_burst *B)
     stair_record_anchor_out(B);
     if (stair_stash_picture(B, 2, L->g.rbsp, &L->sm, L->disp) < 0)
         return -1;
-    stair_record_replay(B, L->f.rec, L->disp);
+    stair_record_replay(B, L->f.rec, L->disp, L->raw);
     return 0;
 }
 
@@ -15574,7 +15628,7 @@ static int stair_run_pair(yah264_encoder_t *e, struct stair_burst *B,
             { slice_overflow_warn(); return -1; }                  /* CAVLC overflow: mirrors serial ret 0 */
         if (stair_stash_picture(B, 0, L->g.rbsp, &L->sm, L->disp) < 0)
             return -1;
-        stair_record_replay(B, L->f.rec, L->disp);
+        stair_record_replay(B, L->f.rec, L->disp, L->raw);
     }
     return 0;
 }
@@ -17116,7 +17170,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
             downscale(e->lowres_cur, e->lr_w, e->lr_h, src_planes[0], e->pstride[0]);
             lowres_analyse(e);
         }
-        if (!lren && e->lr_bufhp[0][0]) {       /* a ring entry has its own */
+        if (!lren && e->lr_bufhp[0][0] && !lr_sparse(e)) {       /* a ring entry has its own */
             pixel *const *hp = e->lr_bufhp[e->lowres_cur == e->lr_buf0 ? 0 : 1];
             lr_hp_build(hp, src_planes[0], e->pstride[0], e->padded_w, e->padded_h, e->lr_w, e->lr_h);
         }
@@ -17627,7 +17681,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
 int yah264_encoder_get_recon(yah264_encoder_t *e, yah264_picture_t *pic)
 {
     if (e && e->hw) return -1;
-    if (!e || !pic || e->frame_count == 0)
+    if (!e || !pic || e->frame_count == 0 || e->rec_raw)
         return -1;
     pic->csp = e->param.csp;
     pic->width = e->width;
@@ -18016,6 +18070,7 @@ struct sc_scan {
     long *icost, *pzero;
     long *pex;                   /* exact previous-frame cost by slot, -1 = not computed (NULL = no cache) */
     int ipen;                    /* the lowres intra penalty (lr_intra_penalty) */
+    int sparse;                  /* lr_sparse_p */
     int mask;                    /* frame i lives in slot i & mask: -1 = one slot per frame
                                   * (the whole-input scan), 2^k-1 = a ring (the streamed one) */
 };
@@ -18063,16 +18118,23 @@ static void sc_cost_task(void *ctx, int tid, int i)
     (void)tid;
     const pixel *cur = c->lr[SCX(c, i)], *prev = i > 0 ? c->lr[SCX(c, i - 1)] : NULL;
     int32_t *di = c->dintra[SCX(c, i)];
-    long ic = 0, pz = 0;
+    long ic = 0, pz = 0, last = 0;
     for (int my = 0; my < c->hmb; my++)
         for (int mx = 0; mx < c->wmb; mx++) {
+            int b = my * c->wmb + mx;
+            if (c->sparse && lr_prev_skip(c->sparse, mx, my)) {
+                di[b] = di[b - 1];
+                ic += di[b];
+                pz += last;
+                continue;
+            }
             size_t off = (size_t)(my * 8) * c->lr_w + mx * 8;
             const pixel *sb = cur + off;
             long ii = blk8_intra_dispatch_p(sb, c->lr_w, mx, my, prev ? prev + off : NULL, LR_I10_MODE, c->ipen);
             long pp = prev ? blk8_satd(sb, c->lr_w, prev + off, c->lr_w) : ii;
-            di[my * c->wmb + mx] = (int32_t)ii;
+            di[b] = (int32_t)ii;
             ic += ii;
-            pz += ii < pp ? ii : pp;
+            pz += last = ii < pp ? ii : pp;
         }
     c->icost[SCX(c, i)] = ic;
     c->pzero[SCX(c, i)] = pz;
@@ -18089,14 +18151,18 @@ static void sc_exact_row(void *ctx, int tid, int my)
     struct sc_exact *x = ctx;
     struct sc_scan *c = x->c;
     (void)tid;
-    long pc = 0;
+    long pc = 0, last = 0;
     for (int mx = 0; mx < c->wmb; mx++) {
+        if (c->sparse && lr_prev_skip(c->sparse, mx, my)) {
+            pc += last;
+            continue;
+        }
         int mvx, mvy;
         const pixel *sb = x->cur + (size_t)(my * 8) * c->lr_w + mx * 8;
         long ii = x->di[my * c->wmb + mx];
         long pp = blk8_inter(sb, c->lr_w, x->ref, c->lr_w,
                              c->lr_w, c->lr_h, mx * 8, my * 8, &mvx, &mvy);
-        pc += ii < pp ? ii : pp;
+        pc += last = ii < pp ? ii : pp;
     }
     x->rowpc[my] = pc;
 }
@@ -18198,6 +18264,7 @@ static int scan_core(const yah264_param_t *param,
     c.lr_w = c.wmb * 16 / 2;
     c.lr_h = c.hmb * 16 / 2;
     c.ipen = lr_intra_penalty(param);
+    c.sparse = lr_sparse_p(param);
     c.src = luma; c.sstride = stride;
     c.mask = -1;
 
@@ -18302,6 +18369,7 @@ yah264_cutscan_t *yah264_cutscan_open(const yah264_param_t *param, int depth)
     c->lr_w = c->wmb * 16 / 2;
     c->lr_h = c->hmb * 16 / 2;
     c->ipen = lr_intra_penalty(param);
+    c->sparse = lr_sparse_p(param);
     c->mask = SCS_RING - 1;
     c->lr = s->lr; c->dintra = s->dintra;
     c->icost = s->icost; c->pzero = s->pzero; c->pex = s->pex;
@@ -18409,6 +18477,7 @@ yah264_shotscan_t *yah264_shotscan_open(const yah264_param_t *param, int depth,
     c->lr_w = c->wmb * 16 / 2;
     c->lr_h = c->hmb * 16 / 2;
     c->ipen = lr_intra_penalty(param);
+    c->sparse = lr_sparse_p(param);
     /* the step reads back to frame i-4 and on to i+1, and a push lands a
      * whole batch before stepping the frame ahead of it */
     int ring = 8;
@@ -18579,6 +18648,9 @@ int yah264_shotscan_signature(const yah264_param_t *param, char *buf, int cap)
      * 10-bit samples from being reused. 8-bit lines are left as they were. */
     if (Y264_BIT_DEPTH > 8 && n >= 0 && n < cap)
         n += snprintf(buf + n, (size_t)(cap - n), " lr-scale=8");
+    /* costs from part of the blocks place other cuts */
+    if (lr_sparse_p(param) && n >= 0 && n < cap)
+        n += snprintf(buf + n, (size_t)(cap - n), " lr-blocks=1/%d", lr_sparse_p(param));
     return n < 0 || n >= cap ? -1 : n;
 }
 

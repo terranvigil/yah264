@@ -8,6 +8,8 @@
  * breaks on a constant field, out-of-range output).
  */
 #include "dsp/interp.h"
+#include "dsp/metrics.h"
+#include "encoder/motion.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,6 +138,36 @@ int main(void)
                 }
         }
     }
+
+    /* SATD of a bi-prediction off the half-pel planes, against the built one */
+    static pixel hpel[2][3][sizeof(plane_buf) / sizeof(pixel)];
+    static int32_t scratch[(size_t)BSTRIDE * (PH + 2 * Y264_LUMA_BORDER + 5)];
+    const pixel *bref[2] = { ref, flat };
+    y264_hpel_ref_t hp[2];
+    y264_dsp_init();
+    for (int l = 0; l < 2; l++) {
+        pixel *h[3];
+        for (int k = 0; k < 3; k++)
+            h[k] = hpel[l][k] + (size_t)Y264_LUMA_BORDER * BSTRIDE + Y264_LUMA_BORDER;
+        y264_mc_build_hpel(h[0], h[1], h[2], BSTRIDE, bref[l], BSTRIDE, PW, PH, Y264_LUMA_BORDER, scratch, BSTRIDE);
+        hp[l] = (y264_hpel_ref_t){ bref[l], h[0], h[1], h[2] };
+    }
+    y264_me_set_hpel(hp, 2, BSTRIDE);
+    pixel bsrc[256];
+    for (int i = 0; i < 256; i++) bsrc[i] = rnd8();
+    for (int v = -9; v <= 9 && !fails; v++)
+        for (int w = -9; w <= 9; w++) {
+            const int mv0[2] = { v, w }, mv1[2] = { w - 3, v + 1 };
+            pixel a[256], b[256];
+            y264_mc_luma(a, 16, bref[0], BSTRIDE, PW, PH, 12, 12, mv0[0], mv0[1], 16, 16);
+            y264_mc_luma(b, 16, bref[1], BSTRIDE, PW, PH, 12, 12, mv1[0], mv1[1], 16, 16);
+            for (int i = 0; i < 256; i++) a[i] = (pixel)((a[i] + b[i] + 1) >> 1);
+            int got = y264_me_satd_bi(bsrc, 16, bref[0], bref[1], BSTRIDE, PW, PH, 12, 12, mv0, mv1);
+            int want = (mv0[0] | mv0[1] | mv1[0] | mv1[1]) & 1 ? -1 : y264_dsp.satd16x16(bsrc, 16, a, 16);
+            CHECK(got == want, "bi SATD at (%d,%d) (%d,%d): %d vs %d", mv0[0], mv0[1], mv1[0], mv1[1], got, want);
+        }
+    const int far0[2] = { 4 * (PW + Y264_LUMA_BORDER), 0 }, zero[2] = { 0, 0 };
+    CHECK(y264_me_satd_bi(bsrc, 16, bref[0], bref[1], BSTRIDE, PW, PH, 12, 12, far0, zero) == -1, "bi SATD past the border");
 
     if (fails) {
         printf("test_mc: %d failure(s)\n", fails);

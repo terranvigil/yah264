@@ -69,6 +69,9 @@ RD, and 16x8 and 8x16 are searched.
 
 ### Direct mode and `--direct auto`
 
+At `--subme 1`, auto is spatial and doesn't vote. The rest of this section is
+about `--subme 2` and up.
+
 Because clause 8.4.1.2.2 fixes the spatial direct vector, the encoder only
 chooses the slice's mode flag and whether each macroblock uses direct.
 
