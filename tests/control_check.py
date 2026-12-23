@@ -133,7 +133,6 @@ def main():
             p.stdin.flush()
             time.sleep(0.002)
         os.close(wr)
-        p.stdin.close()
         out, err = p.communicate()
         err = err.decode()
         if p.returncode != 0:
@@ -440,7 +439,6 @@ def main():
             p.stdin.flush()
             time.sleep(0.002)
         os.close(wr)
-        p.stdin.close()
         _, err = p.communicate()
         log = [l.strip() for l in open(lsl)] if os.path.exists(lsl) else []
         rp, rfs = os.path.join(d, "ls2.264"), os.path.join(d, "ls2.json")
