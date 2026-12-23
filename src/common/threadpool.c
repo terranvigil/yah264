@@ -1473,8 +1473,8 @@ ntp_pool_t *ntp_pool_create(int nthreads)
 
     for (int i = 0; i < nthreads; i++) {
         void **a = malloc(2 * sizeof(void *));
-        a[0] = p; a[1] = (void *)(intptr_t)i;
-        if (pthread_create(&p->threads[i], NULL, worker_main, a) != 0) {
+        if (a) { a[0] = p; a[1] = (void *)(intptr_t)i; }
+        if (!a || pthread_create(&p->threads[i], NULL, worker_main, a) != 0) {
             free(a);
             /* tear down the workers already started */
             pthread_mutex_lock(&p->mtx);

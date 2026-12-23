@@ -839,6 +839,8 @@ struct yah264_encoder {
     int      nzones;
     yah264_frame_force_t *forces;           /* yah264_encoder_set_frame_forces, sorted by disp; NULL = none */
     int      nforces;
+    _Atomic int oom;                        /* a frame lost its records: every encode call fails */
+    int short_mem;                          /* an allocation failed: the reason, if a call then fails */
     int      force_fail;                    /* a forced type the lookahead could not place:
  * frame number + 1, checked by the next encode call */
     double   crf_max;                       /* param.crf_max, 0 = unset (resolved at open) */
