@@ -148,6 +148,7 @@ endif
 if rc_python.found() and host_machine.system() == 'linux' and get_option('b_sanitize') == 'none'
   test('oom', rc_python,
     args : [files('oom_check.py'), yah264_cli_exe],
+    is_parallel : false,        # its load would skew the CPU ratios in preset
     timeout : 300)
 endif
 
