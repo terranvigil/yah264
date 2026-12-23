@@ -369,10 +369,8 @@ int y264_ssd_16xh_sse4(const uint8_t *a, int as, const uint8_t *b, int bs, int h
     __m128i acc = z;
     for (int y = 0; y < h; y++) {
         __m128i va = y264_ld128(a + y * as), vb = y264_ld128(b + y * bs);
-        __m128i dl = _mm_sub_epi16(_mm_unpacklo_epi8(va, z),
-                                   _mm_unpacklo_epi8(vb, z));
-        __m128i dh = _mm_sub_epi16(_mm_unpackhi_epi8(va, z),
-                                   _mm_unpackhi_epi8(vb, z));
+        __m128i d = _mm_or_si128(_mm_subs_epu8(va, vb), _mm_subs_epu8(vb, va));
+        __m128i dl = _mm_unpacklo_epi8(d, z), dh = _mm_unpackhi_epi8(d, z);
         acc = _mm_add_epi32(acc, _mm_add_epi32(_mm_madd_epi16(dl, dl),
                                                _mm_madd_epi16(dh, dh)));
     }
@@ -407,15 +405,14 @@ void y264_ssdsum4x4_16_sse4(const uint8_t *a, int as, const uint8_t *b, int bs,
                             uint32_t e[16], int32_t sum[16])
 {
     const __m128i z = _mm_setzero_si128(), one = _mm_set1_epi16(1);
+    const __m128i pm = _mm_set1_epi16((short)0xff01);   /* bytes (1, -1) */
     for (int r = 0; r < 4; r++) {
         __m128i el = z, eh = z, sl = z, sh = z;
         for (int y = 0; y < 4; y++) {
             __m128i va = y264_ld128(a + (4 * r + y) * as);
             __m128i vb = y264_ld128(b + (4 * r + y) * bs);
-            __m128i dl = _mm_sub_epi16(_mm_unpacklo_epi8(va, z),
-                                       _mm_unpacklo_epi8(vb, z));
-            __m128i dh = _mm_sub_epi16(_mm_unpackhi_epi8(va, z),
-                                       _mm_unpackhi_epi8(vb, z));
+            __m128i dl = _mm_maddubs_epi16(_mm_unpacklo_epi8(va, vb), pm);
+            __m128i dh = _mm_maddubs_epi16(_mm_unpackhi_epi8(va, vb), pm);
             el = _mm_add_epi32(el, _mm_madd_epi16(dl, dl));
             eh = _mm_add_epi32(eh, _mm_madd_epi16(dh, dh));
             sl = _mm_add_epi16(sl, dl);

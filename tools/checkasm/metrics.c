@@ -1057,6 +1057,16 @@ static int ssdsum_group(ssdsumfn k16, ssdsumfn k8, const char *tag)
             ca_pg_free(&gb);
         }
     }
+    for (int big = 0; big <= 1 && ca_bench; big++) {        /* ref: the plain SSD alone */
+        int n = big ? 16 : 8;
+        uint32_t e[16]; int32_t sm[16];
+        volatile int s_ = 0;
+        char lab[40];
+        snprintf(lab, sizeof(lab), "ssdsum4x4_%d%s", n, tag);
+        CA_BENCH2(lab, ((big ? k16 : k8)(pa, STRIDE, pb, STRIDE, e, sm), s_ += sm[0]),
+                  s_ += ssd_ref(pa, STRIDE, pb, STRIDE, n, n));
+        (void)s_;
+    }
     return bad;
 }
 #endif
