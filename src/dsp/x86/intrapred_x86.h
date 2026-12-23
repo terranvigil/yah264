@@ -409,20 +409,22 @@ static inline int y264_i8_edge_regs(const pixel *rec, int stride, int have_top,
     return (3 * rtl + rl0 + 2) >> 2;
 }
 
+/* l7..l0 in bytes 7-14 and the corner in 15: what the flat view has before t0 */
+static inline __m128i y264_i8_edge_low(__m128i lf, int tl)
+{
+    return _mm_insert_epi8(_mm_shuffle_epi8(lf,
+        _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, 7, 6, 5, 4, 3, 2, 1, 0, -1)), tl, 15);
+}
+
 /* The flat view { l7..l0, tl, t0..t15, t15, t15, 0... } from those registers.
  * The left column goes in reversed; the two tail replications fold DDL's
  * endpoint into the ordinary filter, as in the scalar builder. */
 static inline void y264_i8_edge_flat(pixel f[32], __m128i tf, __m128i lf, int tl)
 {
-    const __m128i z = _mm_setzero_si128();
-    _mm_storeu_si128((__m128i *)(void *)f, z);
-    _mm_storeu_si128((__m128i *)(void *)(f + 16), z);
-    _mm_storel_epi64((__m128i *)(void *)f,
-        _mm_shuffle_epi8(lf, _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0,
-                                           -1, -1, -1, -1, -1, -1, -1, -1)));
-    f[8] = (pixel)tl;
-    _mm_storeu_si128((__m128i *)(void *)(f + 9), tf);
-    f[25] = f[26] = (pixel)_mm_extract_epi8(tf, 15);
+    _mm_storeu_si128((__m128i *)(void *)f,
+                     _mm_alignr_epi8(tf, y264_i8_edge_low(lf, tl), 7));
+    _mm_storeu_si128((__m128i *)(void *)(f + 16), _mm_shuffle_epi8(tf,
+        _mm_setr_epi8(7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 15, -1, -1, -1, -1, -1)));
 }
 
 /* ---- the six directional modes from one filter pass ----------------------- *
@@ -508,28 +510,51 @@ enum {
 
 /* HU's window: F[0..5], H[0..6], the bottom-left sample, the corner
  * (l6 + 3*l7 + 2) >> 2, and a spare byte nothing reads. */
-static inline __m128i y264_i8_hu_window(__m128i flo, __m128i hlo, const pixel e[32])
+static inline __m128i y264_i8_hu_window(__m128i flo, __m128i hlo, int l7, int l6)
 {
     __m128i s = _mm_or_si128(
         _mm_and_si128(flo, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 0, 0,
                                          0, 0, 0, 0, 0, 0, 0, 0)),
         _mm_slli_si128(hlo, 6));
-    s = _mm_insert_epi8(s, e[0], 13);
-    return _mm_insert_epi8(s, (e[1] + 3 * e[0] + 2) >> 2, 14);
+    s = _mm_insert_epi8(s, l7, 13);
+    return _mm_insert_epi8(s, (l6 + 3 * l7 + 2) >> 2, 14);
+}
+
+/* The six filter windows of the flat edge, at offsets 0, 1, 2 and 9, 10, 11. */
+struct y264_i8_win { __m128i a0, b0, c0, a1, b1, c1; int l7, l6; };
+
+/* from the array's two halves as y264_i8_edge_flat stored them: a load across
+ * both stores would stall */
+static inline struct y264_i8_win y264_i8_win_load(const pixel e[32])
+{
+    __m128i lo = y264_ld128(e), hi = y264_ld128(e + 16);
+    return (struct y264_i8_win){ lo, _mm_alignr_epi8(hi, lo, 1),
+                                 _mm_alignr_epi8(hi, lo, 2), _mm_alignr_epi8(hi, lo, 9),
+                                 _mm_alignr_epi8(hi, lo, 10), _mm_alignr_epi8(hi, lo, 11),
+                                 e[0], e[1] };
+}
+
+/* the same windows from y264_i8_edge_regs' registers */
+static inline struct y264_i8_win y264_i8_win_regs(__m128i tf, __m128i lf, int tl)
+{
+    __m128i lo = y264_i8_edge_low(lf, tl);
+    return (struct y264_i8_win){
+        _mm_alignr_epi8(tf, lo, 7), _mm_alignr_epi8(tf, lo, 8), _mm_alignr_epi8(tf, lo, 9), tf,
+        _mm_shuffle_epi8(tf, _mm_setr_epi8(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15)),
+        _mm_shuffle_epi8(tf, _mm_setr_epi8(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15, 15)),
+        _mm_extract_epi8(lf, 7), _mm_extract_epi8(lf, 6) };
 }
 
 #define Y264_D6_CTL(row, off) \
     y264_ld128((const uint8_t *)(const void *)(y264_i8_dir6_shuf[row] + (off)))
 
-static inline void y264_i8_dir6_x86(pixel out[6][64], const pixel e[32])
+static inline void y264_i8_dir6_x86(pixel out[6][64], struct y264_i8_win w)
 {
-    __m128i a0 = y264_ld128(e), b0 = y264_ld128(e + 1), c0 = y264_ld128(e + 2);
-    __m128i a1 = y264_ld128(e + 9), b1 = y264_ld128(e + 10), c1 = y264_ld128(e + 11);
-    __m128i flo = _mm_avg_epu8(y264_hadd_u8(a0, c0), b0);
-    __m128i fhi = _mm_avg_epu8(y264_hadd_u8(a1, c1), b1);
-    __m128i hlo = _mm_avg_epu8(a0, b0);
-    __m128i hhi = _mm_avg_epu8(a1, b1);
-    __m128i hu = y264_i8_hu_window(flo, hlo, e);
+    __m128i flo = _mm_avg_epu8(y264_hadd_u8(w.a0, w.c0), w.b0);
+    __m128i fhi = _mm_avg_epu8(y264_hadd_u8(w.a1, w.c1), w.b1);
+    __m128i hlo = _mm_avg_epu8(w.a0, w.b0);
+    __m128i hhi = _mm_avg_epu8(w.a1, w.b1);
+    __m128i hu = y264_i8_hu_window(flo, hlo, w.l7, w.l6);
 
     for (int k = 0; k < 64; k += 16) {
         _mm_storeu_si128((__m128i *)(void *)(out[0] + k),

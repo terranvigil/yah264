@@ -476,7 +476,13 @@ static int run_intra8x8_dir6(const char *name, dir6_fn kern, dir6rec_fn kern_rec
             ca_pg_free(&g);
         }
         y264_intra8x8_edge_c(&ed, rec + PORG, STRIDE, 1, 1, 1, 0);
+        char lab[48];
+        snprintf(lab, sizeof(lab), "%s from rec", name);
         CA_BENCH2(name, kern(out, ed.f), {
+                      pixel o2[6][64];
+                      y264_intra8x8_dir6_c(o2, &ed);
+                  });
+        CA_BENCH2(lab, kern_rec(out, rec + PORG, STRIDE), {
                       pixel o2[6][64];
                       y264_intra8x8_dir6_c(o2, &ed);
                   });
