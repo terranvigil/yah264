@@ -70,9 +70,10 @@ y264 --input-y4m in.y4m --crf 21 --vbv-maxrate 6000 --vbv-bufsize 12000 -o out.2
 ```
 
 Easy titles encode at CRF 21 and come out small. Because hard titles stay under
-the ceiling, nothing ends up undeliverable. Each GOP after the first assumes a
-half-full buffer. That keeps concatenated segments safe at the cost of a few bits. Short
-keyints run hot, so aim the cap low on two-second segments.
+the ceiling, nothing ends up undeliverable. When GOPs are coded in parallel, each
+one after the first assumes a buffer about three quarters full. That keeps
+concatenated segments safe at the cost of a few bits. Short keyints run hot, so
+aim the cap low on two-second segments.
 
 Broadcast and live target a rate: pair the VBV flags with `--bitrate`. A cap
 equal to the target gives CBR. A higher cap gives capped VBR.

@@ -6,10 +6,11 @@
 # over the inputs a recon-match gate never sees: odd sizes (33x17, 16x16, 8x8),
 # one- and two-frame clips with B-frames on, keyint 1, qp 0, tiny and huge
 # bitrates, 4:2:2, 4:4:4, 10-bit (native and upshifted from 8), CBR, 2-pass,
-# direct temporal, the hardware backend, at 1 to 12 threads. Found two memory bugs on 2026-09-04 (a one-row frame's
+# direct temporal, the hardware backend, at 1 to 12 threads. One threaded encode
+# with --frame-stats runs under ThreadSanitizer. Found two memory bugs on 2026-09-04 (a one-row frame's
 # half-pel band, a 4:2:2 B snapshot) that 318 conformance cells had not.
 #
-#   scripts/san_matrix.sh            # builds build-san/ (once), runs 26 cases
+#   scripts/san_matrix.sh            # builds build-san/ and build-tsan/ (once)
 #   FF=/path/to/ffmpeg scripts/san_matrix.sh
 #
 # Exit status is the number of cases with a sanitiser report or a failed
@@ -25,10 +26,10 @@ export ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 UBSAN_OPTIONS=print_stacktra
 run() { # label, args...
   local label=$1; shift
   out=$( "$@" 2>&1 >/dev/null ); rc=$?
-  errs=$(echo "$out" | grep -cE "ERROR: AddressSanitizer|runtime error:|SUMMARY:")
+  errs=$(echo "$out" | grep -cE "ERROR: AddressSanitizer|WARNING: ThreadSanitizer|runtime error:|SUMMARY:")
   echo "$label rc=$rc san=$errs"; { [ "$errs" -gt 0 ] || [ "$rc" -ne 0 ]; } && BAD=$((BAD+1))
   [ "$errs" -eq 0 ] && [ "$rc" -ne 0 ] && echo "$out" | grep -m1 . | sed 's/^/    /'
-  [ $errs -gt 0 ] && echo "$out" | grep -E "runtime error|ERROR: AddressSanitizer|#[0-3] " | head -12 | sed 's/^/    /'
+  [ $errs -gt 0 ] && echo "$out" | grep -E "runtime error|ERROR: AddressSanitizer|WARNING: ThreadSanitizer|#[0-3] " | head -12 | sed 's/^/    /'
 }
 # synthetic odd inputs
 mk() { $FF -v error -y -f lavfi -i "testsrc2=size=$1:rate=25" -frames:v $2 -pix_fmt $3 $4; }
@@ -164,4 +165,11 @@ run "band precomp t4" env Y264_BAND_PRECOMP=1 $Y --input-y4m $C/foreman_cif.y4m 
 # CLI does not, and the escape has to unwrite what the ladder wrote.
 run "preset settle t4" $Y --input-y4m $C/foreman_cif.y4m --frames 40 --crf 32 --preset veryfast --threads 4 -o /dev/null
 run "preset settle off t8" $Y --input-y4m $C/bus_cif.y4m --frames 40 --crf 32 --preset veryfast --no-lr-settle --threads 8 -o /dev/null
+# --frame-stats records are filled by frame threads while the caller drains them.
+# A race there rarely shows in the output, so this one runs under
+# ThreadSanitizer, which needs vm.mmap_rnd_bits=28 or less on Linux.
+T=build-tsan
+[ -f $T/build.ninja ] || meson setup $T -Ddev_knobs=true -Db_sanitize=thread -Dbuildtype=debugoptimized -Db_lundef=false > $S/tsan-setup.log 2>&1
+ninja -C $T cli/y264 > $S/tsan-build.log 2>&1 || { echo TSAN-BUILD-FAIL; tail -5 $S/tsan-build.log; }
+run "tsan capped stats" $T/cli/y264 --input-y4m $C/foreman_cif.y4m --frames 40 --crf 18 --vbv-maxrate 300 --vbv-bufsize 600 --slices 4 --threads 8 --dump-recon /dev/null --frame-stats $S/a6wd/fs.json -o /dev/null
 echo "SAN-DONE: $BAD case(s) with reports"; exit $BAD

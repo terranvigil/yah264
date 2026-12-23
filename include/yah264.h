@@ -293,7 +293,9 @@ typedef struct {
  *
  * 5 = the parameter struct grows: lag_threads is appended.
  *
- * 6 = the parameter struct grows: no_mbtree is appended. */
+ * 6 = the parameter struct grows: no_mbtree is appended. A CRF caller that
+ * sets rc.vbv_seg_join must now also call yah264_encoder_vbv_handoff on the
+ * segment before it. */
 #define YAH264_ABI_VERSION         6
 
 /* rc.method. CQP/CRF/ABR carry x264's values. 2PASS is ours; see above.   [x264-ok] */
@@ -555,12 +557,10 @@ typedef struct {
  * it. Setting this says "something precedes me in the output", and the
  * encoder starts the buffer at the handoff occupancy instead of full.
  *
- * Concatenation is then safe by induction, and the reason it needs only
- * one flag is that the handoff level is chosen to be vbv_fill_budget's
- * own fixed point. That budget solves for a frame that lands the
- * occupancy back on vbv_size/2 and allows a climb when it is below, so
- * a segment starting there is a segment starting at the level its own
- * rate loop returns to. It exits there without being told to.
+ * Concatenation is then safe by induction where every segment leaves
+ * the buffer at that level or above. An encoder doesn't know which frame
+ * ends its segment, so a caller that sets this under a bitrate or under
+ * CRF must also call yah264_encoder_vbv_handoff on the segment before.
  *
  * The level is therefore NOT a parameter. A caller that picked one
  * independently of the encoder could silently disagree with it, and a
@@ -1395,10 +1395,11 @@ typedef struct yah264_rc_state {
     (offsetof(yah264_rc_state_t, last_anchor_type) + sizeof(int))
 
 /* Export the ABR state after the flush (all frames accounted). out->size must
- * be set (see above). Returns 0 and out->valid = 1 for an ABR instance, and
- * for a pass 2 or 3 under a VBV, whose export carries the buffer occupancy
- * and its spend against its budget; -1 otherwise, with out->valid = 0 when
- * out->size is accepted and nothing written when it is not. */
+ * be set (see above). Returns 0 and out->valid = 1 for an ABR instance, for
+ * CRF under a VBV, whose export carries the buffer occupancy, and for a pass 2
+ * or 3 under a VBV, whose export adds its spend against its budget; -1
+ * otherwise, with out->valid = 0 when out->size is accepted and nothing
+ * written when it is not. */
 YAH264_EXPORT int yah264_encoder_rc_state(const yah264_encoder_t *enc, yah264_rc_state_t *out);
 
 /* --- ABR state carried across GOP-parallel encoder instances ---------------
@@ -1411,22 +1412,25 @@ YAH264_EXPORT int yah264_encoder_rc_state(const yah264_encoder_t *enc, yah264_rc
  * export and this instance's first frame (GOPs still in flight), which the
  * import credits at the target rate. A pass 2 or 3 under a VBV imports the
  * occupancy (below) and the exporter's spend past its budget, which comes
- * off this instance's. Returns 0, or -1 if
- * the instance is neither, has already coded a frame, or the state is not
- * valid or its size is not accepted (nothing changes). Functions only, so the
- * parameter struct's layout is unchanged. */
+ * off this instance's. CRF under a VBV imports the buffer and what its
+ * plan has measured (below).
+ * Returns 0, or -1 if the instance is none of these, has already coded a
+ * frame, or the state is not valid or its size is not accepted (nothing
+ * changes). Functions only, so the parameter struct's layout is unchanged. */
 YAH264_EXPORT int yah264_encoder_rc_import(yah264_encoder_t *enc, const yah264_rc_state_t *state,
                                         int frames_ahead);
 /* With frames_ahead == 0 the import also continues the exporter's VBV buffer
  * at its exact occupancy: the exporter is the segment immediately before this
  * one in the output, so its final occupancy IS this segment's starting one.
  * With frames ahead it is not, and the instance keeps the handoff assumption
- * of rc.vbv_seg_join. */
+ * of rc.vbv_seg_join. A CRF instance under a VBV takes nothing but the buffer
+ * and what its plan has measured, so it imports only with frames_ahead == 0. */
 
 /* --- VBV handoff at the END of a segment ------------------------------------
  * rc.vbv_seg_join lets a segment assume it starts at the handoff occupancy
- * rather than full: half the buffer, or for a two-pass pass 2 the level its
- * GOP split planned. That assumption is only sound if the
+ * rather than full: just under three quarters of the buffer under CRF, half
+ * under a bitrate, or for a two-pass pass 2 the level its GOP split planned.
+ * That assumption is only sound if the
  * segment before it really did exit at or above that level, which is what this
  * asks of an instance: it will code `nframes` frames and the segment after it
  * starts from the handoff assumption, so steer the buffer to end at or above

@@ -1293,12 +1293,30 @@ static int ctl_zone_qp(const yah264_encoder_t *e, int q)
     return s && s->zone_on ? q + (int)s->zone_off : q;
 }
 
-int frame_qp(const yah264_encoder_t *e, int type, int is_ref)
+/* the frame type's QP offset from the base */
+int frame_casc(const yah264_encoder_t *e, int type, int is_ref)
 {
     /* PAFF: a frame's type applies to its pair, and the QP cascade is the
  * frame's. The one place the two disagree is the second field of an I
  * frame, coded as a P field and quantised as an I one -- see fld_rc_type. */
     if (e->fld_pic && e->fld_rc_type >= 0) type = e->fld_rc_type;
+    return type == 0 ? -3 : type == 2 ? frame_b_casc(e, is_ref) : 0;
+}
+
+/* the frame's base QP with its zone's offset, before the frame type and the
+ * coded-QP bounds */
+int frame_zone_qp(const yah264_encoder_t *e)
+{
+    int q = e->qp;
+    if (e->nzones) {                                /* the orchestrator's per-range offset */
+        const yah264_zone_t *z = zone_at(e, e->cur_disp);
+        if (z) q = zone_base_qp(z, q);
+    }
+    return ctl_zone_qp(e, q);
+}
+
+int frame_qp(const yah264_encoder_t *e, int type, int is_ref)
+{
     /* A forced QP is ABSOLUTE and it is the last word: it lands here, ahead of
  * the zone offset, the frame-type cascade and the coded-QP bounds, because
  * the caller asked for a number and not for a starting point. The VBV is
@@ -1307,16 +1325,10 @@ int frame_qp(const yah264_encoder_t *e, int type, int is_ref)
     int fq = forced_qp(e);
     if (fq >= 0)
         return fq;
-    int q = e->qp;
-    if (e->nzones) {                                /* the orchestrator's per-range offset */
-        const yah264_zone_t *z = zone_at(e, e->cur_disp);
-        if (z) q = zone_base_qp(z, q);
-    }
-    q = ctl_zone_qp(e, q);
+    int q = frame_zone_qp(e);
     if (e->tp_pass >= 2)                            /* 2-pass sets the coded QP directly */
         return qp_bound(e, q);
-    if (type == 0) q -= 3;
-    else if (type == 2) q += frame_b_casc(e, is_ref);
+    q += frame_casc(e, type, is_ref);
     /* --crf-max, read on the CODED QP. The buffer raises the BASE, and the
  * frame-type cascade then sits on top of it, so a ceiling applied to the
  * base alone is a ceiling every B frame steps over -- measured at 37 on a
@@ -1331,13 +1343,21 @@ int frame_qp(const yah264_encoder_t *e, int type, int is_ref)
             if (z) qpre = zone_base_qp(z, qpre);
         }
         qpre = ctl_zone_qp(e, qpre);
-        if (type == 0) qpre -= 3;
-        else if (type == 2) qpre += frame_b_casc(e, is_ref);
+        qpre += frame_casc(e, type, is_ref);
         int ceiling = (int)e->crf_max;
         q = qpre > ceiling ? qpre : ceiling;
     }
     q = qp_bound(e, q);
     return q;
+}
+
+/* capped CRF: how far --qpmin holds the coded QP over what the base QP asks for */
+int frame_qpmin_hold(const yah264_encoder_t *e, int type, int is_ref)
+{
+    if (!vbv_seg_on(e) || forced_qp(e) >= 0 || qp_bound(e, 0) == 0)
+        return 0;
+    int q = frame_zone_qp(e) + frame_casc(e, type, is_ref), held = qp_bound(e, q);
+    return held > q ? held - q : 0;
 }
 
 /* Estimate an explicit luma weight+offset for a P frame from the frame-level DC
@@ -2289,10 +2309,13 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     if (e->fld_pic) { fld_mvn /= 2; fld_mv0 = (size_t)e->fld_parity * fld_mvn; }
     int fqp = frame_qp(e, type, is_ref);
     int fcqp = y264_chroma_qp(fqp, e->param.chroma_qp_index_offset);
-    if (!(e->fld_pic && e->fld_second) &&
-        e->fstats_count < (int)(sizeof e->fstats / sizeof e->fstats[0])) {
-        yah264_frame_stats_t *st = &e->fstats[e->fstats_count++];
-        st->disp = e->cur_disp; st->type = type; st->is_idr = is_idr; st->is_ref = is_ref; st->qp = fqp;
+    if (!(e->fld_pic && e->fld_second)) {
+        pthread_mutex_lock(&e->fstats_mx);
+        if (e->fstats_count < (int)(sizeof e->fstats / sizeof e->fstats[0])) {
+            yah264_frame_stats_t *st = &e->fstats[e->fstats_count++];
+            st->disp = e->cur_disp; st->type = type; st->is_idr = is_idr; st->is_ref = is_ref; st->qp = fqp;
+        }
+        pthread_mutex_unlock(&e->fstats_mx);
     }
     /* num_ref_idx_l0_active for this slice (list 1 stays single-ref for B). */
     const pixel *l0p[16][3];
@@ -3918,12 +3941,12 @@ static int append_slice_nal(yah264_encoder_t *e, size_t *off, int ref_idc, int t
 }
 
 /* a NAL's size on the wire, n as written. a slice's emulation bytes follow
- * its payload, which a rate-control replay doesn't produce, so under
- * --nal-hrd (whose buffer charges them) a slice's escape overhead goes
+ * its payload, which a rate-control replay doesn't produce, so where the
+ * buffer charges them (--nal-hrd, capped CRF) a slice's escape overhead goes
  * through the recorder. */
 static size_t nal_wire_size(yah264_encoder_t *e, int type, size_t rbsp_size, size_t n)
 {
-    if (!e->rcr || !e->hrd_on || (type != YAH264_NAL_SLICE && type != YAH264_NAL_SLICE_IDR))
+    if (!e->rcr || !(e->hrd_on || vbv_seg_on(e)) || (type != YAH264_NAL_SLICE && type != YAH264_NAL_SLICE_IDR))
         return n;
     return rbsp_size + (size_t)RCR_VAL(e->rcr, RCR_NALEMU, (double)(n - rbsp_size));
 }
@@ -3967,9 +3990,8 @@ static int append_nal_raw(yah264_encoder_t *e, size_t *off, int ref_idc, int typ
     /* A slice NAL's payload is what the rate ledger fills with; everything
  * else that reaches the stream is framing, which the two-pass ledger
  * charges separately (rcp_fill). A slice's own framing is counted as its
- * start code and header only: its emulation-prevention bytes depend on
- * the payload's content, which a rate-control replay does not have, and
- * they are a few bytes a clip on CABAC streams. */
+ * start code and header only: its emulation-prevention bytes are kept
+ * apart, because only --nal-hrd and capped CRF charge them. */
     /* Filler (type 12, --nal-hrd cbr) is left out: it pads an access unit
  * up to bytes the buffer would otherwise discard at its rim, so charging
  * it moves no ledger, and its size follows the slices' emulation
@@ -5039,6 +5061,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     yah264_encoder_t *e = calloc(1, sizeof(*e));
     if (!e)
         return NULL;
+    pthread_mutex_init(&e->fstats_mx, NULL);
     e->param = *param;
     deblock_auto_resolve(&e->param);
     /* Resolve the budget into the copy the encoder reads from, so every
@@ -5712,19 +5735,12 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             if (init > e->vbv.size) init = e->vbv.size;
             e->vbv.fill = init;
         }
-        /* The handoff level is the CRF+VBV fill goal (vbv_fill_budget) and not
- * a tunable of its own, because the goal is this loop's fixed point: a
- * segment that starts there starts where its own rate loop returns to, and
- * exits there without being told to, which is why composability needs no
- * machinery beyond this line.
- *
- * An explicit exit constraint is deliberately absent under CRF: it was built,
- * measured, and removed on the measurement. Under a bitrate target the budget
- * does not run, so nothing returns the occupancy to the handoff level by
- * itself; a caller that splits a capped ABR encode asks for the exit corridor
- * through yah264_encoder_vbv_handoff instead. */
+        /* The handoff level is the one capped CRF's plan returns to, and half
+         * the buffer in the other modes. Not a parameter: a caller's own
+         * choice could disagree with the loop. A caller that splits a capped
+         * encode holds each segment to it with yah264_encoder_vbv_handoff. */
         rc_knobs_resolve(e);                    /* the fill goal; resolved again below */
-        e->vbv_seg_h = e->rck.vbv_fill_frac * e->vbv.size;
+        e->vbv_seg_h = (vbv_seg_on(e) ? e->rck.vbv_seg_frac - VBV_SEG_MISS : e->rck.vbv_fill_frac) * e->vbv.size;
         /* Under a bitrate target too. The integrator owns the AVERAGE, but
  * nothing about it keeps a GOP from ending with the buffer low, and a
  * per-GOP instance that assumed a full buffer at its start then spent
@@ -12677,12 +12693,17 @@ static double bound_over(yah264_encoder_t *e, const struct slice_map *sm, int ty
 {
     if (late)
         *late = 0.0;
-    double bits = sm_wire_bits(sm);     /* what the buffer is charged */
+    double bits = sm_wire_bits(sm);     /* what the buffer is charged, less emulation bytes */
     /* a pass 2 also charges what its access unit carries ahead of the
      * slices, the parameter sets and SEI of a key */
     if (e->tp_pass >= 2)
         bits += 8.0 * (e->nal_framing - e->nal_framing_seen);
     double over = bits / limit;
+    if (type == 0 && vbv_seg_on(e)) {
+        double share = vbv_key_share(e, bits);
+        if (share > VBV_KEY_SLACK)
+            over = fmax(over, share);
+    }
     /* --nal-hrd: the declared buffer, which also holds the SEIs and the
      * emulation bytes the VBV model leaves out, must hold too */
     if (e->hrd_on) {
@@ -12807,6 +12828,7 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
  * so the cap is on wasted work, not a correctness knob: a frame still over
  * the limit at the ceiling is one the buffer cannot hold, and no quantiser
  * fixes it. */
+    int plan_key = type == 0 && vbv_seg_on(e);
     if (vbv_bounded_now(e)) {
         /* The occupancy this frame is removed FROM. It is the instance's first
  * frame, so under the pipelined path the ledger holds only this frame's
@@ -12815,12 +12837,10 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
  * than by coincidence. */
         double fill = e->rcp_on ? rcp_vbv_vfill_bound(e, 1) : e->vbv.fill;
         double limit = vbv_bound_limit(e, fill);
-        /* capped CRF: a burst the gate's second walk sent serial answers to
-         * the fit test, as it would have pipelined (rate.c, rcp_vbv_gate) */
-        if (e->crf_on && !e->abr_on && !e->tp_pass && e->rcp_on) {
+        if (vbv_seg_on(e) && e->rcp_on) {
             rcp_note_first_build(e, sm_wire_bits(&sm));
-            if (e->rcp_vbv_bstight)
-                limit = vbv_fit_limit(e, fill);
+            if (type != 2)
+                limit = vbv_anchor_limit(e, fill, type);
         }
         /* Capped VBR, an intra frame: it also leaves the reserve the burst
  * plan asks of an intra frame it can price, half the plan's target level
@@ -12843,16 +12863,18 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
  * clamp makes, arrived at from the measured size instead, so a ceiling
  * that did not hold here would be a ceiling the instance's first frame
  * escapes and nothing else does. */
-        int fqp0 = frame_qp(e, type, is_ref), qp0 = e->qp;
+        int fqp0 = frame_qp(e, type, is_ref) - frame_qpmin_hold(e, type, is_ref), qp0 = e->qp;
         /* A forced QP is not a QP the buffer may move, so there is nothing
  * here to try: every re-encode would code the same frame again. */
         /* under --nal-hrd until it fits or the ceiling: noise moves a few
          * percent a step and four tries left it over with no count */
         double kovh = -1.0;     /* what a key's SEIs add over this AU's */
         /* a burst only the gate's second walk sent serial raises in half
-         * steps, twice as many: it answers to the fit test alone, and a full
-         * 1/qscale step past it overshot to QP 51 and starved the burst */
+         * steps, twice as many: a full 1/qscale step past the limit overshot
+         * to QP 51 and starved the burst */
         int tries = e->hrd_on ? 64 : e->rcp_vbv_bstight ? 8 : 4;
+        double was_bits = 0.0;      /* a key's last build, for the slope of its bits */
+        int was_qp = 0;
         for (int k = 0; k < tries && limit > 0.0 && forced_qp(e) < 0; k++) {
             double late;
             double over = bound_over(e, &sm, type, is_idr, is_ref, limit, &kovh, &late);
@@ -12860,10 +12882,18 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
             if (over <= 1.0)
                 break;
             int bump = (int)ceil(6.0 * log2(over));
+            int held = e->qp + frame_qpmin_hold(e, type, is_ref);    /* the base this build coded at */
+            if (plan_key) {
+                double kb = sm_wire_bits(&sm);
+                if (k > 0 && bump >= 4 && was_bits > kb)
+                    bump = (int)ceil(bump / fmin(fmax(6.0 * log2(was_bits / kb) / (held - was_qp), 0.7), 1.0));
+                was_bits = kb;
+                was_qp = held;
+            }
             if (e->rcp_vbv_bstight)
                 bump = (bump + 1) / 2;
             if (bump < 1) bump = 1;
-            int nq = e->qp + bump;
+            int nq = held + bump;
             int cap = fqp0 < qp0 ? 51 + qp0 - fqp0 : 51;   /* intra codes under its base */
             if (nq > cap) nq = cap;
             nq = (int)crf_max_clip(e, qp0, nq, fqp0 - qp0);
@@ -12895,7 +12925,7 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
                     break;
             }
             int good = e->qp;
-            bound_fail = good;
+            bound_fail = held;
             e->qp = nq;
             e->chroma_qp = y264_chroma_qp(nq, e->param.chroma_qp_index_offset);
             if (e->rcp_on)
@@ -12923,12 +12953,14 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
      * reference moves bits far faster than that, so one step can land far
      * under the limit with the buffer full: step back while the frame fits
      * with half its room to spare */
-    if (vbv_bounded_now(e) && e->tp_pass >= 2 && bound_fail >= 0
+    if (vbv_bounded_now(e) && (e->tp_pass >= 2 || plan_key) && bound_fail >= 0
         && e->qp - bound_fail >= 3 && forced_qp(e) < 0 && !e->hrd_flat) {
         double fill = e->rcp_on ? rcp_vbv_vfill_bound(e, 1) : e->vbv.fill;
-        double limit = vbv_bound_limit(e, fill);
+        double limit = plan_key ? vbv_anchor_limit(e, fill, 0) : vbv_bound_limit(e, fill);
         double kovh = -1.0;
         double over = limit > 0.0 ? bound_over(e, &sm, type, is_idr, is_ref, limit, &kovh, NULL) : 1.0;
+        if (plan_key)
+            over = fmax(over, vbv_key_share(e, sm_wire_bits(&sm)));
         int fit = e->qp, fail = bound_fail, built = e->qp;
         for (int t = 0; t < 3 && fit - fail > 1 && over < 0.5 && limit > 0.0; t++) {
             int mid = (fit + fail) / 2;
@@ -12941,6 +12973,8 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
             if (sz == 0) { built = -1; fail = mid; break; }
             built = mid;
             double o2 = bound_over(e, &sm2, type, is_idr, is_ref, limit, &kovh, NULL);
+            if (plan_key)
+                o2 = fmax(o2, vbv_key_share(e, sm_wire_bits(&sm2)) / VBV_KEY_SLACK);
             if (o2 <= 1.0) { fit = mid; rbsp_size = sz; sm = sm2; over = o2; }
             else fail = mid;
         }
@@ -13182,6 +13216,10 @@ static void refring_push(yah264_encoder_t *e, int poc)
  * anchor is available: at a GOP boundary or at end of stream). */
 static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
 {
+    int ppf = e->fields ? 2 : 1;
+    if (vbv_seg_last(e))            /* no gate runs for these */
+        e->rcp_vbv_tight = 1;
+    long to_key = e->vseg.to_key - e->nbuf * ppf;   /* the arriving key codes after these */
     if (e->b_pyramid) {
         /* Tail B's with no future anchor: code as non-reference P against the
  * nearest past reference, reusing the last reference's FrameNum. Pin the
@@ -13203,9 +13241,13 @@ static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
             e->cur_lr_motion = e->bmotion[i]; e->cur_lr_tdiff = e->btdiff[i];
             e->rcp_cur_cme = e->rcp_bcplx[i];
             e->rcp_cur_cvi = e->rcp_bcvi[i];
+            e->vseg.to_key = (e->nbuf - i) * ppf;
             if (emit_pair(e, off, 1, 0, 0, e->bplane[i]) < 0)
                 return -1;
+            if (e->vseg.to_end)
+                e->vseg.to_end -= ppf;
         }
+        e->vseg.to_key = to_key;
         e->nbuf = 0;
         return 0;
     }
@@ -13216,9 +13258,13 @@ static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
         e->cur_lr_motion = e->bmotion[i]; e->cur_lr_tdiff = e->btdiff[i];
         e->rcp_cur_cme = e->rcp_bcplx[i];
         e->rcp_cur_cvi = e->rcp_bcvi[i];
+        e->vseg.to_key = (e->nbuf - i) * ppf;
         if (emit_pair(e, off, 1, 0, 0, e->bplane[i]) < 0)
             return -1;
+        if (e->vseg.to_end)
+            e->vseg.to_end -= ppf;
     }
+    e->vseg.to_key = to_key;
     e->nbuf = 0;
     return 0;
 }
@@ -15049,6 +15095,7 @@ static int stair_drain(yah264_encoder_t *e, size_t *off)
         return -1;
     if (e->rcp_on && !B->anchor_billed)     /* else stair_drain_anchor billed it */
         rcp_fill(e, 8.0 * (double)B->size, B->disp); /* anchor actuals, coding order */
+    size_t pic_len = 0;
     for (int k = 0; k < B->stash_n; k++) {
         TPROF(TP_NAL, r = append_slice_nal(e, off, B->stash_item[k].ref_idc,
                                            YAH264_NAL_SLICE,
@@ -15058,8 +15105,12 @@ static int stair_drain(yah264_encoder_t *e, size_t *off)
                                            B->stash_item[k].disp, 0));
         if (r < 0)
             return -1;
+        pic_len += B->stash_item[k].len;
+        if (k + 1 < B->stash_n && !B->stash_item[k + 1].first)
+            continue;                   /* the ledger holds pictures, not slices */
         if (e->rcp_on)
-            rcp_fill(e, 8.0 * (double)B->stash_item[k].len, B->stash_item[k].disp);
+            rcp_fill(e, 8.0 * (double)pic_len, B->stash_item[k].disp);
+        pic_len = 0;
     }
     B->stash_n = 0;
     B->stash_len = 0;
@@ -16702,6 +16753,60 @@ static int stair_run_burst(yah264_encoder_t *e, size_t *off,
     return stair_drain(e, off) < 0 ? -2 : 0;
 }
 
+/* the lowres cost of a picture that survives the quantizer: a block's SATD past
+ * a deadzone, the smaller of its intra and inter cost where leg is given */
+#define SEG_P_SHARE 0.6     /* a P frame's cost over what its lowres residual says */
+#define SEG_B_SHARE 0.12    /* a B frame's over a P frame's */
+#define SEG_DEADZONE (125 << (Y264_BIT_DEPTH - 8))
+static double vbv_seg_cost(const yah264_encoder_t *e, const int32_t *intra, const y264_lr_blk *leg)
+{
+    double sum = 0.0;
+    for (int i = 0; i < e->width_in_mbs * e->height_in_mbs; i++) {
+        int d = leg && leg[i].d_inter < intra[i] ? leg[i].d_inter : intra[i];
+        if (d > SEG_DEADZONE) sum += d - SEG_DEADZONE;
+    }
+    return sum;
+}
+
+/* what capped CRF's plan reads at an anchor's arrival: the pictures left
+ * before the next key and, at a key, what the pictures after it will cost.
+ * Through the recorder, since rate-control replay runs without the lookahead */
+static void vbv_seg_scan(yah264_encoder_t *e, int is_key, int keyint, double icost)
+{
+    if (!vbv_seg_on(e))
+        return;
+    long m = is_key ? keyint : (keyint - e->since_idr) % keyint + 1;
+    double sum = 0.0;
+    int n = 0, na = 0;
+    if (!RCR_PLAY(e))
+        la_th_wait_window(e);
+    for (int i = 0; i < e->la_n && i < la_horizon(e); i++) {
+        const struct la_entry *h = &e->la[(e->la_head + i) % e->la_cap];
+        if (!h->typed)
+            break;
+        if (h->is_idr) {
+            if (i + 1 < m) m = i + 1;
+            break;
+        }
+        n++;
+        if (is_key && h->is_anchor && h->aleg_have && !h->is_cut) {
+            sum += vbv_seg_cost(e, h->d_intra, h->leg[LR_LEG_ANCHOR]);
+            na++;
+        }
+    }
+    m = (long)RCR_VAL(e->rcr, RCR_SEGKEY, (double)m);
+    m = (m + e->nbuf) * (e->fields ? 2 : 1);
+    e->vseg.to_end = e->vbv_exit_n > e->vbv_ndec ? e->vbv_exit_n - e->vbv_ndec : 0;
+    e->vseg.to_key = m;
+    e->vseg.icost = icost;
+    if (is_key) {
+        double key = na ? vbv_seg_cost(e, e->lr_intra, NULL) : 0.0, r = -1.0;
+        if (key > 0.0)
+            r = sum / na / key * SEG_P_SHARE * (na + SEG_B_SHARE * (n - na)) / n;
+        e->vseg.ratio = RCR_VAL(e->rcr, RCR_SEGLA, r);
+    }
+}
+
 static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
                              int have_flags, int flag_cut, int flag_anchor,
                              size_t *offp);
@@ -16818,10 +16923,12 @@ int yah264_encoder_frame_stats(yah264_encoder_t *e, yah264_frame_stats_t *out, i
 {
     if (!e || !out || max < 0) return -1;
     if (e->hw) return 0;
+    pthread_mutex_lock(&e->fstats_mx);
     int n = e->fstats_count < max ? e->fstats_count : max;
     for (int i = 0; i < n; i++) out[i] = e->fstats[i];
     e->fstats_count -= n;
     for (int i = 0; i < e->fstats_count; i++) e->fstats[i] = e->fstats[n + i];
+    pthread_mutex_unlock(&e->fstats_mx);
     return n;
 }
 
@@ -17192,6 +17299,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
         e->lr_tdiff_ewma = e->lr_tdiff_ewma == 0 ? td
                          : (int)((9L * e->lr_tdiff_ewma + 1L * td + 5) / 10);
     }
+    double arr_ilr = 0.0;
     if (e->rcp_on) {                      /* rcp decide input: source-only, captured
  * here so no decide ever reads recon */
         e->rcp_arr_cme = RCR_VAL(e->rcr, RCR_ARR_CME, frame_complexity_me(e));
@@ -17200,7 +17308,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * sparkle anchors read ~0); intra energy alone is flat within a scene
  * and misses motion-driven cost swings (sintel regressed on it). The
  * hybrid keeps cme's motion signal with a floor that cannot go blind. */
-        double ilr = RCR_VAL(e->rcr, RCR_ARR_ILR, frame_complexity_ilr(e));
+        double ilr = arr_ilr = RCR_VAL(e->rcr, RCR_ARR_ILR, frame_complexity_ilr(e));
         e->rcp_arr_cvi = e->rcp_arr_cme > ilr * 0.25 ? e->rcp_arr_cme : ilr * 0.25;
         /* An anchor predicts from the previous ANCHOR, not from the frame
  * before it, so its cost against the previous display frame can read
@@ -17367,6 +17475,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
         if (stair_drain_all(e, &off) < 0)
             return -1;
         w2_flush(e, &off);
+        vbv_seg_scan(e, is_key, sc.keyint, arr_ilr);
         rcp_vbv_gate(e, is_key);
     }
 
@@ -17930,6 +18039,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
     }
     free(e->hpel_scratch);
     nr_close(e);
+    pthread_mutex_destroy(&e->fstats_mx);
     y264_mcstf_close(e->mcstf);
     for (int w = 0; w < e->hpel_ws_n; w++) free(e->hpel_scratch_ws[w]);
     for (int i = 0; i < e->la_cap; i++) {

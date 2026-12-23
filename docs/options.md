@@ -190,7 +190,7 @@ The [rate control guide](rate-control.md) covers how to choose. The flags:
 | `--vbv-maxrate` | kbit/s | 0 = off | VBV peak rate. It needs `--vbv-bufsize`, and either alone does nothing. |
 | `--vbv-bufsize` | kbit | 0 = off | VBV buffer size. |
 | `--vbv-init` | float | full | Initial VBV occupancy: a fraction of `--vbv-bufsize` at or below 1, kbit above it. It matters only where the VBV actually limits the rate. |
-| `--qpmin`, `--qpmax` | 0..51 | 0, 51 | Bounds on the coded QP, applied after the frame-type offsets. The base QP isn't bounded. `--qpmax` under 51 is refused with `--nal-hrd`, whose buffer may need the QPs above it. |
+| `--qpmin`, `--qpmax` | 0..51 | 0, 51 | Bounds on the coded QP, applied after the frame-type offsets. The base QP isn't bounded, except that a VBV under `--crf` keeps it at `--qpmin` or over, so B frames code at their offset above that. `--qpmax` under 51 is refused with `--nal-hrd`, whose buffer may need the QPs above it. |
 | `--crf-max` | 1..51 | off | Ceiling on the QP the VBV may raise a `--crf` frame to. It's refused with `--nal-hrd`. See [below](#--crf-max-buys-quality-with-the-buffer-model). |
 | `--ratetol` | float, or `inf` | 1.0 | How far single-pass ABR may drift from its target before its correction answers, as a fraction of the bitrate. Smaller tracks the rate closer and swings the quality more, and `inf` takes the correction out. |
 | `--qpstep` | 1..51 | 4 | Largest QP move between consecutive frames of one type, in single-pass ABR and in the two-pass allocator. |

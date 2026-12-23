@@ -59,9 +59,20 @@ double rcp_vbv_vfill(const yah264_encoder_t *e, int drop_tail);
 double rcp_vbv_vfill_bound(const yah264_encoder_t *e, int drop_tail);
 int rcp_warm(const yah264_encoder_t *e);
 double rcstep_qscale(double q, double last, double lstep, int widen_hi, int widen_lo);
-double vbv_limit_at(const yah264_encoder_t *e, double fill);
 double vbv_bound_limit(const yah264_encoder_t *e, double fill);
-double vbv_fit_limit(const yah264_encoder_t *e, double fill);
+int frame_zone_qp(const yah264_encoder_t *e);
+int frame_qpmin_hold(const yah264_encoder_t *e, int type, int is_ref);
+int frame_casc(const yah264_encoder_t *e, int type, int is_ref);
+int vbv_seg_on(const yah264_encoder_t *e);
+int vbv_seg_last(const yah264_encoder_t *e);
+double vbv_anchor_limit(const yah264_encoder_t *e, double fill, int type);
+/* a key this far over its share of the segment is coded again: a QP step and a
+ * half, so a near miss doesn't cost a build */
+#define VBV_KEY_SLACK 1.19
+/* how far under the level capped CRF returns to a joined segment starts, as a
+ * share of the buffer: the miss the segment before is forgiven */
+#define VBV_SEG_MISS (1.0 / 32)
+double vbv_key_share(yah264_encoder_t *e, double bits);
 int vbv_serial_now(const yah264_encoder_t *e);
 void tp_build_plan(yah264_encoder_t *e);
 double abr_pbrate_scale(const yah264_encoder_t *e);

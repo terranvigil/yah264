@@ -1327,6 +1327,8 @@ static void frame_stats_emit(FILE *out, yah264_encoder_t *e, struct fst_carry *c
         if (got < 128) break;
     }
     int n = c->ndone < c->nq ? c->ndone : c->nq;
+    if (n == 0)
+        return;
     for (int j = 0; j < n; j++) {
         const struct fst_frame *f = &c->done[j];
         int d = c->dq[j];
@@ -2440,9 +2442,12 @@ static void *gop_worker(void *arg)
  * publishes boundaries as it reads them, so "one so far" is not "one". */
         if (p.nal_hrd)
             p.rc.hrd_segmented = (gops_final && n_gops == 1) ? 0 : 1;
+        int capped_crf = p.rc.method == YAH264_RC_CRF && p.rc.vbv_maxrate > 0 && p.rc.vbv_bufsize > 0;
         /* ABR carry: the predecessor is the GOP handed out W places earlier
  * (pull mode: pull index k - W; static mode: this worker's previous
- * GOP). Wait for its export, then credit the GOPs between at target. */
+ * GOP). Wait for its export, then credit the GOPs between at target. A
+ * capped CRF takes the buffer and the costs its plan measured, from the
+ * GOP right before it. */
         yah264_rc_state_t carry;
         int carry_ahead = 0;
         memset(&carry, 0, sizeof carry);
@@ -2450,7 +2455,8 @@ static void *gop_worker(void *arg)
          * ledger codes identical GOPs at QPs 10 apart (a still image at
          * 150/150/150 k30, three threads), where the cost law no longer
          * holds and pass 2 split its budget wrong (-0.8 dB) */
-        if (p.rc.bitrate > 0 && rc_carry_on() && j->rc_state && p.rc.pass != 1) {
+        if ((p.rc.bitrate > 0 || (capped_crf && j->nworkers == 1))
+            && rc_carry_on() && j->rc_state && p.rc.pass != 1) {
             int pred = -1, ahead = 0;
             if (k >= 0) {
                 if (k >= j->nworkers) {
@@ -2489,12 +2495,12 @@ static void *gop_worker(void *arg)
         if (makes) clean_release();
         if (e && carry.valid) g_api->rc_import(e, &carry, carry_ahead);
         if (e && j->rc_shared) g_api->rc_share(e, j->rc_shared);
-        /* Capped ABR: the GOP after this one starts from the exact occupancy
+        /* Capped ABR and CRF: the GOP after this one starts from the exact occupancy
  * this one exports when it is the next GOP the same single worker codes
  * (rc_import with nothing ahead). Any other successor starts from the
  * handoff assumption, so this GOP has to deliver it. Static in the split
  * and the worker count, like the carry itself. */
-        if (e && p.rc.bitrate > 0 && p.rc.vbv_maxrate > 0 && p.rc.vbv_bufsize > 0) {
+        if (e && (capped_crf || (p.rc.bitrate > 0 && p.rc.vbv_maxrate > 0 && p.rc.vbv_bufsize > 0))) {
             pthread_mutex_lock(&j->lock);
             /* early dispatch without --frames: whether a GOP is last races EOF */
             int last = j->gops_final && g == j->n_gops - 1;

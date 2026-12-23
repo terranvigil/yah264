@@ -689,6 +689,68 @@ int main(void)
         }
     }
 
+    /* 11. CRF under a VBV: the occupancy it exports is the one the stream
+ * leaves, emulation-prevention bytes included. Strokes on black code to
+ * runs of zero bytes, and the buffer never refills to the top, where a
+ * drift would clear. */
+    {
+        yah264_param_t c;
+        yah264_param_default(&c);
+        CHECK(yah264_param_apply_preset(&c, "medium") == 0);
+        c.csp = YAH264_CSP_I420; c.width = 320; c.height = 192; c.threads = 1; c.keyint = 250;
+        c.cabac = 1;
+        c.timebase.fps_num = 25; c.timebase.fps_den = 1;
+        c.rc.method = YAH264_RC_CRF; c.rc.rf = 14;
+        c.rc.vbv_maxrate = 300; c.rc.vbv_bufsize = 2000; c.rc.vbv_init = 0.5;
+        struct run r;
+        CHECK(run_open(&r, &c) == 0);
+        const int nframes = 60;
+        yah264_nal_t *nal = NULL; int cnt = 0;
+        for (int k = 0; k < 160 * 96; k++) r.u[k] = r.v[k] = 128;
+        for (int n = 0; n < nframes; n++) {
+            for (int y = 0; y < c.height; y++) {
+                uint32_t row = (uint32_t)(y + 2 * n);
+                for (int x = 0; x < c.width; x++) {
+                    uint32_t h = (row * 4099 + (uint32_t)x) * 2654435761u;
+                    h = (h ^ h >> 15) * 2246822519u;
+                    h ^= h >> 13;
+                    r.y[(size_t)y * c.width + x] = row % 16 < 8 && h % 4 == 0 ? 235 : 16;
+                }
+            }
+            yah264_picture_t pic; memset(&pic, 0, sizeof pic);
+            pic.csp = c.csp; pic.width = c.width; pic.height = c.height; pic.pts = n;
+            pic.plane[0] = r.y; pic.plane[1] = r.u; pic.plane[2] = r.v;
+            pic.stride[0] = c.width; pic.stride[1] = pic.stride[2] = c.width / 2;
+            CHECK(yah264_encoder_encode(r.e, &nal, &cnt, &pic) >= 0);
+            run_take(&r, nal, cnt);
+        }
+        for (int guard = 0; guard < 64; guard++) {
+            if (yah264_encoder_encode(r.e, &nal, &cnt, NULL) < 0 || cnt == 0) break;
+            run_take(&r, nal, cnt);
+        }
+        yah264_rc_state_t s;
+        s.size = (int)sizeof s;
+        CHECK(yah264_encoder_rc_state(r.e, &s) == 0 && s.vbv_have == 1);
+        double left = 1000e3 - 8.0 * (double)r.len + nframes * 300e3 / 25.0;
+        int emu = 0;
+        for (long i = 2; i < r.len; i++)
+            emu += r.buf[i] == 3 && !r.buf[i - 1] && !r.buf[i - 2];
+        CHECK(emu > 10);
+        CHECK(left > 0 && left < 1900e3);
+        CHECK(s.vbv_fill > left - 1 && s.vbv_fill < left + 1);
+        run_close(&r); free(r.buf);
+    }
+
+    /* 12. keyint 0 means every frame a key, under a capped CRF too */
+    {
+        yah264_param_t c = p;
+        c.threads = 1; c.keyint = 0;
+        c.rc.method = YAH264_RC_CRF; c.rc.rf = 21;
+        c.rc.vbv_maxrate = 200; c.rc.vbv_bufsize = 400;
+        CHECK(encode_n(&c, 6, &bytes, &nals) == 0);
+        CHECK(bytes > 0);
+    }
+
     if (fails) { fprintf(stderr, "test_api: %d failure(s)\n", fails); return 1; }
     printf("test_api: ok\n");
     return 0;

@@ -202,7 +202,8 @@ struct rc_knobs {
     double open_ioff, open_ip0, open_rfs;  /* per-frame openings: fit offset, rf prior QP, rf ledger seed per sqrt(mbs) */
     double vbv_posti_raise, vbv_posti_n;  /* CRF+VBV: an intra raised this far sends the next n anchors serial */
     double vbv_cbr_dive;        /* CBR: rate factor this far under the bits model's QP regime -> serial burst */
-    double vbv_fill_frac, vbv_fill_h, vbv_fill_hup, vbv_fill_min;  /* CRF+VBV fill target, horizon below / above it, floor */
+    double vbv_seg_frac;        /* capped CRF: the level a segment hands its buffer on at */
+    double vbv_fill_frac, vbv_fill_h, vbv_fill_hup, vbv_fill_min;  /* pass 2: fill target, horizon below / above it, floor */
     double abr_vbvov_grow, abr_vbvov_pow;
     double abr_vbvov_vbr;      /* capped VBR's overflow window, as a fraction of the buffer */
     double rf2_seed_a, rf2_seed_b, rf2_seed_c;
@@ -831,6 +832,7 @@ struct yah264_encoder {
     int      emit_count;
     yah264_frame_stats_t fstats[128];       /* yah264_encoder_frame_stats FIFO (build_slice_prep fills) */
     int      fstats_count;
+    pthread_mutex_t fstats_mx;              /* frame threads fill it while the caller drains */
     yah264_zone_t *zones;                   /* yah264_encoder_set_zones, sorted by first; NULL = none */
     int      nzones;
     yah264_frame_force_t *forces;           /* yah264_encoder_set_frame_forces, sorted by disp; NULL = none */
@@ -1040,15 +1042,31 @@ struct yah264_encoder {
     struct rc_knobs rck;        /* rate-control tunables, resolved at open */
     struct rc_buffer vbv;       /* rate = bits added per frame (maxrate / fps), size =
                                  * capacity, fill = committed occupancy */
-    /* The declared handoff occupancy (param.rc.vbv_seg_join). Half the buffer,
- * which is vbv_fill_budget's fixed point, so a segment that starts here
- * exits here under the budget's own dynamics. */
+    /* the declared handoff occupancy (param.rc.vbv_seg_join) */
     double   vbv_seg_h;
     /* yah264_encoder_vbv_handoff: the instance codes vbv_exit_n frames and the
  * segment after it assumes vbv_seg_h, so the limit steers the exit to it.
  * vbv_ndec counts VBV decides (the current one included); vbv_exit_k is the
- * share of a frame's refill the corridor assumes each later frame keeps. */
+ * most of a frame's refill the corridor assumes each later frame keeps
+ * (vbv_exit_keep). */
     int      vbv_exit_n;
+    /* capped CRF's forecast (rate.c, vbv_seg_wants). a cost is bits at qscale 1 of
+     * the base QP */
+    struct vbv_seg {
+        long   to_key;          /* pictures left before the next key, the arriving anchor's burst included */
+        long   to_end;          /* ...and before the end of a segment that hands its buffer on, 0 = none */
+        double icost;           /* the arriving anchor's lowres intra cost */
+        double ratio;           /* a later picture's cost over the key's, by the lookahead; < 0 = unknown */
+        double key;             /* the last key's cost, both fields */
+        double key_w;           /* ...per unit of its lowres intra cost */
+        double floor;           /* lowest base QP of the next anchor after a key the buffer raised, 0 = none */
+        double num, den;        /* decayed sum and count of the other pictures' costs */
+        double run_num, run_den;    /* ...over a longer run */
+        double last;            /* the last anchor's base QP */
+        double p;               /* recent P frames' cost */
+        int    easy;            /* P frames in a row far under it */
+        int    bound;           /* the content outruns the cap */
+    } vseg;
     int      vbv_ndec;
     double   vbv_exit_k;
     int      vbv_first_bound;   /* the first coded frame is still unbounded:
@@ -1140,6 +1158,7 @@ struct yah264_encoder {
  * fill (the warm-phase schedule), so the next
  * decide reads its ACTUAL bits */
         int     fqp;            /* coded QP at decide (accounting model input) */
+        int     casc;           /* the frame type's offset in fqp */
         int     base_qp;        /* e->qp at decide (predecided-fallback restore) */
         double  dcq;            /* the frame-DC term inside base_qp (abr_dc_on), 0 otherwise */
         double  acc_qp;         /* RF2 accounting base: the P-domain QP the decide
@@ -1163,6 +1182,8 @@ struct yah264_encoder {
         double  vpred;          /* VBV-model predicted bits at decide (virtual
  * buffer advance; error == VBV model error) */
         double  vcplx;          /* VBV-model complexity (lowres intra sum) */
+        double  icost;          /* a key's lowres intra cost */
+        int     crf_qp;         /* the base QP before the buffer raised it */
         double  bits;           /* actual coded bits (valid when filled) */
         double  framing;        /* stream bits around them: slice start codes
  * and NAL headers, and the parameter-set / SEI /

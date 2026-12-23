@@ -590,10 +590,11 @@ byte.**
 
 ### Sanitizers and identity
 
-- `scripts/san_matrix.sh`: **ASan/UBSan over 21 edge inputs** (odd sizes, 1-2
+- `scripts/san_matrix.sh`: **ASan/UBSan over edge inputs** (odd sizes, 1-2
   frame clips with B, keyint 1, qp 0, extreme bitrates, 4:2:2/4:4:4, CBR,
-  2-pass, direct temporal, the hardware backend, 1-12 threads). Builds
-  `build-san/` once, about 3 min. Exit status is the number of cases with
+  2-pass, direct temporal, the hardware backend, 1-12 threads), and one
+  threaded encode with `--frame-stats` under ThreadSanitizer. Builds `build-san/`
+  and `build-tsan/` once, about 3 min. Exit status is the number of cases with
   reports.
 - `scripts/identity_ab.sh`: **do two binaries, or two env arms, produce the
   same bitstreams?** The gate for refactors, layout changes and knob removals.

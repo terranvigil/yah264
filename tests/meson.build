@@ -130,6 +130,14 @@ if rc_python.found()
     timeout : 300)
 endif
 
+# CRF under a VBV: keys after the first get what they need, the QP settles
+# where the cap binds, and no stream underflows its buffer
+if rc_python.found()
+  test('capped_crf', rc_python,
+    args : [files('capped_crf_check.py'), yah264_cli_exe],
+    timeout : 300)
+endif
+
 # Live control through the CLI: bad --control logs refused before a byte is
 # written, a live --control-fd run replayed from its --control-out log, and,
 # when tests/corpus has foreman, how a 10x step down lands

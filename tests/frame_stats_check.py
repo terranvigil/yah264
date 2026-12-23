@@ -17,6 +17,8 @@ path and the one-instance path (--dump-recon):
   field-coded line's "fields" give each field's slice type and bytes as the
   stream has them. A frame-coded line carries no "fields" key.
 
+A sliced ABR encode on a thread pool must also land on its rate.
+
 Cells cover frame threads inside one instance (--threads 3 on one GOP, the
 one-instance path at 3 threads, a two-pass) as well as the GOP-parallel
 path.
@@ -243,6 +245,13 @@ def main():
                 fails += 1
             else:
                 print(f"ok   {tag}: {len(lines)} lines, {sum(l['bytes'] for l in lines)} slice bytes")
+        # a sliced picture counts once against the bitrate
+        subprocess.run([enc, "--input-y4m", src, "-o", out, "--bitrate", "1000", "--slices", "4", "--threads", "4",
+                        "--dump-recon", os.devnull, "--no-progress"], check=True, stderr=subprocess.DEVNULL)
+        kbps = os.path.getsize(out) * 8 * 25 / NF / 1000
+        ok = abs(kbps - 1000) < 100
+        print(f"{'ok  ' if ok else 'FAIL'} abr-sliced/t4: {kbps:.0f} kbit/s of 1000")
+        fails += not ok
     return 1 if fails else 0
 
 
