@@ -1431,11 +1431,6 @@ static int t_satd_avg_avx512(void)
     };
     return run_satd_avg(rows, 2);
 }
-static int t_satd_quad_8x8_avx512(void)
-{
-    int bad = run_satd_quad("satd_quad_8x8_avx512", y264_satd_quad_8x8_avx512);
-    return bad ? bad : pg_satd_quad("satd_quad_8x8_avx512", y264_satd_quad_8x8_avx512);
-}
 static int t_texture_ac48_avx512(void)
 { return run_texture_ac48("texture_ac48_avx512", y264_texture_ac48_16x16_avx512); }
 static int t_sa8d16x16_avx512(void)
@@ -1643,7 +1638,6 @@ const ca_test ca_pixel_tests[] = {
     { "satd16x16_avx512",      "pixel", Y264_CPU_AVX512_ALL, t_satd16x16_avx512 },
     { "satd16x8_avx512",       "pixel", Y264_CPU_AVX512_ALL, t_satd16x8_avx512 },
     { "satd_avg_avx512",       "pixel", Y264_CPU_AVX512_ALL, t_satd_avg_avx512 },
-    { "satd_quad_8x8_avx512",    "pixel", Y264_CPU_AVX512_ALL, t_satd_quad_8x8_avx512 },
     { "texture_ac48_avx512",   "pixel", Y264_CPU_AVX512_ALL, t_texture_ac48_avx512 },
     { "sa8d16x16_avx512",      "pixel", Y264_CPU_AVX512_ALL, t_sa8d16x16_avx512 },
 #endif

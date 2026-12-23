@@ -565,7 +565,6 @@
 #define y264_satd_avg_8x8_neon          y264_satd_avg_8x8_neon_10
 #define y264_satd_avg_8x8_sse4          y264_satd_avg_8x8_sse4_10
 #define y264_satd_quad_8x8_avx2         y264_satd_quad_8x8_avx2_10
-#define y264_satd_quad_8x8_avx512       y264_satd_quad_8x8_avx512_10
 #define y264_satd_quad_8x8_neon         y264_satd_quad_8x8_neon_10
 #define y264_satd_quad_8x8_sse4         y264_satd_quad_8x8_sse4_10
 #define y264_scan_mask_8x8              y264_scan_mask_8x8_10
