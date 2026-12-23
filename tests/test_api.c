@@ -751,6 +751,33 @@ int main(void)
         CHECK(bytes > 0);
     }
 
+    /* 13. a forced IDR is coded with the scene-cut detector or the lookahead off */
+    for (int k = 0; k < 8; k++) {
+        yah264_param_t c = p;
+        c.threads = k & 1 ? 3 : 1; c.bframes = 3; c.ref = 1;
+        c.scenecut = k & 2 ? YAH264_SCENECUT_OFF : 0;
+        c.rc.lookahead = k & 4 ? 0 : 9;
+        c.rc.method = YAH264_RC_CRF; c.rc.rf = 28;
+        yah264_frame_force_t f[2] = { { 6, YAH264_FORCE_IDR, -1 }, { 13, YAH264_FORCE_IDR, 30 } };
+        struct run r;
+        CHECK(run_open(&r, &c) == 0 && yah264_encoder_set_frame_forces(r.e, f, 2) == 0);
+        run_fill = fill_moving;
+        int idr[24] = { 0 }, coded = 0, cnt = 1;
+        for (int i = 0; i < 24 || cnt > 0; i++) {
+            yah264_frame_stats_t st[32];
+            yah264_nal_t *nal;
+            if (i < 24) CHECK(run_frame(&r, &c) == 0);
+            else if (yah264_encoder_encode(r.e, &nal, &cnt, NULL) < 0) break;
+            int n = yah264_encoder_frame_stats(r.e, st, 32);
+            for (int m = 0; m < n; m++, coded++)
+                if (st[m].disp >= 0 && st[m].disp < 24) idr[st[m].disp] = st[m].is_idr;
+        }
+        CHECK(coded == 24);
+        CHECK(idr[0] && idr[6] && idr[13]);
+        run_fill = fill_blocks;
+        run_close(&r); free(r.buf);
+    }
+
     if (fails) { fprintf(stderr, "test_api: %d failure(s)\n", fails); return 1; }
     printf("test_api: ok\n");
     return 0;
