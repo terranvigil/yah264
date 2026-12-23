@@ -292,19 +292,11 @@ Y264_DEQUANT(y264_dequant_8x8_sse4, 64, 6, 5)
 
 /* ---- the zig-zag scan ----------------------------------------------------
  *
- * `_src[i]` is the source row of lookup i, `_msk[i]` its byte mask, and
- * `_off[g]` the first lookup of output group g. See the file header for how
- * they were derived and what checks them.
+ * Lookup i shuffles one source row through `_msk[i]`; the gathers name the
+ * rows. The gathers are written out because gcc leaves table-driven loops
+ * rolled, at twice the time.
  */
-static const uint8_t zz8_src[36] = {
-    0x00, 0x01, 0x02, 0x00, 0x01, 0x02, 0x03, 0x04, 0x01, 0x02, 0x03, 0x04,
-    0x05, 0x06, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x01, 0x02,
-    0x03, 0x04, 0x05, 0x06, 0x03, 0x04, 0x05, 0x06, 0x07, 0x05, 0x06, 0x07
-};
-static const uint8_t zz8_off[9] = {
-    0x00, 0x03, 0x08, 0x0e, 0x12, 0x16, 0x1c, 0x21, 0x24
-};
-static const uint8_t zz8_msk[36][16] = {
+static const _Alignas(16) uint8_t zz8_msk[36][16] = {
     {
       0x00, 0x01, 0x02, 0x03, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x04, 0x05,
       0x06, 0x07, 0x80, 0x80
@@ -451,13 +443,7 @@ static const uint8_t zz8_msk[36][16] = {
     },
 };
 
-static const uint8_t zz4_src[4] = {
-    0x00, 0x01, 0x00, 0x01
-};
-static const uint8_t zz4_off[3] = {
-    0x00, 0x02, 0x04
-};
-static const uint8_t zz4_msk[4][16] = {
+static const _Alignas(16) uint8_t zz4_msk[4][16] = {
     {
       0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x80, 0x80, 0x0a, 0x0b, 0x04, 0x05,
       0x06, 0x07, 0x0c, 0x0d
@@ -476,17 +462,33 @@ static const uint8_t zz4_msk[4][16] = {
     },
 };
 
-static inline void y264_zz8_gather(const dctcoef in[64], __m128i g[8])
+#define O(a, b) _mm_or_si128(a, b)
+#define P(r, i) _mm_shuffle_epi8(row[r], _mm_load_si128((const __m128i *)(const void *)zz8_msk[i]))
+/* the block in scan order, eight coefficients a register */
+static inline void y264_zz8_gather(const __m128i row[8], __m128i g[8])
 {
-    __m128i row[8];
+    g[0] = O(O(P(0, 0), P(1, 1)), P(2, 2));
+    g[1] = O(O(O(P(0, 3), P(1, 4)), O(P(2, 5), P(3, 6))), P(4, 7));
+    g[2] = O(O(O(P(1, 8), P(2, 9)), O(P(3, 10), P(4, 11))), O(P(5, 12), P(6, 13)));
+    g[3] = O(O(P(0, 14), P(1, 15)), O(P(2, 16), P(3, 17)));
+    g[4] = O(O(P(4, 18), P(5, 19)), O(P(6, 20), P(7, 21)));
+    g[5] = O(O(O(P(1, 22), P(2, 23)), O(P(3, 24), P(4, 25))), O(P(5, 26), P(6, 27)));
+    g[6] = O(O(O(P(3, 28), P(4, 29)), O(P(5, 30), P(6, 31))), P(7, 32));
+    g[7] = O(O(P(5, 33), P(6, 34)), P(7, 35));
+}
+#undef P
+
+/* A 16-bit abs leaves -32768 as 0x8000, which zero-extends to 32768. */
+void y264_zigzag_abs_8x8_sse4(int out[64], const dctcoef in[64])
+{
+    const __m128i z = _mm_setzero_si128();
+    __m128i row[8], g[8];
     for (int i = 0; i < 8; i++)
-        row[i] = y264_ldc8(in + 8 * i);
+        row[i] = _mm_abs_epi16(y264_ldc8(in + 8 * i));
+    y264_zz8_gather(row, g);
     for (int k = 0; k < 8; k++) {
-        __m128i v = _mm_setzero_si128();
-        for (int i = zz8_off[k]; i < zz8_off[k + 1]; i++)
-            v = _mm_or_si128(v, _mm_shuffle_epi8(row[zz8_src[i]],
-                    _mm_loadu_si128((const __m128i *)(const void *)zz8_msk[i])));
-        g[k] = v;
+        _mm_storeu_si128((__m128i *)(void *)(out + 8 * k), _mm_unpacklo_epi16(g[k], z));
+        _mm_storeu_si128((__m128i *)(void *)(out + 8 * k + 4), _mm_unpackhi_epi16(g[k], z));
     }
 }
 
@@ -499,14 +501,6 @@ static inline void y264_st_abs_s32(int *out, __m128i v)
                      _mm_abs_epi32(_mm_cvtepi16_epi32(v)));
     _mm_storeu_si128((__m128i *)(void *)(out + 4),
                      _mm_abs_epi32(_mm_cvtepi16_epi32(_mm_unpackhi_epi64(v, v))));
-}
-
-void y264_zigzag_abs_8x8_sse4(int out[64], const dctcoef in[64])
-{
-    __m128i g[8];
-    y264_zz8_gather(in, g);
-    for (int k = 0; k < 8; k++)
-        y264_st_abs_s32(out + 8 * k, g[k]);
 }
 
 /* The 4x4 form: the RDOQ trellis asks for it twice per block (levels and
@@ -552,9 +546,7 @@ static inline unsigned y264_nz_mask8(__m128i v, __m128i *bigacc)
  * register j, the byte of j each position reads, or -1 where another
  * register owns it.
  */
-static const uint8_t y264_zzb_src[14] = { 0, 1, 2, 0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3 };
-static const uint8_t y264_zzb_off[5] = { 0, 3, 7, 11, 14 };
-static const int8_t y264_zzb_msk[14][16] = {
+static const _Alignas(16) int8_t y264_zzb_msk[14][16] = {
     {  0,  1,  8, -1,  9,  2,  3, 10, -1, -1, -1, -1, -1, 11,  4,  5 },   /* scan 0-15 from raster 0-15 */
     { -1, -1, -1,  0, -1, -1, -1, -1,  1,  8, -1,  9,  2, -1, -1, -1 },   /* scan 0-15 from raster 16-31 */
     { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,  0, -1, -1, -1, -1, -1 },   /* scan 0-15 from raster 32-47 */
@@ -571,27 +563,25 @@ static const int8_t y264_zzb_msk[14][16] = {
     { 10, 11,  4, -1, -1, -1, -1, -1,  5, 12, 13,  6, -1,  7, 14, 15 },   /* scan 48-63 from raster 48-63 */
 };
 
+#define P(r, i) _mm_shuffle_epi8(p[r], _mm_load_si128((const __m128i *)(const void *)y264_zzb_msk[i]))
+#define ZEROS(v) (uint64_t)(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, z))
 void y264_scan_mask_8x8_sse4(const dctcoef lev[64], uint64_t *omsk, int *obig)
 {
     const __m128i z = _mm_setzero_si128();
     const __m128i one = _mm_set1_epi8(1), two = _mm_set1_epi8(2);
     __m128i p[4], big = z;
-    uint64_t msk = 0;
     for (int j = 0; j < 4; j++) {
         p[j] = _mm_packs_epi16(y264_ldc8(lev + 16 * j), y264_ldc8(lev + 16 * j + 8));
-        big = _mm_or_si128(big, _mm_subs_epu8(_mm_add_epi8(p[j], one), two));
+        big = O(big, _mm_subs_epu8(_mm_add_epi8(p[j], one), two));
     }
-    for (int k = 0; k < 4; k++) {
-        __m128i v = z;
-        for (int i = y264_zzb_off[k]; i < y264_zzb_off[k + 1]; i++)
-            v = _mm_or_si128(v, _mm_shuffle_epi8(p[y264_zzb_src[i]],
-                    _mm_loadu_si128((const __m128i *)(const void *)y264_zzb_msk[i])));
-        unsigned zero = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, z));
-        msk |= (uint64_t)(~zero & 0xffffu) << (16 * k);
-    }
-    *omsk = msk;
+    *omsk = ~(ZEROS(O(O(P(0, 0), P(1, 1)), P(2, 2))) |
+              ZEROS(O(O(P(0, 3), P(1, 4)), O(P(2, 5), P(3, 6)))) << 16 |
+              ZEROS(O(O(P(0, 7), P(1, 8)), O(P(2, 9), P(3, 10)))) << 32 |
+              ZEROS(O(O(P(1, 11), P(2, 12)), P(3, 13))) << 48);
     *obig = !_mm_testz_si128(big, big);
 }
+#undef ZEROS
+#undef P
 
 void y264_zigzag_scan_4x4_sse4(dctcoef out[16], const dctcoef in[16],
                                uint32_t *omsk, int *obig)
@@ -601,15 +591,16 @@ void y264_zigzag_scan_4x4_sse4(dctcoef out[16], const dctcoef in[16],
     row[0] = y264_ldc8(in + 0);
     row[1] = y264_ldc8(in + 8);
     for (int k = 0; k < 2; k++) {
-        __m128i v = _mm_setzero_si128();
-        for (int i = zz4_off[k]; i < zz4_off[k + 1]; i++)
-            v = _mm_or_si128(v, _mm_shuffle_epi8(row[zz4_src[i]],
-                    _mm_loadu_si128((const __m128i *)(const void *)zz4_msk[i])));
+        const __m128i *w = (const __m128i *)(const void *)zz4_msk[2 * k];
+        __m128i v = O(_mm_shuffle_epi8(row[0], _mm_load_si128(w)),
+                      _mm_shuffle_epi8(row[1], _mm_load_si128(w + 1)));
         y264_stc8(out + 8 * k, v);
         m[k] = y264_nz_mask8(v, &big);
     }
     *omsk = m[0] | (m[1] << 8);
     *obig = _mm_movemask_epi8(big) != 0;
 }
+
+#undef O
 
 #endif /* Y264_HAVE_SSE4 */
