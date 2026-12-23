@@ -67,6 +67,7 @@
 #define ntp_pool_slot                   ntp_pool_slot_10
 #define ntp_prio_hint                   ntp_prio_hint_10
 #define ntp_home_hint                   ntp_home_hint_10
+#define ntp_help_hint                   ntp_help_hint_10
 #define ntp_pair_hint                   ntp_pair_hint_10
 #define ntp_tail_hint                   ntp_tail_hint_10
 #define ntp_pool_home_bind              ntp_pool_home_bind_10

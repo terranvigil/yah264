@@ -167,10 +167,9 @@ Graviton4. Against Graviton4's whole machine, the EPYC takes 1.28 of its
 time and the Xeon, with 16 cores against 32, takes 1.56. Auto runs up to
 24 threads with the bytes of 16. x264 runs up to 48 on these machines, and more threads cost x264 some compression, as the
 [threading notes](https://github.com/terranvigil/yah264/blob/main/docs/threading.md#thread-count-and-quality)
-show. The EPYC trails Graviton4 at 8 and 16 vCPUs because mb-tree is serial
-below 2160p and runs slower there. At 16 vCPUs the threads also span two L3 caches. The plan
-is to run mb-tree on the pool below 2160p, keep cross-cache reads local, and
-add AVX-512 kernels, starting with motion compensation.
+show. The EPYC trails Graviton4 at 8 and 16 vCPUs. At 16 vCPUs its threads span
+two L3 caches. The plan is to keep cross-cache reads local and add AVX-512
+kernels, starting with motion compensation.
 
 The SIMD tiers on their own come from a one-thread profile at CRF 23 on 60
 frames of sunflower at 1080p and 20 of crowd_run at 4K. Retired instructions

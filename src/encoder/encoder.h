@@ -34,6 +34,15 @@ typedef struct y264_lr_blk {
  * 64; only ring CAPACITY (la_cap = la_ring + la_buf) uses the extra room. */
 #define Y264_LA_CAP_MAX 80
 
+/* One frame's mb-tree Phase A result against one pair of bracketing anchors. */
+struct mbt_memo {
+    int valid, past_poc, fut_poc;
+    long *pi, *pin;
+    signed char *plu;
+    int *pmv;
+    double *psw;
+};
+
 /* Distinct anchor subpel sets one mb-tree Phase A can share (encoder.mbt_sub).
  * A --bframes 3 --rc-lookahead 40 window brackets its sources with about 11
  * anchors, so 12 covers the default shape whole; past the cap a source falls
@@ -624,7 +633,6 @@ struct yah264_encoder {
     unsigned     mbt_sub_use[Y264_MBT_SUB_MAX];   /* last call that read the set (LRU) */
     unsigned     mbt_sub_call;        /* Phase A call counter for the LRU */
     int          mbt_sub_n;           /* sets allocated (grows to the cap) */
-    int          mbt_sub_busy;        /* a Phase A owns the cache */
     /* The phase-set pool both of the above draw on. A set is one buffer of
  * fifteen phase planes; the lookahead's two sets (lr_subpel) and the cache
  * slots (mbt_sub) point at pool sets instead of owning planes. A set the
@@ -671,6 +679,7 @@ struct yah264_encoder {
         int      typed;         /* is_anchor finalized (lags one push: b-adapt
  * needs the next frame's backward cost) */
         int      since_val;     /* finalize-side since_idr at this frame */
+        int      flat;          /* its flat luma macroblocks (PSY_FLAT_VAR), -1 = not counted */
         long     sum_icost;     /* frame-vs-prev intra sum, for the deferred
  * scene-cut decision (finalize, not push) */
         long     sum_cost[LR_NLEGS]; /* frame min(intra,leg) sums, per leg */
@@ -701,12 +710,7 @@ struct yah264_encoder {
         long     push_idx;      /* absolute lookahead push index, 1-based (the
  * gpq key -- POC restarts per IDR and would
  * silently union GOPs) */
-        int      mbt_pa_valid;
-        int      mbt_pa_past_poc, mbt_pa_fut_poc;
-        long        *mbt_pa_pi, *mbt_pa_pin;
-        signed char *mbt_pa_plu;
-        int         *mbt_pa_pmv;
-        double      *mbt_pa_psw;
+        struct mbt_memo memo;
     } la[Y264_LA_CAP_MAX];
     int      la_depth;          /* window size in frames (0 = off); every
  * mb-tree/scene-cut window walk is capped at
@@ -722,6 +726,7 @@ struct yah264_encoder {
     long     la_push_seq;       /* pushes so far (assigns la_entry.push_idx) */
     int      la_since_idr;      /* finalize-side replica of since_idr */
     pixel   *la_lr_prev;        /* lowres of the previously pushed frame */
+    uint32_t *la_var;           /* var16x16's two sums per macroblock of the frame just pushed */
     /* the fade test's state, and its answer per push index for the dark-cut
  * gates; a slot holding another push reads as not fading */
     y264_fade_t la_fade_st, la_vfade_st;
@@ -780,13 +785,7 @@ struct yah264_encoder {
  * its slice was memoized against the SAME bracketing anchors it is coded
  * with, so Phase A's per-call re-ME of every buffered B (the one source
  * class the ring memo could never cover) is a pure cache hit. */
-    struct mbt_bmemo {
-        int valid, past_poc, fut_poc;
-        long *pi, *pin;
-        signed char *plu;
-        int *pmv;
-        double *psw;
-    } bmbt[8];
+    struct mbt_memo bmbt[8];
     int      cur_wp_vote;       /* the coded frame's la_entry wp_vote, -1 none */
     struct la_entry *cur_la_en; /* ring entry being coded by encode_frame_core
  * (NULL on the legacy no-lookahead path); lets
@@ -813,6 +812,8 @@ struct yah264_encoder {
     int      bmotion[8];        /* buffered B lowres motion score (adaptive ME) */
     int      btdiff[8];         /* buffered B lowres |tdiff| EWMA x256 (psy calm gate) */
     int      cur_lr_motion;     /* motion score of the frame being encoded */
+    int      bflat[8];          /* buffered B's la_entry.flat */
+    int      cur_flat;          /* that of the frame being encoded */
     int      cur_lr_tdiff;      /* |tdiff| EWMA x256 of the frame being encoded */
     int      lr_tdiff_ewma;     /* chained at ARRIVAL order (deterministic) */
     int      nbuf;              /* number currently buffered */
@@ -1514,8 +1515,8 @@ struct yah264_encoder {
     struct la_thread  *la_th;
     struct la_entry   *la_prev_pushed;
 
-    /* mb-tree Phase-A warm thread (see mbt_warm_window); state in encoder.c. */
-    struct mbt_pre    *mbtp;
+    /* computes the next anchor's mb-tree during this one's burst (mbt_ahead_launch) */
+    struct mbt_ahead  *mbta;
 
     /* live control (yah264_encoder_control) and the status bookkeeping;
  * control.h */

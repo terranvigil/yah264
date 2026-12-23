@@ -527,6 +527,41 @@ static int test_l3_release(int ncpu, int nfake)
 }
 #endif
 
+/* A helped job finishes on its submitter while every worker is held (a hang
+ * fails), and beside free workers each unit still runs once. */
+struct help { _Atomic int ran[32], self; int nthreads; };
+static void help_unit(void *ctx, int t, int i)
+{
+    struct help *h = ctx;
+    atomic_fetch_add(&h->ran[i], 1);
+    if (t == h->nthreads) atomic_fetch_add(&h->self, 1);
+}
+static int test_help(int nthreads)
+{
+    ntp_pool_t *p = ntp_pool_create(nthreads);
+    ntp_bg_t *b = ntp_bg_create();
+    int fail = 0;
+    for (int k = 0; k < 2000; k++) {
+        struct hold h = { .p = p, .n = nthreads };
+        struct help u = { .nthreads = nthreads };
+        int held = k < 5, n = 1 + k % 32;
+        if (held) {
+            ntp_bg_submit(b, hold_all, &h);
+            while (atomic_load(&h.in) < h.n) {}
+        }
+        ntp_help_hint();
+        ntp_parallel_for(p, n, help_unit, &u);
+        atomic_store(&h.free0, 1); atomic_store(&h.go, 1);
+        if (held) ntp_bg_sync(b);
+        for (int i = 0; i < 32; i++) fail |= atomic_load(&u.ran[i]) != (i < n);
+        fail |= held && atomic_load(&u.self) != n;
+    }
+    if (fail) fprintf(stderr, "help: a unit ran twice, never, or not on the submitter\n");
+    ntp_bg_destroy(b);
+    ntp_pool_destroy(p);
+    return fail;
+}
+
 int main(void)
 {
     static long ref[NR][NC];
@@ -585,6 +620,7 @@ int main(void)
     fail |= test_bg();
     fail |= test_lead();
     fail |= test_kick(2) | test_kick(8);
+    fail |= test_help(2) | test_help(8);
     fail |= test_pairs(2) | test_pairs(3) | test_pairs(8);
     if (ncpu >= 2)
         fail |= test_home_live(ncpu < most ? ncpu : most);

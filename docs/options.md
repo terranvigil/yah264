@@ -1829,7 +1829,7 @@ The rest need `-Ddev_knobs=true`.
 | `Y264_MBTREE_OFF` | preset (1 at superfast and ultrafast, else 0) | 1 skips mb-tree entirely and 0 runs it. Changes bits. Overrides `--no-mbtree` and `--mbtree`, in a `-Ddev_knobs=true` build only. |
 | `Y264_MAX_INPUT_MB` | 50% of physical RAM | MiB the input window may take before the encode refuses instead of being OOM-killed. |
 | `Y264_STREAM_WINDOW` | `(--threads + 1) x --keyint` | Input frames held on the in-order reader (a pipe), at least `2 x --keyint` so a whole GOP is always dispatchable. Scheduling only. |
-| `Y264_LA_BUF` | auto (4 at medium, 1 at superfast, 2 at ultrafast) | Overrides `--sync-lookahead` either way. `=1` and `=0` cost 1-6% of wall and change no bits. |
+| `Y264_LA_BUF` | auto (4 at medium, 1 at superfast, 2 at ultrafast) | Overrides `--sync-lookahead` either way and changes no bits. A lead of `bframes` or less also stops the next anchor's mb-tree from being computed ahead. With 8 and 16 threads, `=1` costs up to 11% of wall and `=0` up to 23%. |
 | `Y264_CRF_CPLX` | 1 (on) | CRF content adaptation, which narrows the equal-CRF spread against x264 from 100 points to 41 (9 of 11 clips better at the tuned anchor, worst +1.54%). 0 turns it off. |
 | `Y264_CRF_LEVEL` | 2.3 | The level in the CRF base under mb-tree, `crf + level + 2.9 * log2(fps / 30)`, fitted against the reference CLI's bytes at equal `--crf`. |
 
