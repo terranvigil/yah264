@@ -19,7 +19,7 @@
 #include "../dsp/transform.h"
 #include "../dsp/interp.h"
 #include "../dsp/metrics.h"
-static void *recs_alloc(size_t bytes);
+static void *recs_take(y264_frame_t *f, size_t rec, void *one);
 #include "../dsp/arch.h"
 #include "../common/cpu.h"
 #include "../common/threadpool.h"
@@ -6004,7 +6004,7 @@ static inline size_t rec_sz_b(const y264_frame_t *f);
     struct p_mb *: rec_sz_p(f),     const struct p_mb *: rec_sz_p(f), \
     struct b_rec *: rec_sz_b(f),    const struct b_rec *: rec_sz_b(f))
 #define REC_AT(f, base, i) \
-    ((__typeof__(base))((char *)(base) + (size_t)(i) * REC_SZ(f, base)))
+    ((__typeof__(base))((char *)(base) + ((f)->rec_one ? 0 : (size_t)(i) * REC_SZ(f, base))))
 /* W0 step 6b: advance the private est_ctx by est-coding a decided MB's exact bin
  * sequence (mb_skip_flag + residual) from est_ctx, leaving the real engine ctx +
  * qp chain + grids untouched. Together with a per-row est_ctx re-init this
@@ -9933,12 +9933,13 @@ static struct b_rec *analyze_b_slice(y264_frame_t *f, struct qp_chain *out_qc0,
  * RD trials), rewound, re-driven in pass 2. est_commit_b clobbers bc->ctx, so
  * restore slice-init before pass 2. The WPP estimator is BD-gated. */
         uint8_t slice_ctx[Y264_CABAC_CTX], wpp_ctx[Y264_CABAC_CTX], wpp_end[Y264_CABAC_CTX];
-        struct b_rec *recs = recs_alloc((size_t)f->wmb * f->hmb * REC_SZ(f, recs));
+        _Alignas(64) struct b_rec one;
+        struct b_rec *recs = recs_take(f, REC_SZ(f, recs), &one);
         struct qp_chain qc0; qp_save(f, &qc0);
         memcpy(bc->est_ctx, bc->ctx, Y264_CABAC_CTX);   /* est_ctx = slice-init */
         memcpy(slice_ctx, bc->ctx, Y264_CABAC_CTX);
         memcpy(wpp_ctx, bc->ctx, Y264_CABAC_CTX);
-        int wt = f->pool ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
+        int wt = f->pool && !f->rec_one ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
         int done_1a = wt > 1 && bcb_wf_run(f, recs, mlam, lam, wt, slice_ctx);
         if (!done_1a)
             for (int mby = 0; mby < f->hmb; mby++) {
@@ -9993,9 +9994,10 @@ static struct b_rec *analyze_b_slice(y264_frame_t *f, struct qp_chain *out_qc0,
  * records; pass 2 emits owning skip_run + the QP chain. Pass 1 keeps the
  * raster prev_qp chain in sync so the RD trials price mb_qp_delta correctly
  * (see the P path); the chain is rewound before the real emit. */
-    struct b_rec *recs = recs_alloc((size_t)f->wmb * f->hmb * REC_SZ(f, recs));
+    _Alignas(64) struct b_rec one;
+    struct b_rec *recs = recs_take(f, REC_SZ(f, recs), &one);
     struct qp_chain qc0; qp_save(f, &qc0);
-    int wt = f->pool ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
+    int wt = f->pool && !f->rec_one ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
     int done_1a = wt > 1 && b_wf_run(f, recs, mlam, lam, wt);   /* 1a: parallel analyze */
     if (!done_1a)
         for (int mby = 0; mby < f->hmb; mby++)      /* 1a: serial analyze + author */
@@ -13537,6 +13539,7 @@ struct y264_emit_job {
     void *recs;             /* struct intra_mb* / p_mb* / b_rec* per slice_type */
     struct qp_chain qc0;
     uint8_t slice_ctx[Y264_CABAC_CTX];
+    int  lost;              /* out of memory: nothing to emit */
     int64_t *rb;            /* the picture's row-brake trace, or NULL */
     int  rb_poc, rb_hmb;
 };
@@ -13544,7 +13547,7 @@ struct y264_emit_job {
 /* W2 pass 1: mode decision + reconstruction + decision grids + the raster QPY
  * chain for every MB. Returns a heap job for pass 2 (y264_frame_emit); rec[] is
  * left ready to serve as a reference (deblock still runs in build_slice). */
-static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f);
+static void frame_analyze_inner(y264_frame_t *f, struct y264_emit_job *j);
 
 /* Recycled per-frame decision records. Every analysed frame hands its emit job
  * one record per macroblock, ~4.7 KB each, so a 2160p picture's array is
@@ -13581,6 +13584,16 @@ static void *recs_alloc(size_t bytes)
     return (char *)b + RECS_HDR;
 }
 
+/* The frame's records. Out of memory, every macroblock writes `one` in turn on
+ * the serial path: frames that wait on this one still finish, and the encode
+ * call fails. */
+static void *recs_take(y264_frame_t *f, size_t rec, void *one)
+{
+    void *recs = recs_alloc((size_t)f->wmb * f->hmb * rec);
+    f->rec_one = !recs;
+    return recs ? recs : one;
+}
+
 static void recs_release(void *recs)
 {
     if (!recs) return;
@@ -13614,18 +13627,33 @@ void y264_recs_cache_ref(int delta)
  * frame, on the thread that owns the frame, before any wavefront worker is
  * launched and before the first macroblock is analysed. Both buffers it builds
  * live for the length of the analyze call and no longer. */
+static struct y264_emit_job lost_job = { .lost = 1 };    /* read-only: frames share it */
+
 y264_emit_job_t *y264_frame_analyze(y264_frame_t *f)
 {
     band_open(f);
-    y264_emit_job_t *j = frame_analyze_inner(f);
+    struct y264_emit_job tmp, *j = malloc(sizeof *j);
+    int lost = !j;
+    if (lost) j = &tmp;
+    frame_analyze_inner(f, j);
     band_close(f);
+    if (f->rec_one) {
+        j->recs = NULL;
+        lost = 1;
+    }
+    j->lost = lost;
+    if (lost) atomic_store_explicit(f->oom, 1, memory_order_relaxed);
+    if (j == &tmp) {
+        recs_release(tmp.recs);
+        j = &lost_job;
+    }
     /* --nr: this frame's tally is complete; the driver may fold it */
     if (f->nr_done)
         __atomic_store_n(f->nr_done, 2, __ATOMIC_RELEASE);
     return j;
 }
 
-static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
+static void frame_analyze_inner(y264_frame_t *f, struct y264_emit_job *j)
 {
     /* The motion-vector range is thread-local to the search, and until now only
  * the wavefront worker init installed it (p_wf_init / b_wf_init and their
@@ -13635,7 +13663,6 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
  * on the one entry point every path goes through, before any search runs. */
     y264_me_set_mvlim(f->mv_xlim_q, f->mv_ylim_q);
     y264_me_set_effort(f->subme, f->me_method, f->subpel);
-    struct y264_emit_job *j = malloc(sizeof *j);
     j->slice_type = f->slice_type;
     j->cabac = f->cabac ? 1 : 0;
     j->rb = f->rb; j->rb_poc = f->poc; j->rb_hmb = f->hmb;
@@ -13651,13 +13678,14 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
  * est_commit_i clobbers c->ctx, so restore slice-init before pass 2. */
         y264_cabac_t *c = f->cabac;
         for (int i = 0; i < f->wmb * f->hmb; i++) f->mbcbp[i] = -1;
-        struct intra_mb *recs = recs_alloc((size_t)f->wmb * f->hmb * REC_SZ(f, recs));
+        _Alignas(64) struct intra_mb one;
+        struct intra_mb *recs = recs_take(f, REC_SZ(f, recs), &one);
         struct qp_chain qc0; qp_save(f, &qc0);
         uint8_t wpp_ctx[Y264_CABAC_CTX], wpp_end[Y264_CABAC_CTX];
         memcpy(c->est_ctx, c->ctx, Y264_CABAC_CTX);   /* est_ctx = slice-init */
         memcpy(j->slice_ctx, c->ctx, Y264_CABAC_CTX);
         memcpy(wpp_ctx, c->ctx, Y264_CABAC_CTX);
-        int wt = f->pool ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
+        int wt = f->pool && !f->rec_one ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
         int done_1a = wt > 1 && icb_wf_run(f, recs, wt, j->slice_ctx);
         if (!done_1a)
             for (int mby = 0; mby < f->hmb; mby++) {
@@ -13689,7 +13717,7 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
             }
         j->recs = recs;
         j->qc0 = qc0;
-        return j;
+        return;
     }
     if (f->slice_type == 0) {
         /* I slice, CAVLC: W1 three-way split. Pass 1a analyses + authors grids
@@ -13697,9 +13725,10 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
  * QPY chain serially (commit_qpy); pass 2 emits. For I slices every MB
  * codes residual, so the raster QP predecessor the pass-1 RD prices
  * against equals the chain value -> byte-identical to the interleaved form. */
-        struct intra_mb *recs = recs_alloc((size_t)f->wmb * f->hmb * REC_SZ(f, recs));
+        _Alignas(64) struct intra_mb one;
+        struct intra_mb *recs = recs_take(f, REC_SZ(f, recs), &one);
         struct qp_chain qc0; qp_save(f, &qc0);
-        int wt = f->pool ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
+        int wt = f->pool && !f->rec_one ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
         if (wt > 1) {                                          /* 1a: parallel analyze */
             struct icavlc_wf w = { f, ntp_pool_slot((ntp_pool_t *)f->pool, 0,
                                                     (size_t)wt * sizeof(y264_frame_t)),
@@ -13726,11 +13755,11 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
             }
         j->recs = recs;
         j->qc0 = qc0;
-        return j;
+        return;
     }
     if (f->slice_type == 2) {
         j->recs = analyze_b_slice(f, &j->qc0, j->slice_ctx);
-        return j;
+        return;
     }
 
     /* P slice: RD mode decision per MB, J = SSD + lambda*bits. */
@@ -13757,12 +13786,13 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
  * is restored to slice-init before pass 2. The WPP estimator was BD-gated,
  * not byte-identical, against tracking the live ctx. */
         uint8_t slice_ctx[Y264_CABAC_CTX], wpp_ctx[Y264_CABAC_CTX], wpp_end[Y264_CABAC_CTX];
-        struct p_mb *recs = recs_alloc((size_t)f->wmb * f->hmb * REC_SZ(f, recs));
+        _Alignas(64) struct p_mb one;
+        struct p_mb *recs = recs_take(f, REC_SZ(f, recs), &one);
         struct qp_chain qc0; qp_save(f, &qc0);
         memcpy(pc->est_ctx, pc->ctx, Y264_CABAC_CTX);   /* est_ctx = slice-init */
         memcpy(slice_ctx, pc->ctx, Y264_CABAC_CTX);
         memcpy(wpp_ctx, pc->ctx, Y264_CABAC_CTX);
-        int wt = f->pool ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
+        int wt = f->pool && !f->rec_one ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
         int done_1a = wt > 1 && pcb_wf_run(f, recs, mlam, lam, wt, slice_ctx);
         if (!done_1a)
             for (int mby = 0; mby < f->hmb; mby++) {
@@ -13805,7 +13835,7 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
         j->recs = recs;
         j->qc0 = qc0;
         memcpy(j->slice_ctx, slice_ctx, sizeof slice_ctx);
-        return j;
+        return;
     }
 
     /* CAVLC: two passes (W0 step 4). Pass 1 analyses + reconstructs + authors all
@@ -13817,9 +13847,10 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
  * The RD cost trials in pass 1 read f->prev_qp (the mb_qp_delta se(v) length),
  * so pass 1 must advance that raster-order chain as the winner would have; the
  * chain is then rewound and re-driven for real in pass 2. */
-    struct p_mb *recs = recs_alloc((size_t)f->wmb * f->hmb * REC_SZ(f, recs));
+    _Alignas(64) struct p_mb one;
+    struct p_mb *recs = recs_take(f, REC_SZ(f, recs), &one);
     struct qp_chain qc0; qp_save(f, &qc0);          /* frame-start QP chain */
-    int wt = f->pool ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
+    int wt = f->pool && !f->rec_one ? ntp_pool_nthreads((ntp_pool_t *)f->pool) : 0;
     int done_1a = wt > 1 && p_wf_run(f, recs, mlam, lam, wt);  /* 1a: parallel analyze */
     if (!done_1a)
         for (int mby = 0; mby < f->hmb; mby++)      /* 1a: serial analyze + author */
@@ -13852,13 +13883,13 @@ static y264_emit_job_t *frame_analyze_inner(y264_frame_t *f)
 
     j->recs = recs;
     j->qc0 = qc0;
-    return j;
 }
 
 /* W2 pass 2: write the slice_data bitstream from the analyze job, then free it.
  * Dispatches over slice type / entropy coder to the matching emit_* half. */
 void y264_frame_emit_free(y264_emit_job_t *job)
 {
+    if (job == &lost_job) return;
     if (job->rb && y264_rb_trace_on()) {
         int h = job->rb_hmb;
         int64_t te = 0, tr = 0;
@@ -13880,7 +13911,7 @@ void y264_frame_emit_slice(y264_bs_t *bs, y264_frame_t *f, y264_emit_job_t *job,
     IP_SCOPE_B(IP_EMIT);
     int y0 = f->slice_row0 ? f->slice_row0[s] : 0;
     int y1 = f->slice_row0 ? f->slice_row0[s + 1] : f->hmb;
-    if (unsafe_no_emit())           /* ceiling probe: garbage out, see above */
+    if (job->lost || unsafe_no_emit())  /* ceiling probe: garbage out, see above */
         return;
     switch (job->slice_type) {
     case 0:

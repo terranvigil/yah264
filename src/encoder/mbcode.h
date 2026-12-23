@@ -469,6 +469,8 @@ typedef struct {
     const uint16_t *nr_off;
     struct y264_nr_tally *nr_rows, *nr_cur;
     int *nr_done;
+    int rec_one;                /* out of memory: one record serves every macroblock */
+    _Atomic int *oom;           /* the encoder's flag */
     /* A 16x16 luma SATD of (src, c4_pred) the caller has already paid for:
  * the transform-size pre-decision reads it instead of recomputing it when
  * it is handed the same prediction. Set just around the one call it

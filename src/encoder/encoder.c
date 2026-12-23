@@ -1124,6 +1124,11 @@ static struct dpb_bag dpbp_bag_of(const struct dpb_entry *d)
 }
 
 static void dpbp_open(yah264_encoder_t *e, size_t mvcount);
+static int open_buffers_ok(const yah264_encoder_t *e);
+static void open_oom_msg(void)
+{
+    fprintf(stderr, "yah264: out of memory opening the encoder\n");
+}
 static void dpbp_bag_free(yah264_encoder_t *e, struct dpb_bag *g,
                           const int pw[3], const int pb[3])
 {
@@ -2824,6 +2829,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     write_slice_header(&bs, &h, 0);
 
     y264_frame_t f;
+    f.rec_one = 0; f.oom = &e->oom;
     for (int c = 0; c < 3; c++) {
         f.src[c] = src[c];
         f.src_stride[c] = e->pstride[c];
@@ -5128,8 +5134,10 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     }
 
     yah264_encoder_t *e = calloc(1, sizeof(*e));
-    if (!e)
+    if (!e) {
+        open_oom_msg();
         return NULL;
+    }
     pthread_mutex_init(&e->fstats_mx, NULL);
     e->param = *param;
     deblock_auto_resolve(&e->param);
@@ -5220,7 +5228,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * twice a frame picture's. */
         e->nal_cap = 48 * ns * (e->fields ? 2 : 1) + 8;
         e->nal = calloc((size_t)e->nal_cap, sizeof *e->nal);
-        if (!e->nal) { yah264_encoder_close(e); return NULL; }
+        if (!e->nal) { open_oom_msg(); yah264_encoder_close(e); return NULL; }
         if (ns > 1) {
             e->slice_row0 = malloc((size_t)(ns + 1) * sizeof(*e->slice_row0));
             e->slice_y0 = malloc((size_t)pic_hmb * sizeof(*e->slice_y0));
@@ -6284,8 +6292,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     e->ref_navail = 0;
     e->fld_rc_type = -1;
     /* A2: half-pel plane pool. One H/V/C triple per list-0 reference plus one for
- * the list-1 anchor (B slices). Off only on OOM (falls back to on-the-fly
- * interpolation, bit-identical). */
+ * the list-1 anchor (B slices). */
     e->hpel_on = 1;
     if (e->hpel_on) {
         /* hpel_buf is the FALLBACK triple set: build_slice_prep uses it only for
@@ -6298,7 +6305,6 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         int sstride = e->padded_w + 2 * Y264_LUMA_BORDER;
         size_t srows = (size_t)e->padded_h + 2 * Y264_LUMA_BORDER + 5;
         e->hpel_scratch = malloc((size_t)sstride * srows * sizeof(int32_t));
-        if (!e->hpel_scratch) e->hpel_on = 0;        /* fall back on OOM */
     }
     nr_open(e);
     {
@@ -6653,12 +6659,8 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         e->out_cap += (size_t)(e->param.bframes + 3) * (e->hrd_pad_cap + 16);
     e->out = malloc(e->out_cap);
 
-    if (!e->plane[0] || !e->plane[1] || !e->plane[2] ||
-        !e->rec[0] || !e->rec[1] || !e->rec[2] ||
-        !e->ref[0] || !e->ref[1] || !e->ref[2] ||
-        !e->mvx || !e->mvy || !e->refidx ||
-        !e->nnz[0] || !e->nnz[1] || !e->nnz[2] || !e->i4mode ||
-        !e->rbsp || !e->out) {
+    if (!open_buffers_ok(e)) {
+        open_oom_msg();
         yah264_encoder_close(e);
         return NULL;
     }
@@ -6863,7 +6865,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     rcr_set_vbv(e->rcr, e->param.rc.vbv_maxrate, e->param.rc.vbv_bufsize, e->param.rc.vbv_init,
                 e->param.timebase.fps_num, e->param.timebase.fps_den);
     e->ctl = ctl_new(e);
-    if (!e->ctl) { yah264_encoder_close(e); return NULL; }
+    if (!e->ctl) { open_oom_msg(); yah264_encoder_close(e); return NULL; }
     return e;
 }
 
@@ -8067,6 +8069,8 @@ static inline void lr_qp_block8(pixel *restrict out, const pixel *restrict ref, 
     qacc_t w00 = (qacc_t)((4 - fx) * (4 - fy)), w10 = (qacc_t)(fx * (4 - fy));
     qacc_t w01 = (qacc_t)((4 - fx) * fy),       w11 = (qacc_t)(fx * fy);
     const pixel *r0 = ref + y * rs + x;
+    /* a whole-pel axis may end at the plane's edge: don't read past it */
+    int right = fx != 0, below = fy ? rs : 0;
 #if Y264_BIT_DEPTH == 8 && defined(__clang__)
     /* 8-bit input in explicit 16-bit lanes: the sum is at most 16 * 255 + 8,
  * so the arithmetic is exact, and the plain loop below was widened to 32-bit
@@ -8076,10 +8080,10 @@ static inline void lr_qp_block8(pixel *restrict out, const pixel *restrict ref, 
         typedef uint16_t u16x8 __attribute__((ext_vector_type(8)));
         u16x8 v00 = (u16x8)w00, v10 = (u16x8)w10, v01 = (u16x8)w01, v11 = (u16x8)w11;
         for (int r = 0; r < 8; r++, r0 += rs, out += 8) {
-            const pixel *r1 = r0 + rs;
+            const pixel *r1 = r0 + below;
             u8x8 a0, a1, b0, b1;
-            memcpy(&a0, r0, 8); memcpy(&a1, r0 + 1, 8);
-            memcpy(&b0, r1, 8); memcpy(&b1, r1 + 1, 8);
+            memcpy(&a0, r0, 8); memcpy(&a1, r0 + right, 8);
+            memcpy(&b0, r1, 8); memcpy(&b1, r1 + right, 8);
             u16x8 t = v00 * __builtin_convertvector(a0, u16x8)
                     + v10 * __builtin_convertvector(a1, u16x8)
                     + v01 * __builtin_convertvector(b0, u16x8)
@@ -8091,9 +8095,10 @@ static inline void lr_qp_block8(pixel *restrict out, const pixel *restrict ref, 
     }
 #endif
     for (int r = 0; r < 8; r++, r0 += rs, out += 8) {
-        const pixel *r1 = r0 + rs;
+        const pixel *r1 = r0 + below;
         qacc_t a[9], b[9];
-        for (int c = 0; c < 9; c++) { a[c] = r0[c]; b[c] = r1[c]; }
+        for (int c = 0; c < 8; c++) { a[c] = r0[c]; b[c] = r1[c]; }
+        a[8] = r0[7 + right]; b[8] = r1[7 + right];
         /* Truncating the sum to qacc_t BEFORE the shift is what lets the
  * vectoriser keep 8-bit input in 16-bit lanes (the sum is at most
  * 16 * 255 + 8, so the truncation is exact); with the shift applied to the
@@ -13488,8 +13493,10 @@ static int fpipe_alloc(yah264_encoder_t *e)
         if (!L) { ok = 0; break; }
         L->pool = e->pool;      /* v2: both leaves are jobs on the shared pool */
     }
-    if (!ok)
+    if (!ok) {
+        e->short_mem = 1;
         fpipe_free(e);
+    }
     return ok;
 }
 
@@ -14353,8 +14360,10 @@ static int stair_ready(yah264_encoder_t *e)
  * or in a tight VBV burst */
     if (!e->pool || ntp_pool_nthreads(e->pool) < Y264_MT_POOL_MIN || !e->wf_warmed)
         return 0;
-    if (e->st_state == 0)
+    if (e->st_state == 0) {
         e->st_state = stair_alloc(e) ? 1 : -1;
+        if (e->st_state < 0) e->short_mem = 1;
+    }
     return e->st_state == 1;
 }
 
@@ -15749,6 +15758,72 @@ static void stair_col_apply(yah264_encoder_t *e, struct stair_burst *B,
  *
  * Never grown afterwards. A realloc under concurrent chains is the defect this
  * codebase already tracks in hpel_ensure_ws, and one of those is enough. */
+static int have_all(void *const *p, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (!p[i]) return 0;
+    return 1;
+}
+#define HAVE(...) have_all((void *const[]){ __VA_ARGS__ }, \
+                           (int)(sizeof((void *const[]){ __VA_ARGS__ }) / sizeof(void *)))
+#define HAVE3(a) HAVE((a)[0], (a)[1], (a)[2])
+#define HAVE4(a) HAVE((a)[0], (a)[1], (a)[2], (a)[3])
+
+/* Every buffer open asked for, except those with a fallback: the shared half-pel
+ * and mb-tree caches, and spare DPB slots. */
+static int open_buffers_ok(const yah264_encoder_t *e)
+{
+    if (!HAVE3(e->plane) || !HAVE3(e->rec) || !HAVE3(e->ref) || !HAVE3(e->ref1) ||
+        !HAVE(e->lowres_cur, e->lowres_prev, e->lr_intra, e->lr_inter, e->lr_mvx, e->lr_mvy) ||
+        !HAVE3(e->lr_bufhp[0]) || !HAVE3(e->lr_bufhp[1]) ||
+        !HAVE(e->mvx, e->mvy, e->refidx, e->mvx1, e->mvy1, e->refidx1) ||
+        !HAVE(e->mvdx, e->mvdy, e->mvdx1, e->mvdy1) ||
+        !HAVE(e->colmvx, e->colmvy, e->colref, e->colpoc) ||
+        !HAVE3(e->nnz) || !HAVE(e->i4mode, e->mbcbp, e->rbsp, e->out, e->hpel_scratch))
+        return 0;
+    for (int i = 1; i < e->nref; i++)
+        if (!HAVE3(e->refring[i])) return 0;
+    if (e->flat_hp_on) {
+        if (!HAVE3(e->rec_hp) || !HAVE3(e->ref1_hp)) return 0;
+        for (int i = 0; i < e->nref; i++)
+            if (!HAVE3(e->ring_hp[i])) return 0;
+    }
+    if (e->mbtree_on && (!HAVE(e->mbtree_off, e->lowres_tmp, e->code_panchor_lr) || !HAVE3(e->panchor_hp)))
+        return 0;
+    if (e->mbtree_on && e->la_depth > 0) {
+        if (!HAVE(e->la_var, e->lr_seed_mvx, e->lr_seed_mvy, e->lr_seed_cost, e->la_lr_prev,
+                  e->la_anchor_lr, e->la_anchor_mvx, e->la_anchor_mvy, e->la_prop_a, e->la_prop_b) ||
+            !HAVE3(e->la_anchor_hp))
+            return 0;
+        for (int i = 0; i < e->la_cap; i++) {
+            const struct la_entry *en = &e->la[i];
+            if (!HAVE3(en->plane) || !HAVE(en->lowres, en->d_intra) || !HAVE3(en->lr_hp)) return 0;
+            for (int g = 0; g < LR_NLEGS; g++)
+                if (!en->leg[g]) return 0;
+        }
+        if (e->bframes > 0) {
+            if (!HAVE4(e->bseed_pend) || !HAVE4(e->bseed_cur) || !e->bseedb_pend) return 0;
+            for (int b = 0; b < 8; b++)
+                if (!HAVE4(e->bseed[b]) || !e->bseedb[b]) return 0;
+        }
+    }
+    for (int i = 0; i < e->bframes; i++)
+        if (!HAVE3(e->bplane[i])) return 0;
+    for (int i = 0; i < e->bframes && i < 8; i++)
+        if (!HAVE(e->blowres[i], e->bdintra[i], e->bmbtree_off[i]) || !HAVE3(e->blowres_hp[i])) return 0;
+    if (e->b_pyramid)
+        for (int i = 0; i < e->dpb_size; i++) {
+            if (!HAVE3(e->dpb[i].plane) ||
+                !HAVE(e->dpb[i].mvx, e->dpb[i].mvy, e->dpb[i].refidx, e->dpb[i].colpoc) ||
+                (e->hpel_on && !HAVE3(e->dpb[i].hpel)))
+                return 0;
+        }
+    if (e->aq_strength > 0.f && !HAVE(e->aq_off, e->mbvar)) return 0;
+    if (e->fields && !HAVE(e->fld_aq, e->fld_mbt)) return 0;
+    if ((e->aq_strength > 0.f || e->mbtree_on) && !e->mbqp) return 0;
+    return !e->param.transform8x8 || e->mb_tr8;
+}
+
 static void dpbp_open(yah264_encoder_t *e, size_t mvcount)
 {
     if (!stair_wide_e(e) || !stair_wide_rc_ok(e))
@@ -16081,6 +16156,7 @@ static int stair_async_ready(yah264_encoder_t *e)
                                       * sizeof(int32_t));
             }
         }
+        if (!ok) e->short_mem = 1;
         st->async_state = ok ? 1 : -1;      /* partial allocs freed at stair_free */
     }
     return st->async_state == 1;
@@ -16910,14 +16986,17 @@ int yah264_encoder_encode(yah264_encoder_t *e, yah264_nal_t **nal, int *count,
 {
     if (e && e->hw) return y264_hw_encode(e->hw, nal, count, pic, hw_scenecut_probe(e, pic));
     if (g_tprof_on > 0) { g_enc_calls++; if (!pic) g_enc_null_calls++; }
-    if (g_tprof_on > 0) {                     /* time inside the call vs the open-to-close wall */
-        double t0 = tprof_ms();
-        int r = yah264_encoder_encode_inner(e, nal, count, pic);
-        if (e) { e->lrh_lr = NULL; e->lrh_di = NULL; }
-        g_enc_inside_ms += tprof_ms() - t0;
-        return r;
-    }
+    double t0 = g_tprof_on > 0 ? tprof_ms() : 0;  /* time inside the call vs the open-to-close wall */
     int r = yah264_encoder_encode_inner(e, nal, count, pic);
+    if (g_tprof_on > 0) g_enc_inside_ms += tprof_ms() - t0;
+    if (e && atomic_load_explicit(&e->oom, memory_order_relaxed)) {
+        e->short_mem = 1;
+        r = -1;
+    }
+    if (r < 0 && e && e->short_mem > 0) {
+        fprintf(stderr, "yah264: out of memory\n");
+        e->short_mem = -1;                          /* said once */
+    }
     if (e) { e->lrh_lr = NULL; e->lrh_di = NULL; }  /* one call's worth, whichever path took it */
     return r;
 }
@@ -16929,7 +17008,7 @@ static int yah264_encoder_encode_inner(yah264_encoder_t *e, yah264_nal_t **nal, 
     /* A forced type the lookahead could not place. It is found one frame at a
  * time, inside the lookahead, which has no return value to fail with; this
  * is the first call after it that has one. */
-    if (e->force_fail)
+    if (e->force_fail || atomic_load_explicit(&e->oom, memory_order_relaxed))
         return -1;
     e->nal_count = 0;
     size_t off = 0;
