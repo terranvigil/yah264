@@ -4598,15 +4598,15 @@ static int lrset_acquire(yah264_encoder_t *e)  /* under lrset_mx; -1 = none */
     }
     if (e->lrset_n >= Y264_LRSET_MAX) return -1;
     i = e->lrset_n;
-    size_t lrsz = (size_t)e->lr_w * e->lr_h;
+    size_t lrb = (size_t)e->lr_w * e->lr_h * sizeof(pixel);
+    int n = 0;
+    for (int p = 1; p < 16; p++) n += lr_plane_built(e, p);
+    /* one block for the set; phase 1 is always built, so pl[1] owns it */
+    uint8_t *m = y264_huge_malloc(n * y264_huge_part(lrb));
+    if (!m) return -1;
     e->lrset[i].pl[0] = NULL;
-    for (int p = 1; p < 16; p++) {
-        if (!lr_plane_built(e, p)) { e->lrset[i].pl[p] = NULL; continue; }
-        if (!(e->lrset[i].pl[p] = malloc(lrsz * sizeof(pixel)))) {
-            for (int q = 1; q < p; q++) { free(e->lrset[i].pl[q]); e->lrset[i].pl[q] = NULL; }
-            return -1;
-        }
-    }
+    for (int p = 1; p < 16; p++)
+        e->lrset[i].pl[p] = lr_plane_built(e, p) ? y264_huge_carve(&m, lrb) : NULL;
     e->lrset[i].refs = 1; e->lrset[i].push = -1; e->lrset[i].key = NULL;
     e->lrset_n = i + 1;
     return i;
@@ -6431,18 +6431,26 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             e->lr_seed_mvy = malloc(nmb * sizeof(int16_t));
             e->lr_seed_cost = malloc(nmb * sizeof(int32_t));
             size_t lrsz = (size_t)e->lr_w * e->lr_h;
+            /* one block for the ring's analysis arrays, so they share 2 MB pages; the
+             * half-pel planes go last, since the fastest presets never touch them */
+            size_t lrb = lrsz * sizeof(pixel), dib = nmb * sizeof(int32_t), lgb = nmb * sizeof(y264_lr_blk);
+            size_t hpb = 3 * y264_huge_part(lrb);
+            size_t rest = y264_huge_part(lrb) + y264_huge_part(dib) + LR_NLEGS * y264_huge_part(lgb);
+            uint8_t *m = e->la_mem = y264_huge_malloc(e->la_cap * (rest + hpb));
+            if (!m) { open_oom_msg(); yah264_encoder_close(e); return NULL; }
+            uint8_t *hp = m + e->la_cap * rest;
             for (int i = 0; i < e->la_cap; i++) {
                 e->la[i].plane[0] = plane_alloc(e->padded_w, e->padded_h, Y264_LUMA_BORDER, e->pvmul);
                 e->la[i].plane[1] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);
                 e->la[i].plane[2] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);
-                e->la[i].lowres = malloc(lrsz * sizeof(pixel));
+                e->la[i].lowres = y264_huge_carve(&m, lrb);
                 for (int k = 0; k < 3; k++)
-                    e->la[i].lr_hp[k] = malloc(lrsz * sizeof(pixel));
+                    e->la[i].lr_hp[k] = y264_huge_carve(&hp, lrb);
                 lr_hpreg_set(e, e->la[i].lowres, e->la[i].lr_hp);
-                e->la[i].d_intra = malloc(nmb * sizeof(int32_t));
+                e->la[i].d_intra = y264_huge_carve(&m, dib);
                 e->la[i].hint_lr = NULL; e->la[i].hint_di = NULL; e->la[i].hint = 0;
                 for (int g = 0; g < LR_NLEGS; g++)
-                    e->la[i].leg[g] = malloc(nmb * sizeof(y264_lr_blk));
+                    e->la[i].leg[g] = y264_huge_carve(&m, lgb);
             }
             e->la_lr_prev = malloc(lrsz * sizeof(pixel));
             e->la_anchor_lr = malloc(lrsz * sizeof(pixel));
@@ -18014,13 +18022,10 @@ void yah264_encoder_close(yah264_encoder_t *e)
     for (int w = 0; w < e->hpel_ws_n; w++) free(e->hpel_scratch_ws[w]);
     for (int i = 0; i < e->la_cap; i++) {
         for (int c = 0; c < 3; c++) plane_free(e->la[i].plane[c], pw[c], pb[c], e->pvmul);
-        free(e->la[i].lowres);
-        for (int k = 0; k < 3; k++) free(e->la[i].lr_hp[k]);
-        free(e->la[i].d_intra);
         free(e->la[i].hint_lr); free(e->la[i].hint_di);
-        for (int g = 0; g < LR_NLEGS; g++) free(e->la[i].leg[g]);
         mbt_memo_free(&e->la[i].memo);
     }
+    y264_huge_free(e->la_mem);
     for (int i = 0; i < 8; i++) {
         mbt_memo_free(&e->bmbt[i]);
     }
@@ -18075,7 +18080,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
             for (int p = 1; p < 16; p++) free(e->lr_subpel[g][p]);
     for (int k = 0; k < 3; k++) free(e->la_anchor_hp[k]);
     for (int i = 0; i < e->lrset_n; i++)                 /* the slots point into these */
-        for (int p = 1; p < 16; p++) free(e->lrset[i].pl[p]);
+        y264_huge_free(e->lrset[i].pl[1]);
     if (e->lrset_init) pthread_mutex_destroy(&e->lrset_mx);
     for (int w = 0; w < e->mbt_nws; w++) {
         for (int p = 1; p < 16; p++) { free(e->mbt_subpel[w][0][p]); free(e->mbt_subpel[w][1][p]); }

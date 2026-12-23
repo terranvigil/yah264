@@ -465,6 +465,7 @@ bound yet).
 | the next anchor's mb-tree computed while the current burst is coded | The thread that launches the bursts spent 12% to 19% of a capped encode on it with 8 and 16 threads, while most of the pool was idle. | Games at 1080p, veryfast, capped CRF, EPYC and Graviton4: 11% to 12% less wall with 8 threads and 16% to 19% less with 16. Without a cap, riverbed took 2% to 3% less with 8 threads and games changed by 2% at most. With 16 threads on the EPYC, veryfast took 1% to 3% more |
 | a thread that submits bands to the pool runs some of them | The workers come only when they finish a row. | At veryfast without a cap, up to 2% less wall with 16 threads. Under a cap, 1% more on the EPYC with 16 and no change elsewhere |
 | the lookahead counts each frame's flat blocks, and the launching thread skips copies and sums it doesn't need | Every slice read the whole source frame for the count, with the pool idle. | Capped veryfast: 2% to 3% less wall with 8 and 16 threads, 1% to 2% less CPU |
+| the lookahead ring's small planes and costs in one block, each quarter-pel plane set from the shared pool in another | At 4K and 8 bits a half-size plane is just under 2 MB, so none of them could use a 2 MB page alone. | At medium from 720p to 4K, 2% less wall on the EPYC with 8 and 16 threads, and 1% less on Graviton4 |
 
 ## What didn't work
 

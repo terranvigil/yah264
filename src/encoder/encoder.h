@@ -713,6 +713,7 @@ struct yah264_encoder {
  * silently union GOPs) */
         struct mbt_memo memo;
     } la[Y264_LA_CAP_MAX];
+    uint8_t *la_mem;            /* holds every la[] lowres, lr_hp, d_intra and leg array */
     int      la_depth;          /* window size in frames (0 = off); every
  * mb-tree/scene-cut window walk is capped at
  * this value regardless of la_cap */
