@@ -32,8 +32,13 @@ void y264_intra16x16(pixel pred[256], const pixel *rec, int stride,
 
 /* Intra chroma prediction into a cw x ch block (stride cw). cw/ch = MbWidthC /
  * MbHeightC: 8x8 (4:2:0), 8x16 (4:2:2), 16x16 (4:4:4). */
-void y264_intra_chroma(pixel *pred, const pixel *rec, int stride,
-                       int mode, int have_top, int have_left, int cw, int ch);
+typedef void (*y264_intra_chroma_fn)(pixel *pred, const pixel *rec, int stride,
+                                     int mode, int have_top, int have_left, int cw, int ch);
+
+/* The kernel for blocks of width cw. A pointer because a forwarding function's
+ * tail call rewrites the stack arguments in narrower stores, and on Zen 4 the
+ * caller's clean-up stalled on them. */
+y264_intra_chroma_fn y264_intra_chroma_pick(int cw);
 
 /* Intra4x4 for one 4x4 block. `have_topright` covers the four samples above and
  * to the right; when false they are replicated from the last top sample per the

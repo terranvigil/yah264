@@ -374,6 +374,13 @@ static void test_nzmask(void)
         CHECK(y264_nzmask_n(p, n) == want, "nzmask_n n=%d %x != %x", n, y264_nzmask_n(p, n), want);
         if (n >= 8)
             CHECK(y264_nzmask8(p) == (want & 0xff), "nzmask8 %x != %x", y264_nzmask8(p), want & 0xff);
+        if (n >= 8) {
+            dctcoef was[32];
+            memcpy(was, buf, sizeof was);
+            was[32 - n] = 0;
+            y264_clear_dc(p);
+            CHECK(!memcmp(was, buf, sizeof was), "clear_dc n=%d", n);
+        }
         if (fails > 20) return;
     }
 }

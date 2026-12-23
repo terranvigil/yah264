@@ -11,13 +11,13 @@
  *
  * A zmm holds four 16-byte rows, but the loads do not shrink: each row is its
  * own address, so a four-row register costs four loads at any width. That is
- * why the single 8x8 SATD stays on AVX2: its folded 256-bit form is already
- * one pass, and a 512-bit one would gather eight 8-byte rows for the same
- * arithmetic. SAD stays on AVX2 too: packing four rows per PSADBW lost to the
- * two-row AVX2 form in whole encodes (docs/simd.md).
+ * why the 8x8 SATDs, single and x4, stay on AVX2: a 256-bit register already
+ * takes an 8x8 in one pass, and a 512-bit one would gather eight 8-byte rows
+ * for the same arithmetic. SAD stays on AVX2 too: packing four rows per PSADBW
+ * lost to the two-row AVX2 form in whole encodes (docs/simd.md).
  *
- * AVX-512 HAS NO HORIZONTAL ADD, so the SATD here is a different sequence and
- * not the AVX2 one widened. Two identities replace the hadd pairs:
+ * The SATD here is the narrower tiers' sequence (metrics_x86.h), on two
+ * identities:
  *
  *   - the first horizontal stage happens in the byte domain. PMADDUBSW of the
  *     source bytes against (1, 1) gives s0 + s1 per neighbour pair and against
@@ -52,13 +52,6 @@ static inline __m512i z_rows4(const uint8_t *p0, const uint8_t *p1,
     v = _mm512_inserti32x4(v, y264_ld128(p1), 1);
     v = _mm512_inserti32x4(v, y264_ld128(p2), 2);
     return _mm512_inserti32x4(v, y264_ld128(p3), 3);
-}
-
-/* Two eight-byte rows as one 128-bit lane, low then high. */
-static inline __m128i x_rows2x8(const uint8_t *p, const uint8_t *q)
-{
-    return _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(y264_ld64(p)),
-                                         (const double *)(const void *)q));
 }
 
 /* ---- the SATD core -------------------------------------------------------- */
@@ -192,39 +185,6 @@ int y264_satd_avg_16x8_avx512(const pixel *src, int ss, const pixel *p,
         _mm512_avg_epu8(z_rows_even8(p, ps), z_rows_even8(q, ps)),
         _mm512_avg_epu8(z_rows_odd8(p, ps), z_rows_odd8(q, ps))));
 }
-
-/* Four 8x8 candidates, one per 128-bit lane: register i holds rows i and
- * i + 4 of every candidate, so the vertical stages are between registers and
- * the lanes never meet until the four scores are read out. The source is the
- * same 128 bits broadcast to every lane. */
-void y264_satd_quad_8x8_avx512(const pixel *src, int ss, const pixel *r0,
-                             const pixel *r1, const pixel *r2, const pixel *r3,
-                             int rs, int scores[4])
-{
-    __m512i a[4], b[4];
-    for (int i = 0; i < 4; i++) {
-        __m512i s = _mm512_broadcast_i32x4(x_rows2x8(src + i * ss,
-                                                     src + (i + 4) * ss));
-        __m512i r = _mm512_castsi128_si512(x_rows2x8(r0 + i * rs, r0 + (i + 4) * rs));
-        r = _mm512_inserti32x4(r, x_rows2x8(r1 + i * rs, r1 + (i + 4) * rs), 1);
-        r = _mm512_inserti32x4(r, x_rows2x8(r2 + i * rs, r2 + (i + 4) * rs), 2);
-        r = _mm512_inserti32x4(r, x_rows2x8(r3 + i * rs, r3 + (i + 4) * rs), 3);
-        z_hstage1(s, r, &a[i], &b[i]);
-    }
-    {
-        __m512i w = z_widen(_mm512_add_epi16(z_satd_col4(a[0], a[1], a[2], a[3]),
-                                             z_satd_col4(b[0], b[1], b[2], b[3])));
-        /* lane k is candidate k's four partial sums; two hadds leave
-         * (c0, c2, ...) in the low half and (c1, c3, ...) in the high one */
-        __m256i h = _mm256_hadd_epi32(_mm512_castsi512_si256(w),
-                                      _mm512_extracti64x4_epi64(w, 1));
-        h = _mm256_hadd_epi32(h, h);
-        _mm_storeu_si128((__m128i *)(void *)scores,
-                         _mm_unpacklo_epi32(_mm256_castsi256_si128(h),
-                                            _mm256_extracti128_si256(h, 1)));
-    }
-}
-
 
 /* ---- the psy texture terms ------------------------------------------------
  *

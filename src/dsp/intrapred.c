@@ -624,33 +624,25 @@ void y264_intra16x16(pixel pred[256], const pixel *rec, int stride,
     y264_intra16x16_c(pred, rec, stride, mode, have_top, have_left);
 }
 
-void y264_intra_chroma(pixel *pred, const pixel *rec, int stride,
-                       int mode, int have_top, int have_left, int cw, int ch)
+y264_intra_chroma_fn y264_intra_chroma_pick(int cw)
 {
 #if Y264_HAVE_NEON || Y264_HAVE_NEON10
-    if (cw == 8 && pr_have_simd()) {
-        y264_intra_chroma_neon(pred, rec, stride, mode, have_top, have_left, cw, ch);
-        return;
-    }
+    if (cw == 8 && pr_have_simd())
+        return y264_intra_chroma_neon;
 #endif
 #if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
     if (cw == 8 && pr_have_simd()) {
         int tier = y264_cpu_tier();
 #if Y264_HAVE_AVX2 || Y264_HAVE_AVX2_10
-        if (tier >= Y264_TIER_AVX2) {
-            y264_intra_chroma_avx2(pred, rec, stride, mode, have_top, have_left,
-                                   cw, ch);
-            return;
-        }
+        if (tier >= Y264_TIER_AVX2)
+            return y264_intra_chroma_avx2;
 #endif
-        if (tier >= Y264_TIER_SSE4) {
-            y264_intra_chroma_sse4(pred, rec, stride, mode, have_top, have_left,
-                                   cw, ch);
-            return;
-        }
+        if (tier >= Y264_TIER_SSE4)
+            return y264_intra_chroma_sse4;
     }
 #endif
-    y264_intra_chroma_c(pred, rec, stride, mode, have_top, have_left, cw, ch);
+    (void)cw;
+    return y264_intra_chroma_c;
 }
 
 void y264_intra4x4(pixel pred[16], const pixel *rec, int stride,

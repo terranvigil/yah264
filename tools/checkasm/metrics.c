@@ -313,7 +313,7 @@ static int run_metric2(const char *name, pixfn2 kern, y264_satd_fn cref,
 {
     int bad = 0;
     refs();
-    for (int t = 0; t < TRIALS; t++) {
+    for (int t = 0; t < TRIALS + 64; t++) {
         /* odd trials run at an odd stride */
         const int st = (t & 1) ? STRIDE - 1 : STRIDE;
         plane();
@@ -322,6 +322,13 @@ static int run_metric2(const char *name, pixfn2 kern, y264_satd_fn cref,
                       ca_fill_max(pb, st * PLANE_H); }
         if (t == 2) for (int i = 0; i < st * PLANE_H; i++) {
                         pa[i] = ca_rnd_edge(); pb[i] = ca_rnd_edge(); }
+        /* full-swing basis functions: all the energy in one coefficient */
+        if (t >= TRIALS)
+            for (int i = 0; i < st * PLANE_H; i++) {
+                int sgn = __builtin_parity(((i % st) & (t & 7)) ^ (((i / st) & (t >> 3 & 7)) << 3));
+                pa[i] = sgn ? (pixel)PIXEL_MAX : 0;
+                pb[i] = sgn ? 0 : (pixel)PIXEL_MAX;
+            }
         int r = cref(pa, st, pb, st);
         int o = kern(pa, st, pb, st);
         if (r != o) {
@@ -355,6 +362,10 @@ static int run_satd_quad(const char *name, satdx4fn kern)
         const int st = (t & 1) ? STRIDE - 1 : STRIDE;
         plane();
         if (t == 0) memcpy(pb, pa, st * PLANE_H * sizeof(pixel));
+        if (t == 1) { memset(pa, 0, st * PLANE_H * sizeof(pixel));
+                      ca_fill_max(pb, st * PLANE_H); }
+        if (t == 2 || t == 3) for (int i = 0; i < st * PLANE_H; i++) {
+                        pa[i] = ca_rnd_edge(); pb[i] = ca_rnd_edge(); }
         const pixel *r0 = pb, *r1 = pb + 1, *r2 = pb + st,
                     *r3 = pb + st + 3;
         int s[4];
@@ -554,6 +565,19 @@ static int run_intra4_mode_search(const char *name, i4x9fn kern, pixfn2 satd4)
                             }
                     }
     }
+    /* a top row alone, with and without its top right */
+    for (int htr = 0; htr <= 1 && !bad; htr++)
+        for (int tail = 0; tail <= 1; tail++) {
+            ca_pg g;
+            const int w = htr ? 8 : 4;
+            pixel *top = ca_pg_alloc(&g, w * sizeof(pixel), tail);
+            int c9[9];
+            ca_pg_fill_pix(&g, w);
+            ca_pg_arm(name);
+            kern(pb, STRIDE, top + STRIDE, STRIDE, 1, 0, 0, htr, c9);
+            ca_pg_disarm();
+            ca_pg_free(&g);
+        }
     if (ca_bench) {
         const pixel *rc = pa + PORG;
         int c9[9];
@@ -585,6 +609,8 @@ static int run_intra16_satd_trio(const char *name, x3fn kern, pixfn2 satd16)
                       ca_fill_max(pb, st * PLANE_H); }
         if (t == 1) { ca_fill_max(pa, st * PLANE_H);
                       memset(pb, 0, st * PLANE_H * sizeof(pixel)); }
+        if (t == 2 || t == 3) for (int i = 0; i < st * PLANE_H; i++) {
+                        pa[i] = ca_rnd_edge(); pb[i] = ca_rnd_edge(); }
         const pixel *top = pa + 3 * st + 5, *left = pa + 9 * st + 1;
         static const int dcs[] = { 0, 1, 128, PIXEL_MAX };
         for (unsigned k = 0; k < sizeof(dcs) / sizeof(dcs[0]); k++) {
@@ -1031,6 +1057,16 @@ static int ssdsum_group(ssdsumfn k16, ssdsumfn k8, const char *tag)
             ca_pg_free(&gb);
         }
     }
+    for (int big = 0; big <= 1 && ca_bench; big++) {        /* ref: the plain SSD alone */
+        int n = big ? 16 : 8;
+        uint32_t e[16]; int32_t sm[16];
+        volatile int s_ = 0;
+        char lab[40];
+        snprintf(lab, sizeof(lab), "ssdsum4x4_%d%s", n, tag);
+        CA_BENCH2(lab, ((big ? k16 : k8)(pa, STRIDE, pb, STRIDE, e, sm), s_ += sm[0]),
+                  s_ += ssd_ref(pa, STRIDE, pb, STRIDE, n, n));
+        (void)s_;
+    }
     return bad;
 }
 #endif
@@ -1418,11 +1454,6 @@ static int t_satd_avg_avx512(void)
     };
     return run_satd_avg(rows, 2);
 }
-static int t_satd_quad_8x8_avx512(void)
-{
-    int bad = run_satd_quad("satd_quad_8x8_avx512", y264_satd_quad_8x8_avx512);
-    return bad ? bad : pg_satd_quad("satd_quad_8x8_avx512", y264_satd_quad_8x8_avx512);
-}
 static int t_texture_ac48_avx512(void)
 { return run_texture_ac48("texture_ac48_avx512", y264_texture_ac48_16x16_avx512); }
 static int t_sa8d16x16_avx512(void)
@@ -1630,7 +1661,6 @@ const ca_test ca_pixel_tests[] = {
     { "satd16x16_avx512",      "pixel", Y264_CPU_AVX512_ALL, t_satd16x16_avx512 },
     { "satd16x8_avx512",       "pixel", Y264_CPU_AVX512_ALL, t_satd16x8_avx512 },
     { "satd_avg_avx512",       "pixel", Y264_CPU_AVX512_ALL, t_satd_avg_avx512 },
-    { "satd_quad_8x8_avx512",    "pixel", Y264_CPU_AVX512_ALL, t_satd_quad_8x8_avx512 },
     { "texture_ac48_avx512",   "pixel", Y264_CPU_AVX512_ALL, t_texture_ac48_avx512 },
     { "sa8d16x16_avx512",      "pixel", Y264_CPU_AVX512_ALL, t_sa8d16x16_avx512 },
 #endif

@@ -157,6 +157,8 @@ void y264_add4x4_idct_avx2(pixel *dst, int ds, const pixel *pred, int ps,
 void y264_add8x8_idct8_avx2(pixel *dst, int ds, const pixel *pred, int ps,
                             const dctcoef coef[64])
 {
+    if (y264_add8x8_idct8_16(dst, ds, pred, ps, coef))
+        return;
     __m256i v[8];
     __m128i z = _mm_setzero_si128();
     y256_idct8_core(coef, v);
@@ -540,10 +542,6 @@ Y264_DEQUANT_AVX2(y264_dequant_8x8_avx2, 64, 6, 5)
  * back each group as eight int32 in order, with no lane crossing.
  */
 static const uint8_t zz8_pair[4][2] = { { 0, 3 }, { 1, 2 }, { 4, 7 }, { 5, 6 } };
-static const uint8_t zz8_src2[22] = {
-    0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7
-};
-static const uint8_t zz8_off2[5] = { 0, 4, 11, 15, 22 };
 static const _Alignas(32) int8_t zz8_msk2[22][32] = {
     {  0,  1,  2,  3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 12, 13,
       -1, -1,  4,  5,  6,  7, -1, -1, 14, 15, -1, -1, -1, -1, -1, -1 },
@@ -591,12 +589,6 @@ static const _Alignas(32) int8_t zz8_msk2[22][32] = {
       -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },
 };
 
-static const uint8_t zz4_src2[2] = {
-    0x00, 0x01
-};
-static const uint8_t zz4_off2[2] = {
-    0x00, 0x02
-};
 static const uint8_t zz4_msk2[2][32] = {
     {
       0x00, 0x01, 0x02, 0x03, 0x08, 0x09, 0x80, 0x80, 0x0a, 0x0b, 0x04, 0x05,
@@ -610,19 +602,23 @@ static const uint8_t zz4_msk2[2][32] = {
     },
 };
 
+#define O(a, b) _mm256_or_si256(a, b)
+#define P(r, i) _mm256_shuffle_epi8(row[r], _mm256_load_si256((const __m256i *)(const void *)zz8_msk2[i]))
+/* written out, as in the SSE4.2 twin */
 static inline void y256_zz8_gather(const dctcoef in[64], __m256i g[4])
 {
     __m256i row[8];
     for (int i = 0; i < 8; i++)
         row[i] = _mm256_broadcastsi128_si256(y264_ldc8(in + 8 * i));
-    for (int p = 0; p < 4; p++) {
-        __m256i v = _mm256_setzero_si256();
-        for (int i = zz8_off2[p]; i < zz8_off2[p + 1]; i++)
-            v = _mm256_or_si256(v, _mm256_shuffle_epi8(row[zz8_src2[i]],
-                    _mm256_load_si256((const __m256i *)(const void *)zz8_msk2[i])));
-        g[p] = v;
-    }
+    g[0] = O(O(P(0, 0), P(1, 1)), O(P(2, 2), P(3, 3)));
+    g[1] = O(O(O(P(0, 4), P(1, 5)), O(P(2, 6), P(3, 7))),
+              O(O(P(4, 8), P(5, 9)), P(6, 10)));
+    g[2] = O(O(P(4, 11), P(5, 12)), O(P(6, 13), P(7, 14)));
+    g[3] = O(O(O(P(1, 15), P(2, 16)), O(P(3, 17), P(4, 18))),
+              O(O(P(5, 19), P(6, 20)), P(7, 21)));
 }
+#undef P
+#undef O
 
 /* A 16-bit abs leaves -32768 as 0x8000, which zero-extends to 32768. */
 void y264_zigzag_abs_8x8_avx2(int out[64], const dctcoef in[64])
@@ -728,8 +724,8 @@ void y264_zigzag_scan_4x4_avx2(dctcoef out[16], const dctcoef in[16],
     __m256i row[2], v = _mm256_setzero_si256();
     row[0] = _mm256_broadcastsi128_si256(y264_ldc8(in + 0));
     row[1] = _mm256_broadcastsi128_si256(y264_ldc8(in + 8));
-    for (int i = zz4_off2[0]; i < zz4_off2[1]; i++)
-        v = _mm256_or_si256(v, _mm256_shuffle_epi8(row[zz4_src2[i]],
+    for (int i = 0; i < 2; i++)
+        v = _mm256_or_si256(v, _mm256_shuffle_epi8(row[i],
                 _mm256_loadu_si256((const __m256i *)(const void *)zz4_msk2[i])));
     y256_stc16(out, v);
     *omsk = y256_nz_mask16(v, &big);

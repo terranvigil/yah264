@@ -10,28 +10,19 @@
  *
  * WHAT A SECOND LANE IS WORTH HERE, AND WHEN IT IS WORTH NOTHING.
  *
- * Every 256-bit shuffle this family needs -- hadd, hsub, the 32-bit and 16-bit
- * shuffles, unpack, blend -- is TWO INDEPENDENT 128-BIT HALVES, with no lane
- * crossing at all. That is a gift rather than a limitation: it means the
- * 128-bit sequences in metrics_x86.h lift to 256 bits unchanged, and what the
- * upper lane holds is simply a second, independent block. So the wide kernels
- * here differ from the narrow ones only in what is PACKED into the register:
+ * Every 256-bit operation this family needs -- the multiply-adds, the 32-bit
+ * and byte shuffles, unpack, blend -- is TWO INDEPENDENT 128-BIT HALVES, so the
+ * 128-bit sequences in metrics_x86.h lift to 256 bits unchanged and the upper
+ * lane holds a second, independent block. The wide kernels differ from the
+ * narrow ones only in what is PACKED into the register:
  *
- *   - a 16-wide row becomes one register and yields four 4x4 tiles per pass
- *     instead of two (SATD 16x16, the I16x16 costs);
- *   - an 8x8 block becomes rows 0-3 in the low lane and rows 4-7 in the high
- *     one, so its four tiles fall out of a single pass (SATD 8x8);
- *   - an 8x8 Walsh-Hadamard runs on TWO blocks at once, one per lane, which is
- *     what the 16x16 SA8D is made of;
- *   - the psy texture terms take the AVX-512 kernel's one pass, two rows
- *     per register.
+ *   - a 16-wide block puts two rows in a register, half a block apart, so a
+ *     16x16 SATD is two passes, and the texture terms and SA8D are one;
+ *   - an 8x8 is sixteen bytes a register, so both lanes hold the same rows and
+ *     take one half of the first horizontal stage each.
  *
- * Where a shape has no second half to offer -- a lone 4x4 SATD, a lone 8x8
- * transform -- this file calls the shared 128-bit helper rather than pretend.
- * Compiled here it is VEX-encoded and gets the three-operand form and the free
- * upper-zeroing, and that is the whole of what AVX2 has to give those shapes.
- * A wide kernel that only moved zeros through its top lane would cost a
- * vzeroupper and buy nothing.
+ * Where a shape has no second half to offer -- a lone 4x4 SATD -- this file
+ * calls the shared 128-bit helper rather than pretend.
  *
  * C11 intrinsics only. There is no assembly in this tree, and hygiene_check
  * refuses any inline form under this directory.
@@ -146,38 +137,90 @@ Y264_SADQUAD_8_AVX2(16)
 Y264_SADQUAD_8_AVX2(8)
 Y264_SADQUAD_8_AVX2(4)
 
-/* ---- the SATD core, four tiles at a time --------------------------------- */
+/* ---- the SATD core, eight tile halves at a time -------------------------- */
 
-/* Exactly y264_satd_rows8 with the registers twice as wide. Every operation in
- * it is per-128-bit-lane, so the upper lane carries two more independent 4x4
- * tiles and nothing in the sequence has to change. */
-static inline __m256i satd_rows16(__m256i d0, __m256i d1,
-                                  __m256i d2, __m256i d3)
+/* the 128-bit helpers of metrics_x86.h, lane for lane */
+static inline __m256i y256_pairmax(__m256i v)
 {
-    __m256i t0 = _mm256_add_epi16(d0, d1), t1 = _mm256_sub_epi16(d0, d1);
-    __m256i t2 = _mm256_add_epi16(d2, d3), t3 = _mm256_sub_epi16(d2, d3);
-    __m256i o0 = _mm256_add_epi16(t0, t2), o2 = _mm256_sub_epi16(t0, t2);
-    __m256i o1 = _mm256_add_epi16(t1, t3), o3 = _mm256_sub_epi16(t1, t3);
-    __m256i h01 = _mm256_hadd_epi16(o0, o1), g01 = _mm256_hsub_epi16(o0, o1);
-    __m256i h23 = _mm256_hadd_epi16(o2, o3), g23 = _mm256_hsub_epi16(o2, o3);
-    __m256i a = _mm256_abs_epi16(_mm256_hadd_epi16(h01, g01));
-    __m256i b = _mm256_abs_epi16(_mm256_hsub_epi16(h01, g01));
-    __m256i c = _mm256_abs_epi16(_mm256_hadd_epi16(h23, g23));
-    __m256i d = _mm256_abs_epi16(_mm256_hsub_epi16(h23, g23));
-    __m256i s = _mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_add_epi16(c, d));
-    return _mm256_madd_epi16(s, _mm256_set1_epi16(1));
+    v = _mm256_abs_epi16(v);
+    return _mm256_max_epi16(v, _mm256_srli_epi32(v, 16));
 }
 
-/* Four rows of sixteen columns as residual: four 4x4 tiles. */
-static inline __m256i satd_group16(const uint8_t *a, int as,
-                                   const uint8_t *b, int bs)
+static inline void y256_vert4(const __m256i r[4], __m256i c[4])
+{
+    __m256i t0 = _mm256_add_epi16(r[0], r[1]), t1 = _mm256_sub_epi16(r[0], r[1]);
+    __m256i t2 = _mm256_add_epi16(r[2], r[3]), t3 = _mm256_sub_epi16(r[2], r[3]);
+    c[0] = _mm256_add_epi16(t0, t2);
+    c[1] = _mm256_sub_epi16(t0, t2);
+    c[2] = _mm256_add_epi16(t1, t3);
+    c[3] = _mm256_sub_epi16(t1, t3);
+}
+
+static inline __m256i y256_satd_col4(const __m256i r[4])
+{
+    __m256i c[4];
+    y256_vert4(r, c);
+    return _mm256_add_epi16(_mm256_add_epi16(y256_pairmax(c[0]), y256_pairmax(c[1])),
+                            _mm256_add_epi16(y256_pairmax(c[2]), y256_pairmax(c[3])));
+}
+
+static inline __m256i y256_satd_widen(__m256i w)
+{
+    return _mm256_madd_epi16(w, _mm256_set1_epi32(2));
+}
+
+/* the first horizontal stage of the residual, per w */
+static inline __m256i y256_hdiff(__m256i s, __m256i r, __m256i w)
+{
+    return _mm256_sub_epi16(_mm256_maddubs_epi16(s, w), _mm256_maddubs_epi16(r, w));
+}
+
+/* four rows of 32 bytes */
+static inline __m256i y256_satd_words(const __m256i s[4], const __m256i r[4])
+{
+    const __m256i pp = _mm256_set1_epi8(1), pm = _mm256_set1_epi16((short)0xff01);
+    __m256i a[4], b[4];
+    for (int i = 0; i < 4; i++) {
+        a[i] = y256_hdiff(s[i], r[i], pp);
+        b[i] = y256_hdiff(s[i], r[i], pm);
+    }
+    return _mm256_add_epi16(y256_satd_col4(a), y256_satd_col4(b));
+}
+
+/* An 8x8 is sixteen bytes a register, so both lanes hold the same ones and
+ * take the pair sums in the low lane and the differences in the high. */
+static inline __m256i y256_pp_pm(void)
+{
+    return _mm256_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                            1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1);
+}
+
+static inline __m256i y256_rows8_twice(const uint8_t *p, const uint8_t *q)
+{
+    return _mm256_blend_epi32(_mm256_broadcastq_epi64(y264_ld64(p)),
+                              _mm256_broadcastq_epi64(y264_ld64(q)), 0xcc);
+}
+
+static inline __m256i satd_8x8(const uint8_t *a, int as,
+                               const uint8_t *b, int bs)
 {
     __m256i d[4];
     for (int i = 0; i < 4; i++)
-        d[i] = _mm256_sub_epi16(
-            _mm256_cvtepu8_epi16(y264_ld128(a + i * as)),
-            _mm256_cvtepu8_epi16(y264_ld128(b + i * bs)));
-    return satd_rows16(d[0], d[1], d[2], d[3]);
+        d[i] = y256_hdiff(y256_rows8_twice(a + i * as, a + (i + 4) * as),
+                          y256_rows8_twice(b + i * bs, b + (i + 4) * bs), y256_pp_pm());
+    return y256_satd_col4(d);
+}
+
+/* rows y..y+3 of a 16-wide block, with rows y+k..y+k+3 in the high lane */
+static inline __attribute__((always_inline)) __m256i satd_16x4x2(const uint8_t *a, int as,
+                                  const uint8_t *b, int bs, int k)
+{
+    __m256i s[4], r[4];
+    for (int i = 0; i < 4; i++) {
+        s[i] = y256_2x128(y264_ld128(a + i * as), y264_ld128(a + (i + k) * as));
+        r[i] = y256_2x128(y264_ld128(b + i * bs), y264_ld128(b + (i + k) * bs));
+    }
+    return y256_satd_words(s, r);
 }
 
 int y264_satd_4x4_avx2(const pixel *a, int as, const pixel *b, int bs)
@@ -186,131 +229,37 @@ int y264_satd_4x4_avx2(const pixel *a, int as, const pixel *b, int bs)
     return y264_satd_4x4_x86(a, as, b, bs);
 }
 
-/* An 8x8 is four tiles, and they fit one register when the block is folded at
- * its own half: rows 0-3 in the low lane, rows 4-7 in the high one. The
- * butterflies never cross a lane, so the fold is free. */
 int y264_satd_8x8_avx2(const pixel *a, int as, const pixel *b, int bs)
 {
-    __m256i d[4];
-    for (int i = 0; i < 4; i++) {
-        __m256i sa = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(a + i * as)),
-                                _mm_cvtepu8_epi16(y264_ld64(a + (i + 4) * as)));
-        __m256i sb = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(b + i * bs)),
-                                _mm_cvtepu8_epi16(y264_ld64(b + (i + 4) * bs)));
-        d[i] = _mm256_sub_epi16(sa, sb);
-    }
-    return y256_hsum32(satd_rows16(d[0], d[1], d[2], d[3]));
+    return y256_hsum32(y256_satd_widen(satd_8x8(a, as, b, bs)));
 }
 
 int y264_satd_16x16_avx2(const pixel *a, int as, const pixel *b, int bs)
 {
-    __m256i acc = _mm256_setzero_si256();
-    for (int y = 0; y < 16; y += 4)
-        acc = _mm256_add_epi32(acc, satd_group16(a + y * as, as, b + y * bs, bs));
-    return y256_hsum32(acc);
+    return y256_hsum32(y256_satd_widen(_mm256_add_epi16(
+        satd_16x4x2(a, as, b, bs, 8),
+        satd_16x4x2(a + 4 * as, as, b + 4 * bs, bs, 8))));
 }
 
 void y264_satd_quad_8x8_avx2(const pixel *src, int ss, const pixel *r0,
                            const pixel *r1, const pixel *r2, const pixel *r3,
                            int rs, int scores[4])
 {
-    /* The folded source (rows 0-3 low, rows 4-7 high) is built once for all
-     * four candidates. Calling the single form four times rebuilds it each
-     * time: the scores are written through an int pointer the compiler must
-     * assume overlaps the source. */
+    /* the source's first stage is shared by the four candidates */
     const pixel *const r[4] = { r0, r1, r2, r3 };
-    __m256i s[4];
+    const __m256i w = y256_pp_pm();
+    __m256i s[4], t[4];
     for (int i = 0; i < 4; i++)
-        s[i] = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(src + i * ss)),
-                          _mm_cvtepu8_epi16(y264_ld64(src + (i + 4) * ss)));
+        s[i] = _mm256_maddubs_epi16(y256_rows8_twice(src + i * ss, src + (i + 4) * ss), w);
     for (int k = 0; k < 4; k++) {
         __m256i d[4];
         for (int i = 0; i < 4; i++)
-            d[i] = _mm256_sub_epi16(s[i], y256_2x128(
-                _mm_cvtepu8_epi16(y264_ld64(r[k] + i * rs)),
-                _mm_cvtepu8_epi16(y264_ld64(r[k] + (i + 4) * rs))));
-        scores[k] = y256_hsum32(satd_rows16(d[0], d[1], d[2], d[3]));
+            d[i] = _mm256_sub_epi16(s[i], _mm256_maddubs_epi16(
+                y256_rows8_twice(r[k] + i * rs, r[k] + (i + 4) * rs), w));
+        t[k] = y256_satd_widen(y256_satd_col4(d));
     }
-}
-
-/* ---- the 8x8 Walsh-Hadamard, two blocks at a time ------------------------ */
-
-/* The 128-bit row transform, lane for lane. */
-static inline void had8_row256(__m256i v, __m256i *sum, __m256i *dif)
-{
-    __m256i s4 = _mm256_shuffle_epi32(v, 0x4e);
-    __m256i a = _mm256_unpacklo_epi64(_mm256_add_epi16(v, s4),
-                                      _mm256_sub_epi16(v, s4));
-    __m256i s2 = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(a, 0x4e), 0x4e);
-    __m256i p = _mm256_add_epi16(a, s2), q = _mm256_sub_epi16(a, s2);
-    __m256i qs = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(q, 0x4e), 0x4e);
-    __m256i b = _mm256_blend_epi16(p, qs, 0xcc);
-    *sum = _mm256_hadd_epi16(b, b);
-    *dif = _mm256_hsub_epi16(b, b);
-}
-
-/* Sum of the 64 coefficient magnitudes for EACH lane's 8x8, kept apart: the
- * SA8D rounds per block, so the two answers must not be folded together. */
-static inline void had8x8_absum_pair(const __m256i d[8], int *lo, int *hi)
-{
-    __m256i c[8];
-    __m256i acc = _mm256_setzero_si256();
-    {
-        __m256i a0 = _mm256_add_epi16(d[0], d[4]);
-        __m256i a1 = _mm256_add_epi16(d[1], d[5]);
-        __m256i a2 = _mm256_add_epi16(d[2], d[6]);
-        __m256i a3 = _mm256_add_epi16(d[3], d[7]);
-        __m256i a4 = _mm256_sub_epi16(d[0], d[4]);
-        __m256i a5 = _mm256_sub_epi16(d[1], d[5]);
-        __m256i a6 = _mm256_sub_epi16(d[2], d[6]);
-        __m256i a7 = _mm256_sub_epi16(d[3], d[7]);
-        __m256i b0 = _mm256_add_epi16(a0, a2), b1 = _mm256_add_epi16(a1, a3);
-        __m256i b2 = _mm256_sub_epi16(a0, a2), b3 = _mm256_sub_epi16(a1, a3);
-        __m256i b4 = _mm256_add_epi16(a4, a6), b5 = _mm256_add_epi16(a5, a7);
-        __m256i b6 = _mm256_sub_epi16(a4, a6), b7 = _mm256_sub_epi16(a5, a7);
-        c[0] = _mm256_add_epi16(b0, b1); c[1] = _mm256_sub_epi16(b0, b1);
-        c[2] = _mm256_add_epi16(b2, b3); c[3] = _mm256_sub_epi16(b2, b3);
-        c[4] = _mm256_add_epi16(b4, b5); c[5] = _mm256_sub_epi16(b4, b5);
-        c[6] = _mm256_add_epi16(b6, b7); c[7] = _mm256_sub_epi16(b6, b7);
-    }
-    for (int i = 0; i < 8; i++) {
-        __m256i s, f;
-        had8_row256(c[i], &s, &f);
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
-            _mm256_abs_epi16(_mm256_unpacklo_epi64(s, f)),
-            _mm256_set1_epi16(1)));
-    }
-    *lo = y264_hsum_epi32(_mm256_castsi256_si128(acc));
-    *hi = y264_hsum_epi32(_mm256_extracti128_si256(acc, 1));
-}
-
-/* Two 8x8 residual blocks, one per lane. */
-static inline void load8x8_pair_diff(__m256i d[8], const uint8_t *a0,
-                                     const uint8_t *a1, int as,
-                                     const uint8_t *b0, const uint8_t *b1,
-                                     int bs)
-{
-    for (int i = 0; i < 8; i++) {
-        __m256i va = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(a0 + i * as)),
-                                _mm_cvtepu8_epi16(y264_ld64(a1 + i * as)));
-        __m256i vb = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(b0 + i * bs)),
-                                _mm_cvtepu8_epi16(y264_ld64(b1 + i * bs)));
-        d[i] = _mm256_sub_epi16(va, vb);
-    }
-}
-
-int y264_sa8d_16x16_avx2(const pixel *a, int as, const pixel *b, int bs)
-{
-    __m256i d[8];
-    int q0, q1, q2, q3;
-    load8x8_pair_diff(d, a, a + 8, as, b, b + 8, bs);
-    had8x8_absum_pair(d, &q0, &q1);
-    load8x8_pair_diff(d, a + 8 * as, a + 8 * as + 8, as,
-                      b + 8 * bs, b + 8 * bs + 8, bs);
-    had8x8_absum_pair(d, &q2, &q3);
-    /* Each quadrant carries the C reference's own rounding. */
-    return ((q0 + 2) >> 2) + ((q1 + 2) >> 2)
-         + ((q2 + 2) >> 2) + ((q3 + 2) >> 2);
+    _mm_storeu_si128((__m128i *)(void *)scores, y256_fold(_mm256_hadd_epi32(
+        _mm256_hadd_epi32(t[0], t[1]), _mm256_hadd_epi32(t[2], t[3]))));
 }
 
 /* ---- the psy texture terms -----------------------------------------------
@@ -338,20 +287,6 @@ static inline __m256i y256_dwpairmax(__m256i v)
     return _mm256_max_epi16(v, _mm256_shuffle_epi32(v, 0xb1));
 }
 
-/* Rows 0-3 (one per register) -> the four vertical frequencies of the
- * horizontal pair sums or differences, per w. */
-static inline void tex_vert4(const __m256i s[4], __m256i w, __m256i c[4])
-{
-    __m256i r0 = _mm256_maddubs_epi16(s[0], w), r1 = _mm256_maddubs_epi16(s[1], w);
-    __m256i r2 = _mm256_maddubs_epi16(s[2], w), r3 = _mm256_maddubs_epi16(s[3], w);
-    __m256i t0 = _mm256_add_epi16(r0, r1), t1 = _mm256_sub_epi16(r0, r1);
-    __m256i t2 = _mm256_add_epi16(r2, r3), t3 = _mm256_sub_epi16(r2, r3);
-    c[0] = _mm256_add_epi16(t0, t2);
-    c[1] = _mm256_sub_epi16(t0, t2);
-    c[2] = _mm256_add_epi16(t1, t3);
-    c[3] = _mm256_sub_epi16(t1, t3);
-}
-
 /* Per dword tile DC: its distance from the nearest multiple of 16, minus
  * itself (the C reference's flat-DC correction). */
 static inline __m256i tex_flatcorr(__m256i dc)
@@ -374,8 +309,12 @@ void y264_texture_ac48_16x16_avx2(const pixel *p, int stride, long out[2])
     for (int h = 0; h < 2; h++) {
         const __m256i w = h ? _mm256_set1_epi16((short)0xff01) : _mm256_set1_epi8(1);
         __m256i ca[4], cb[4], m = _mm256_setzero_si256();
-        tex_vert4(sa, w, ca);
-        tex_vert4(sb, w, cb);
+        for (int i = 0; i < 4; i++) {
+            ca[i] = _mm256_maddubs_epi16(sa[i], w);
+            cb[i] = _mm256_maddubs_epi16(sb[i], w);
+        }
+        y256_vert4(ca, ca);
+        y256_vert4(cb, cb);
         if (!h) {
             __m256i da = _mm256_madd_epi16(ca[0], one), db = _mm256_madd_epi16(cb[0], one);
             dc = _mm256_add_epi32(da, db);
@@ -400,6 +339,41 @@ void y264_texture_ac48_16x16_avx2(const pixel *p, int stride, long out[2])
     }
     out[0] = (long)y256_hsum32(a4);
     out[1] = (long)y256_hsum32(_mm256_sub_epi32(a8, dc));
+}
+
+/* ---- SA8D ----------------------------------------------------------------
+ *
+ * The texture pass's 8x8 transform on a residual. A lane is the top or bottom
+ * half, and a quadrant is two dwords of it. */
+int y264_sa8d_16x16_avx2(const pixel *a, int as, const pixel *b, int bs)
+{
+    const __m256i one = _mm256_set1_epi16(1);
+    __m256i s[8], r[8], acc = _mm256_setzero_si256();
+    for (int i = 0; i < 8; i++) {
+        s[i] = y256_2x128(y264_ld128(a + i * as), y264_ld128(a + (i + 8) * as));
+        r[i] = y256_2x128(y264_ld128(b + i * bs), y264_ld128(b + (i + 8) * bs));
+    }
+    for (int h = 0; h < 2; h++) {
+        const __m256i w = h ? _mm256_set1_epi16((short)0xff01) : _mm256_set1_epi8(1);
+        __m256i d[8], ca[4], cb[4], u = _mm256_setzero_si256(), v = u;
+        for (int i = 0; i < 8; i++)
+            d[i] = y256_hdiff(s[i], r[i], w);
+        y256_vert4(d, ca);
+        y256_vert4(d + 4, cb);
+        for (int i = 0; i < 4; i++) {
+            __m256i x = y256_pairbfly(ca[i]), y = y256_pairbfly(cb[i]);
+            u = _mm256_add_epi16(u, y256_dwpairmax(_mm256_add_epi16(x, y)));
+            v = _mm256_add_epi16(v, y256_dwpairmax(_mm256_sub_epi16(x, y)));
+        }
+        acc = _mm256_add_epi32(acc, _mm256_add_epi32(_mm256_madd_epi16(u, one),
+                                                     _mm256_madd_epi16(v, one)));
+    }
+    {
+        /* Each quadrant carries the C reference's own rounding. */
+        __m128i q = _mm_hadd_epi32(_mm256_castsi256_si128(acc),
+                                   _mm256_extracti128_si256(acc, 1));
+        return y264_hsum_epi32(_mm_srai_epi32(_mm_add_epi32(q, _mm_set1_epi32(2)), 2));
+    }
 }
 
 /* ---- variance ------------------------------------------------------------ */
@@ -431,10 +405,9 @@ static inline void satd_tile4_pair(__m256i d01, __m256i d23, int *lo, int *hi)
     __m256i t23 = _mm256_unpacklo_epi64(_mm256_add_epi16(d23, w23),
                                         _mm256_sub_epi16(d23, w23));
     __m256i x = _mm256_add_epi16(t01, t23), y = _mm256_sub_epi16(t01, t23);
-    __m256i h = _mm256_hadd_epi16(x, y), g = _mm256_hsub_epi16(x, y);
-    __m256i a = _mm256_abs_epi16(_mm256_hadd_epi16(h, g));
-    __m256i b = _mm256_abs_epi16(_mm256_hsub_epi16(h, g));
-    __m256i s = _mm256_madd_epi16(_mm256_add_epi16(a, b), _mm256_set1_epi16(1));
+    __m256i s = _mm256_madd_epi16(_mm256_add_epi16(y256_dwpairmax(y256_pairbfly(x)),
+                                                   y256_dwpairmax(y256_pairbfly(y))),
+                                  _mm256_set1_epi16(1));
     *lo = y264_hsum_epi32(_mm256_castsi256_si128(s));
     *hi = y264_hsum_epi32(_mm256_extracti128_si256(s, 1));
 }
@@ -465,39 +438,49 @@ void y264_intra4_mode_search_avx2(const pixel *src, int ss, const pixel *rec, in
         _mm_sub_epi16(_mm_cvtepu8_epi16(_mm_srli_si128(pr[8], 8)), s23)));
 }
 
-/* All three I16x16 predictions are broadcasts, so one pass of source loads
- * forms all three residuals in registers; a whole 16-wide row is one register
- * here, which halves the passes the SSE4.2 twin needs. */
+/* The SSE4.2 twin explains the shared transform. Register i holds rows y + i
+ * and y + i + 8. */
 void y264_intra16_satd_trio_avx2(const pixel *src, int ss, const pixel *top,
                                    const pixel *left, int dc, int costs[3])
 {
-    const __m256i z = _mm256_setzero_si256();
-    __m256i vt = _mm256_cvtepu8_epi16(y264_ld128(top));
-    __m256i vd = _mm256_set1_epi16((short)dc);
-    __m256i av = z, ah = z, ad = z;
+    const __m256i pp = _mm256_set1_epi8(1), pm = _mm256_set1_epi16((short)0xff01);
+    const __m256i vt = _mm256_broadcastsi128_si256(y264_ld128(top));
+    const __m256i ta = _mm256_slli_epi16(_mm256_maddubs_epi16(vt, pp), 2);
+    const __m256i tb = _mm256_slli_epi16(_mm256_maddubs_epi16(vt, pm), 2);
+    const __m256i vd = _mm256_set1_epi16((short)(8 * dc));
+    const __m256i lw = _mm256_slli_epi16(_mm256_cvtepu8_epi16(y264_ld128(left)), 1);
+    __m256i av = _mm256_setzero_si256(), ah = av, ad = av;
 
-    for (int y = 0; y < 16; y += 4) {
-        __m256i s[4], hb[4];
+    for (int y = 0; y < 8; y += 4) {
+        __m256i a[4], b[4], l[4], ma, mb, b0;
         for (int i = 0; i < 4; i++) {
-            s[i] = _mm256_cvtepu8_epi16(y264_ld128(src + (y + i) * ss));
-            hb[i] = _mm256_set1_epi16((short)left[y + i]);
+            __m256i s = y256_2x128(y264_ld128(src + (y + i) * ss),
+                                   y264_ld128(src + (y + i + 8) * ss));
+            a[i] = _mm256_maddubs_epi16(s, pp);
+            b[i] = _mm256_maddubs_epi16(s, pm);
+            /* twice each left sample, across its row */
+            l[i] = _mm256_shuffle_epi8(lw, _mm256_set1_epi16((short)(0x0100 + 0x0202 * (y + i))));
         }
-        av = _mm256_add_epi32(av, satd_rows16(_mm256_sub_epi16(s[0], vt),
-                                              _mm256_sub_epi16(s[1], vt),
-                                              _mm256_sub_epi16(s[2], vt),
-                                              _mm256_sub_epi16(s[3], vt)));
-        ah = _mm256_add_epi32(ah, satd_rows16(_mm256_sub_epi16(s[0], hb[0]),
-                                              _mm256_sub_epi16(s[1], hb[1]),
-                                              _mm256_sub_epi16(s[2], hb[2]),
-                                              _mm256_sub_epi16(s[3], hb[3])));
-        ad = _mm256_add_epi32(ad, satd_rows16(_mm256_sub_epi16(s[0], vd),
-                                              _mm256_sub_epi16(s[1], vd),
-                                              _mm256_sub_epi16(s[2], vd),
-                                              _mm256_sub_epi16(s[3], vd)));
+        y256_vert4(a, a);
+        y256_vert4(b, b);
+        y256_vert4(l, l);
+        ma = _mm256_add_epi16(_mm256_add_epi16(y256_pairmax(a[1]), y256_pairmax(a[2])),
+                              y256_pairmax(a[3]));
+        mb = _mm256_add_epi16(_mm256_add_epi16(y256_pairmax(b[1]), y256_pairmax(b[2])),
+                              y256_pairmax(b[3]));
+        b0 = y256_pairmax(b[0]);
+        ma = _mm256_add_epi16(ma, mb);
+        av = _mm256_add_epi16(av, _mm256_add_epi16(ma, _mm256_add_epi16(
+            y256_pairmax(_mm256_sub_epi16(a[0], ta)), y256_pairmax(_mm256_sub_epi16(b[0], tb)))));
+        ad = _mm256_add_epi16(ad, _mm256_add_epi16(ma, _mm256_add_epi16(
+            y256_pairmax(_mm256_sub_epi16(a[0], vd)), b0)));
+        ah = _mm256_add_epi16(ah, _mm256_add_epi16(mb, b0));
+        for (int i = 0; i < 4; i++)
+            ah = _mm256_add_epi16(ah, y256_pairmax(_mm256_sub_epi16(a[i], l[i])));
     }
-    costs[0] = y256_hsum32(av);
-    costs[1] = y256_hsum32(ah);
-    costs[2] = y256_hsum32(ad);
+    costs[0] = y256_hsum32(y256_satd_widen(av));
+    costs[1] = y256_hsum32(y256_satd_widen(ah));
+    costs[2] = y256_hsum32(y256_satd_widen(ad));
 }
 
 /* ---- SSD ----------------------------------------------------------------- */
@@ -632,99 +615,76 @@ Y264_SADMULTIN_AVX2(8, 16, 4, y256_rows4x8)
 Y264_SADMULTIN_AVX2(8, 8, 4, y256_rows4x8)
 Y264_SADMULTIN_AVX2(8, 4, 4, y256_rows4x8)
 
-/* ---- SATD by partition shape ---------------------------------------------
- *
- * The two rectangular partitions in one call each. The wide one is two passes
- * of the sixteen-column unit; the tall one folds rows y and y + 8 into the
- * two lanes, so its eight tiles also take two passes. */
+/* ---- SATD by partition shape --------------------------------------------- */
+
 int y264_satd_16x8_avx2(const pixel *a, int as, const pixel *b, int bs)
 {
-    return y256_hsum32(_mm256_add_epi32(
-        satd_group16(a, as, b, bs),
-        satd_group16(a + 4 * as, as, b + 4 * bs, bs)));
+    return y256_hsum32(y256_satd_widen(satd_16x4x2(a, as, b, bs, 4)));
 }
 
 int y264_satd_8x16_avx2(const pixel *a, int as, const pixel *b, int bs)
 {
-    __m256i acc = _mm256_setzero_si256();
-    for (int y = 0; y < 8; y += 4) {
-        __m256i d[4];
-        for (int i = 0; i < 4; i++) {
-            const uint8_t *pa = a + (y + i) * as, *pb = b + (y + i) * bs;
-            __m256i sa = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(pa)),
-                                    _mm_cvtepu8_epi16(y264_ld64(pa + 8 * as)));
-            __m256i sb = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(pb)),
-                                    _mm_cvtepu8_epi16(y264_ld64(pb + 8 * bs)));
-            d[i] = _mm256_sub_epi16(sa, sb);
-        }
-        acc = _mm256_add_epi32(acc, satd_rows16(d[0], d[1], d[2], d[3]));
-    }
-    return y256_hsum32(acc);
+    return y256_hsum32(y256_satd_widen(_mm256_add_epi16(
+        satd_8x8(a, as, b, bs), satd_8x8(a + 8 * as, as, b + 8 * bs, bs))));
 }
 
 /* ---- SATD against the rounded average of two blocks ----------------------
  *
  * PAVGB is (p + q + 1) >> 1 exactly, so the quarter-pel candidate is formed
- * in the register and never stored. The packing is the plain SATD's: a
- * sixteen-wide row is one register, and an eight-wide block folds rows y and
- * y + 4 into the two lanes. p and q share one stride. */
-static inline __m256i satd_avg_group16(const uint8_t *src, int ss,
-                                       const uint8_t *p, const uint8_t *q,
-                                       int ps)
+ * in the register and never stored. The packing is the plain SATD's. p and q
+ * share one stride. */
+static inline __attribute__((always_inline)) __m256i satd_avg_16x4x2(const uint8_t *src, int ss,
+                                      const uint8_t *p, const uint8_t *q,
+                                      int ps, int k)
+{
+    __m256i s[4], r[4];
+    for (int i = 0; i < 4; i++) {
+        s[i] = y256_2x128(y264_ld128(src + i * ss), y264_ld128(src + (i + k) * ss));
+        r[i] = y256_2x128(_mm_avg_epu8(y264_ld128(p + i * ps), y264_ld128(q + i * ps)),
+                          _mm_avg_epu8(y264_ld128(p + (i + k) * ps),
+                                       y264_ld128(q + (i + k) * ps)));
+    }
+    return y256_satd_words(s, r);
+}
+
+static inline __m256i satd_avg_8x8(const uint8_t *src, int ss, const uint8_t *p,
+                                   const uint8_t *q, int ps)
 {
     __m256i d[4];
     for (int i = 0; i < 4; i++)
-        d[i] = _mm256_sub_epi16(
-            _mm256_cvtepu8_epi16(y264_ld128(src + i * ss)),
-            _mm256_cvtepu8_epi16(_mm_avg_epu8(y264_ld128(p + i * ps),
-                                              y264_ld128(q + i * ps))));
-    return satd_rows16(d[0], d[1], d[2], d[3]);
+        d[i] = y256_hdiff(y256_rows8_twice(src + i * ss, src + (i + 4) * ss),
+                          _mm256_avg_epu8(y256_rows8_twice(p + i * ps, p + (i + 4) * ps),
+                                          y256_rows8_twice(q + i * ps, q + (i + 4) * ps)),
+                          y256_pp_pm());
+    return y256_satd_col4(d);
 }
 
-/* Eight rows of eight: rows 0-3 in the low lane, rows 4-7 in the high one. */
-static inline __m256i satd_avg_fold8(const uint8_t *src, int ss,
-                                     const uint8_t *p, const uint8_t *q,
-                                     int ps)
+int y264_satd_avg_16x16_avx2(const pixel *src, int ss, const pixel *p,
+                             const pixel *q, int ps)
 {
-    __m256i d[4];
-    for (int i = 0; i < 4; i++) {
-        __m128i lo = _mm_avg_epu8(y264_ld64(p + i * ps), y264_ld64(q + i * ps));
-        __m128i hi = _mm_avg_epu8(y264_ld64(p + (i + 4) * ps),
-                                  y264_ld64(q + (i + 4) * ps));
-        __m256i s = y256_2x128(_mm_cvtepu8_epi16(y264_ld64(src + i * ss)),
-                               _mm_cvtepu8_epi16(y264_ld64(src + (i + 4) * ss)));
-        d[i] = _mm256_sub_epi16(s, y256_2x128(_mm_cvtepu8_epi16(lo),
-                                              _mm_cvtepu8_epi16(hi)));
-    }
-    return satd_rows16(d[0], d[1], d[2], d[3]);
+    return y256_hsum32(y256_satd_widen(_mm256_add_epi16(
+        satd_avg_16x4x2(src, ss, p, q, ps, 8),
+        satd_avg_16x4x2(src + 4 * ss, ss, p + 4 * ps, q + 4 * ps, ps, 8))));
 }
 
-#define Y264_SATD_AVG16_AVX2(h)                                                \
-int y264_satd_avg_16x##h##_avx2(const pixel *src, int ss, const pixel *p,      \
-                                const pixel *q, int ps)                        \
-{                                                                              \
-    __m256i acc = _mm256_setzero_si256();                                      \
-    for (int y = 0; y < (h); y += 4)                                           \
-        acc = _mm256_add_epi32(acc, satd_avg_group16(src + y * ss, ss,         \
-                                                     p + y * ps, q + y * ps,   \
-                                                     ps));                     \
-    return y256_hsum32(acc);                                                   \
+int y264_satd_avg_16x8_avx2(const pixel *src, int ss, const pixel *p,
+                            const pixel *q, int ps)
+{
+    return y256_hsum32(y256_satd_widen(satd_avg_16x4x2(src, ss, p, q, ps, 4)));
 }
-Y264_SATD_AVG16_AVX2(16)
-Y264_SATD_AVG16_AVX2(8)
 
-#define Y264_SATD_AVG8_AVX2(h)                                                 \
-int y264_satd_avg_8x##h##_avx2(const pixel *src, int ss, const pixel *p,       \
-                               const pixel *q, int ps)                         \
-{                                                                              \
-    __m256i acc = _mm256_setzero_si256();                                      \
-    for (int y = 0; y < (h); y += 8)                                           \
-        acc = _mm256_add_epi32(acc, satd_avg_fold8(src + y * ss, ss,           \
-                                                   p + y * ps, q + y * ps,     \
-                                                   ps));                       \
-    return y256_hsum32(acc);                                                   \
+int y264_satd_avg_8x16_avx2(const pixel *src, int ss, const pixel *p,
+                            const pixel *q, int ps)
+{
+    return y256_hsum32(y256_satd_widen(_mm256_add_epi16(
+        satd_avg_8x8(src, ss, p, q, ps),
+        satd_avg_8x8(src + 8 * ss, ss, p + 8 * ps, q + 8 * ps, ps))));
 }
-Y264_SATD_AVG8_AVX2(16)
-Y264_SATD_AVG8_AVX2(8)
+
+int y264_satd_avg_8x8_avx2(const pixel *src, int ss, const pixel *p,
+                           const pixel *q, int ps)
+{
+    return y256_hsum32(y256_satd_widen(satd_avg_8x8(src, ss, p, q, ps)));
+}
 
 #endif /* Y264_HAVE_AVX2 */

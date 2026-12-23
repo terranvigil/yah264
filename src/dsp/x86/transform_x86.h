@@ -435,24 +435,36 @@ static inline void y264_fdct8_rows(__m128i r[8], dctcoef coef[64])
     Y264_FDCT8_PASS(r);
     y264_trn8_s16(r);
     Y264_FDCT8_PASS(r);
-    for (int i = 0; i < 8; i++)
-        y264_stc8(coef + 8 * i, r[i]);
+    y264_stc8(coef, r[0]);
+    y264_stc8(coef + 8, r[1]);
+    y264_stc8(coef + 16, r[2]);
+    y264_stc8(coef + 24, r[3]);
+    y264_stc8(coef + 32, r[4]);
+    y264_stc8(coef + 40, r[5]);
+    y264_stc8(coef + 48, r[6]);
+    y264_stc8(coef + 56, r[7]);
 }
 
+/* The rows are written out here and in y264_fdct8_rows: with AVX2, gcc turns
+ * loops over r[] into 32-byte copies through the stack, which stall. */
 static inline void y264_fdct8x8_core(const dctcoef diff[64], dctcoef coef[64])
 {
-    __m128i r[8];
-    for (int i = 0; i < 8; i++)
-        r[i] = y264_ldc8(diff + 8 * i);
+    __m128i r[8] = {
+        y264_ldc8(diff),      y264_ldc8(diff + 8),  y264_ldc8(diff + 16), y264_ldc8(diff + 24),
+        y264_ldc8(diff + 32), y264_ldc8(diff + 40), y264_ldc8(diff + 48), y264_ldc8(diff + 56),
+    };
     y264_fdct8_rows(r, coef);
 }
 
 static inline void y264_sub8x8_dct8_core(dctcoef coef[64], const pixel *src, int ss,
                                          const pixel *pred, int ps)
 {
-    __m128i r[8];
-    for (int i = 0; i < 8; i++)
-        r[i] = y264_diff8(src + i * ss, pred + i * ps);
+    __m128i r[8] = {
+        y264_diff8(src, pred),                   y264_diff8(src + ss, pred + ps),
+        y264_diff8(src + 2 * ss, pred + 2 * ps), y264_diff8(src + 3 * ss, pred + 3 * ps),
+        y264_diff8(src + 4 * ss, pred + 4 * ps), y264_diff8(src + 5 * ss, pred + 5 * ps),
+        y264_diff8(src + 6 * ss, pred + 6 * ps), y264_diff8(src + 7 * ss, pred + 7 * ps),
+    };
     y264_fdct8_rows(r, coef);
 }
 
@@ -461,8 +473,9 @@ static inline void y264_sub8x8_dct8_core(dctcoef coef[64], const pixel *src, int
  * Sixteen live registers is more than the architecture has, so this one spills
  * and is written to spill tidily: the two halves of a row are adjacent in the
  * array and the 1-D pass walks them in order. Narrowing it to 16-bit lanes
- * would fit, and is the refusal in the inventory -- the first stage reaches
- * about four times the input magnitude and the input is a full-range int16. */
+ * would fit but is only safe for bounded input (y264_add8x8_idct8_16): the first
+ * stage reaches about four times the input magnitude and the input is a
+ * full-range int16. */
 static inline void y264_idct8_core(const dctcoef coef[64], __m128i out[8][2])
 {
     __m128i v[8][2];
@@ -494,9 +507,60 @@ static inline void y264_idct8x8_core(const dctcoef coef[64], dctcoef res[64])
                                                   y264_narrow_s32(v[i][1])));
 }
 
+/* The same inverse in 16-bit lanes, for blocks where no step can overflow;
+ * returns 0, with nothing written, for any other.
+ *
+ * A coefficient weighs at most 1.5 in any intermediate of one pass, so 2.25 in
+ * any of the two, and the shifts' truncations add less than 100: while the
+ * magnitudes sum to 14000 every value stays below 2^15. */
+static inline int y264_add8x8_idct8_16(pixel *dst, int ds, const pixel *pred, int ps,
+                                       const dctcoef coef[64])
+{
+    __m128i r[8] = {
+        y264_ldc8(coef),      y264_ldc8(coef + 8),  y264_ldc8(coef + 16), y264_ldc8(coef + 24),
+        y264_ldc8(coef + 32), y264_ldc8(coef + 40), y264_ldc8(coef + 48), y264_ldc8(coef + 56),
+    };
+    __m128i s = _mm_adds_epu16(
+        _mm_adds_epu16(_mm_adds_epu16(_mm_abs_epi16(r[0]), _mm_abs_epi16(r[1])),
+                       _mm_adds_epu16(_mm_abs_epi16(r[2]), _mm_abs_epi16(r[3]))),
+        _mm_adds_epu16(_mm_adds_epu16(_mm_abs_epi16(r[4]), _mm_abs_epi16(r[5])),
+                       _mm_adds_epu16(_mm_abs_epi16(r[6]), _mm_abs_epi16(r[7]))));
+    s = _mm_madd_epi16(_mm_min_epu16(s, _mm_set1_epi16(14001)), _mm_set1_epi16(1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
+    if (_mm_cvtsi128_si32(s) > 14000)
+        return 0;
+
+#define PASS(r) Y264_IDCT8_1D(__m128i, _mm_add_epi16, _mm_sub_epi16, Y264_SRA16_1,        \
+                              Y264_SRA16_2, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7])
+    y264_trn8_s16(r);
+    PASS(r);
+    y264_trn8_s16(r);
+    r[0] = _mm_add_epi16(r[0], _mm_set1_epi16(32));     /* the final rounding, on every output */
+    PASS(r);
+#undef PASS
+#define ROWS2(i) do {                                                                     \
+        __m128i a = _mm_add_epi16(_mm_srai_epi16(r[i], 6),                                \
+                                  _mm_cvtepu8_epi16(y264_ldp8(pred + (i) * ps)));         \
+        __m128i b = _mm_add_epi16(_mm_srai_epi16(r[(i) + 1], 6),                          \
+                                  _mm_cvtepu8_epi16(y264_ldp8(pred + ((i) + 1) * ps)));   \
+        a = _mm_packus_epi16(a, b);                                                       \
+        y264_stp8(dst + (i) * ds, a);                                                     \
+        y264_stp8(dst + ((i) + 1) * ds, _mm_unpackhi_epi64(a, a));                        \
+    } while (0)
+    ROWS2(0);
+    ROWS2(2);
+    ROWS2(4);
+    ROWS2(6);
+#undef ROWS2
+    return 1;
+}
+
 static inline void y264_add8x8_idct8_core(pixel *dst, int ds, const pixel *pred, int ps,
                                           const dctcoef coef[64])
 {
+    if (y264_add8x8_idct8_16(dst, ds, pred, ps, coef))
+        return;
     __m128i v[8][2];
     __m128i z = _mm_setzero_si128();
     y264_idct8_core(coef, v);

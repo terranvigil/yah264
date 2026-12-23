@@ -21,9 +21,9 @@
  * register copies the two-operand encodings need go away.
  *
  * THE DECISION-LOOP FORMS DO WIDEN. The six directional modes are written
- * out as 384 packed bytes, so four rows go to a store, and both filters run
+ * out as 384 packed bytes, so four rows go to a register, and both filters run
  * once over the two edge windows as the halves of one register. The lowres
- * four-mode builder is fills and one plane, four rows to a store. The edge
+ * four-mode builder is fills and one plane, four rows to a register. The edge
  * derivation keeps the 128-bit filter and widens its integer view.
  *
  * Bit-exact with the SSE4.2 tier and with the C reference.
@@ -35,6 +35,14 @@
 #if Y264_HAVE_AVX2
 
 #include "dsp/x86/intrapred_x86.h"
+
+/* In two halves: the prediction buffers are only 16-byte aligned, and a 32-byte
+ * store across a cache line costs several of these. */
+static inline void y256_st2x16(void *p, __m256i v)
+{
+    _mm_storeu_si128((__m128i *)p, _mm256_castsi256_si128(v));
+    _mm_storeu_si128((__m128i *)p + 1, _mm256_extracti128_si256(v, 1));
+}
 
 /* Two rows of sixteen 16-bit lanes -> thirty-two bytes in row order. PACKUSWB
  * works inside each 128-bit half, so the four qwords come out interleaved as
@@ -58,12 +66,12 @@ void y264_intra16x16_avx2(pixel pred[256], const pixel *rec, int stride,
         __m128i t = have_top ? y264_ld128(rec - stride) : _mm_setzero_si128();
         __m256i v = _mm256_broadcastsi128_si256(t);
         for (int y = 0; y < 16; y += 2)
-            _mm256_storeu_si256((__m256i *)(void *)(pred + 16 * y), v);
+            y256_st2x16(pred + 16 * y, v);
         return;
     }
     case Y264_I16_HORIZ:
         for (int y = 0; y < 16; y += 2)
-            _mm256_storeu_si256((__m256i *)(void *)(pred + 16 * y),
+            y256_st2x16(pred + 16 * y,
                 _mm256_setr_m128i(_mm_set1_epi8((char)left[y]),
                                   _mm_set1_epi8((char)left[y + 1])));
         return;
@@ -80,7 +88,7 @@ void y264_intra16x16_avx2(pixel pred[256], const pixel *rec, int stride,
         else                       dc = 1 << (Y264_BIT_DEPTH - 1);
         __m256i v = _mm256_set1_epi8((char)dc);
         for (int y = 0; y < 16; y += 2)
-            _mm256_storeu_si256((__m256i *)(void *)(pred + 16 * y), v);
+            y256_st2x16(pred + 16 * y, v);
         return;
     }
     case Y264_I16_PLANE: {
@@ -106,8 +114,8 @@ void y264_intra16x16_avx2(pixel pred[256], const pixel *rec, int stride,
                 _mm256_set1_epi16((short)(a + c * (y - 7) + 16)), bxv), 5);
             __m256i r1 = _mm256_srai_epi16(_mm256_add_epi16(
                 _mm256_set1_epi16((short)(a + c * (y - 6) + 16)), bxv), 5);
-            _mm256_storeu_si256((__m256i *)(void *)(pred + 16 * y),
-                                y264_pack2rows(r0, r1));
+            y256_st2x16(pred + 16 * y,
+                        y264_pack2rows(r0, r1));
         }
         return;
     }
@@ -129,7 +137,7 @@ void y264_intra_chroma_avx2(pixel *pred, const pixel *rec, int stride,
     case Y264_IC_VERT: {
         __m256i v = _mm256_broadcastq_epi64(y264_ld64(top));
         for (int y = 0; y < ch; y += 4)
-            _mm256_storeu_si256((__m256i *)(void *)(pred + 8 * y), v);
+            y256_st2x16(pred + 8 * y, v);
         return;
     }
     case Y264_IC_HORIZ:
@@ -138,8 +146,8 @@ void y264_intra_chroma_avx2(pixel *pred, const pixel *rec, int stride,
                                            _mm_set1_epi8((char)left[y + 1]));
             __m128i b = _mm_unpacklo_epi64(_mm_set1_epi8((char)left[y + 2]),
                                            _mm_set1_epi8((char)left[y + 3]));
-            _mm256_storeu_si256((__m256i *)(void *)(pred + 8 * y),
-                                _mm256_setr_m128i(a, b));
+            y256_st2x16(pred + 8 * y,
+                        _mm256_setr_m128i(a, b));
         }
         return;
     case Y264_IC_PLANE: {
@@ -208,14 +216,13 @@ void y264_intra8x8_edge_avx2(y264_i8_edge_t *e, const pixel *rec, int stride,
  * and a control row of 64 is consumed 32 bytes at a time. The two filters run
  * once over both windows: the low half of each register is the [0..15] window
  * and the high half the [9..24] one. */
-static inline void y264_i8_dir6_avx2(pixel out[6][64], const pixel e[32])
+static inline void y264_i8_dir6_avx2(pixel out[6][64], struct y264_i8_win w)
 {
-#define LD2(o) _mm256_inserti128_si256(_mm256_castsi128_si256(y264_ld128(e + (o))), \
-                                       y264_ld128(e + 9 + (o)), 1)
 #define CTL(row, off) _mm256_loadu_si256( \
         (const __m256i *)(const void *)(y264_i8_dir6_shuf[row] + (off)))
-#define ST(m, off, v) _mm256_storeu_si256((__m256i *)(void *)(out[m] + (off)), v)
-    __m256i a = LD2(0), b = LD2(1), c = LD2(2);
+#define ST(m, off, v) y256_st2x16(out[m] + (off), v)
+    __m256i a = _mm256_setr_m128i(w.a0, w.a1), b = _mm256_setr_m128i(w.b0, w.b1);
+    __m256i c = _mm256_setr_m128i(w.c0, w.c1);
     __m256i x = _mm256_srli_epi16(_mm256_xor_si256(a, c), 1);
     __m256i hadd = _mm256_add_epi8(_mm256_and_si256(a, c),
                                    _mm256_and_si256(x, _mm256_set1_epi8(0x7f)));
@@ -226,7 +233,7 @@ static inline void y264_i8_dir6_avx2(pixel out[6][64], const pixel e[32])
     __m256i hlo = _mm256_permute2x128_si256(H, H, 0x00);
     __m256i hhi = _mm256_permute2x128_si256(H, H, 0x11);
     __m256i hu = _mm256_broadcastsi128_si256(
-        y264_i8_hu_window(_mm256_castsi256_si128(F), _mm256_castsi256_si128(H), e));
+        y264_i8_hu_window(_mm256_castsi256_si128(F), _mm256_castsi256_si128(H), w.l7, w.l6));
 
     for (int k = 0; k < 64; k += 32) {
         ST(0, k, _mm256_shuffle_epi8(fhi, CTL(Y264_D6_DDL, k)));
@@ -239,23 +246,20 @@ static inline void y264_i8_dir6_avx2(pixel out[6][64], const pixel e[32])
                                  _mm256_shuffle_epi8(hhi, CTL(Y264_D6_VL_H, k))));
         ST(5, k, _mm256_shuffle_epi8(hu, CTL(Y264_D6_HU, k)));
     }
-#undef LD2
 #undef CTL
 #undef ST
 }
 
 void y264_intra8x8_dir6_avx2(pixel out[6][64], const pixel e[32])
 {
-    y264_i8_dir6_avx2(out, e);
+    y264_i8_dir6_avx2(out, y264_i8_win_load(e));
 }
 
 void y264_intra8x8_dir6_rec_avx2(pixel out[6][64], const pixel *rec, int stride)
 {
-    uint8_t e[32];
     __m128i tf, lf;
     int tl = y264_i8_edge_regs(rec, stride, 1, 1, 1, 0, &tf, &lf);
-    y264_i8_edge_flat(e, tf, lf, tl);
-    y264_i8_dir6_avx2(out, e);
+    y264_i8_dir6_avx2(out, y264_i8_win_regs(tf, lf, tl));
 }
 
 /* The lowres four: four rows to a store. The plane keeps rows y and y+2 in
@@ -277,11 +281,11 @@ void y264_intra8_dvhp_avx2(pixel out[4][64], const pixel top[8],
     __m256i rep = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
                                    2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
     for (int k = 0; k < 64; k += 32) {
-        _mm256_storeu_si256((__m256i *)(void *)(out[0] + k), vd);
-        _mm256_storeu_si256((__m256i *)(void *)(out[1] + k), vt);
-        _mm256_storeu_si256((__m256i *)(void *)(out[2] + k),
-                            _mm256_shuffle_epi8(vl, rep));
-        _mm256_storeu_si256((__m256i *)(void *)(out[3] + k),
+        y256_st2x16(out[0] + k, vd);
+        y256_st2x16(out[1] + k, vt);
+        y256_st2x16(out[2] + k,
+                    _mm256_shuffle_epi8(vl, rep));
+        y256_st2x16(out[3] + k,
             _mm256_packus_epi16(_mm256_srai_epi16(ra, 5), _mm256_srai_epi16(rb, 5)));
         ra = _mm256_add_epi16(ra, c4);
         rb = _mm256_add_epi16(rb, c4);

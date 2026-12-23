@@ -1840,13 +1840,13 @@ static void rdoq_4x4_ctx(const y264_cabac_t *cb, const pixel *src, int ss,
  * unconditionally rather than only inside an RD trial. */
     if (trellis == 0) {                /* deadzone only */
         y264_quant_4x4(coef, lev, qp, intra, w, lev_max);
-        if (ac) lev[0] = 0;
+        if (ac) y264_clear_dc(lev);
         return;
     }
     int s64 = rdoq_seed64();
     if (s64 >= 0) y264_quant_4x4_f64(coef, lev, qp, s64, w);
     else          y264_quant_4x4(coef, lev, qp, intra, w, lev_max);
-    if (ac) lev[0] = 0;
+    if (ac) y264_clear_dc(lev);
 
     /* All-zero early-out: trailing-elimination can only zero more, and the
  * level nudges only touch already-nonzero coefficients, so an all-zero
@@ -2779,10 +2779,8 @@ static int encode_luma16(y264_frame_t *f, int mbx, int mby,
         }
         y264_quant_4x4_n(coefs[0], ac_lev[0], 16, f->cur_qp_scaled, 1, cqm_w4(f, 1), f->lev_max);
         for (int b = 0; b < 16; b++) {
-            ac_lev[b][0] = 0;
-            int nz = 0;
-            for (int k = 1; k < 16; k++) nz |= ac_lev[b][k];
-            loc16[b >> 2][b & 3] = (int8_t)(nz != 0);
+            y264_clear_dc(ac_lev[b]);
+            loc16[b >> 2][b & 3] = y264_nzmask_n(ac_lev[b], 16) != 0;
         }
     } else
     for (int by = 0; by < 4; by++) {
@@ -3322,13 +3320,14 @@ static void encode_chroma(y264_frame_t *f, int mbx, int mby,
 
     pixel pred[2][256], best_pred[2][256];
     int best_cost = -1, best_mode = Y264_IC_DC;
+    const y264_intra_chroma_fn build = y264_intra_chroma_pick(cw);
     for (int i = 0; i < nm; i++) {
         int cost = 0;
         for (int c = 0; c < 2; c++) {
             int ss = f->src_stride[1 + c], rs = f->rec_stride[1 + c];
             const pixel *src = f->src[1 + c] + (mby * ch) * ss + mbx * cw;
             pixel *rec = f->rec[1 + c] + (mby * ch) * rs + mbx * cw;
-            y264_intra_chroma(pred[c], rec, rs, modes[i], have_top, have_left, cw, ch);
+            build(pred[c], rec, rs, modes[i], have_top, have_left, cw, ch);
             cost += satd_block(src, ss, pred[c], cw, cw, ch);
         }
         if (best_cost < 0 || cost < best_cost) {
@@ -3360,10 +3359,8 @@ static void encode_chroma(y264_frame_t *f, int mbx, int mby,
             y264_quant_4x4_n(coefs[0], ac_lev[0], nblk, f->cur_chroma_qp_scaled, 1,
                              cqm_w4p(f, 1, 1 + c), f->lev_max);
             for (int blk = 0; blk < nblk; blk++) {
-                ac_lev[blk][0] = 0;
-                int nz = 0;
-                for (int k = 1; k < 16; k++) nz |= ac_lev[blk][k];
-                loc[blk / cbw][blk % cbw] = (int8_t)(nz != 0);
+                y264_clear_dc(ac_lev[blk]);
+                loc[blk / cbw][blk % cbw] = y264_nzmask_n(ac_lev[blk], 16) != 0;
             }
         } else
         for (int blk = 0; blk < nblk; blk++) {
@@ -11241,7 +11238,7 @@ static int probe_signif_rdoq(y264_frame_t *f, const dctcoef coef[16],
     int s64 = plain_quant(f) ? -1 : rdoq_seed64();
     if (s64 >= 0) y264_quant_4x4_f64(coef, lev, qp, s64, w);
     else          y264_quant_4x4(coef, lev, qp, 0, w, f->lev_max);
-    if (ac) lev[0] = 0;
+    if (ac) y264_clear_dc(lev);
     *any = y264_nzmask_n(lev, 16) != 0;     /* lev[0] is already 0 when ac */
     if (!*any) return 0;
     int base = ac ? 1 : 0, n = ac ? 15 : 16;

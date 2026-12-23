@@ -77,18 +77,16 @@ void y264_intra8x8_edge_sse4(y264_i8_edge_t *e, const pixel *rec, int stride,
 
 void y264_intra8x8_dir6_sse4(pixel out[6][64], const pixel e[32])
 {
-    y264_i8_dir6_x86(out, e);
+    y264_i8_dir6_x86(out, y264_i8_win_load(e));
 }
 
 /* The six from the reconstructed neighbours directly: top, left and top-left
  * present, no top right. */
 void y264_intra8x8_dir6_rec_sse4(pixel out[6][64], const pixel *rec, int stride)
 {
-    uint8_t e[32];
     __m128i tf, lf;
     int tl = y264_i8_edge_regs(rec, stride, 1, 1, 1, 0, &tf, &lf);
-    y264_i8_edge_flat(e, tf, lf, tl);
-    y264_i8_dir6_x86(out, e);
+    y264_i8_dir6_x86(out, y264_i8_win_regs(tf, lf, tl));
 }
 
 void y264_intra8_dvhp_sse4(pixel out[4][64], const pixel top[8],

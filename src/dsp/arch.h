@@ -846,8 +846,6 @@ int  y264_satd_16x16_avx512(const pixel *, int, const pixel *, int);
 int  y264_satd_16x8_avx512(const pixel *, int, const pixel *, int);
 int  y264_satd_avg_16x16_avx512(const pixel *, int, const pixel *, const pixel *, int);
 int  y264_satd_avg_16x8_avx512(const pixel *, int, const pixel *, const pixel *, int);
-void y264_satd_quad_8x8_avx512(const pixel *, int, const pixel *, const pixel *,
-                             const pixel *, const pixel *, int, int[4]);
 void y264_texture_ac48_16x16_avx512(const pixel *, int, long[2]);
 int  y264_sa8d_16x16_avx512(const pixel *, int, const pixel *, int);
 void y264_zigzag_abs_8x8_avx512(int out[64], const dctcoef in[64]);

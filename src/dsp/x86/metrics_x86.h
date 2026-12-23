@@ -9,29 +9,26 @@
  * SATD, an 8-wide tail) have nothing for a 256-bit register to do, and a tail
  * written twice is a tail that can disagree with itself.
  *
- * TWO IDENTITIES CARRY MOST OF THIS FILE.
+ * THREE IDENTITIES CARRY MOST OF THIS FILE.
  *
  * The first is that a Hadamard butterfly's last stage never has to be
- * materialised when only |coefficients| are wanted. `hadd`/`hsub` of the same
- * two registers produce the sums and the differences of adjacent lanes in one
- * pair of instructions, and the sum of their magnitudes over both results IS
- * the sum of the magnitudes of that stage's outputs. Nothing has to be put
- * back in coefficient order, which is what lets a 4x4 SATD finish in two
- * hadd/hsub pairs with no transpose anywhere.
+ * materialised when only |coefficients| are wanted:
+ * |x + y| + |x - y| = 2 max(|x|, |y|).
  *
- * The second is that the 2-D transform is separable, so the pass across rows
- * (plain adds between registers) and the pass along a row (the hadd pairs
- * above) can run in either order, and the sum of absolute coefficients does
- * not care which -- the two orders differ by a transpose. That is why no
- * kernel here transposes: the vertical pass runs between whole-row registers
- * and the horizontal pass runs inside them.
+ * The second is that the first horizontal stage can run on bytes. PMADDUBSW
+ * against (1, 1) and (1, -1) gives the sum and the difference of each
+ * neighbour pair, and the source's minus the reference's is the residual's,
+ * so the residual is never formed on its own and nothing is widened by a
+ * shuffle.
  *
- * LANE DISCIPLINE. `_mm_hadd_epi16` pairs lanes (0,1), (2,3), (4,5), (6,7),
- * so a register holding eight columns holds two independent 4-wide tiles and
- * the butterflies never cross between them. The 256-bit twins keep the same
- * property because `_mm256_hadd_epi16` is two 128-bit halves side by side --
- * which is the reason a 16-wide row expands to one ymm and yields four tiles
- * with the identical sequence.
+ * The third is that the 2-D transform is separable, so the pass across rows
+ * (plain adds between registers) and the pass along a row can run in either
+ * order, and the sum of absolute coefficients does not care which -- the two
+ * orders differ by a transpose. That is why no kernel here transposes.
+ *
+ * LANE DISCIPLINE. A word pair never leaves its 4x4 tile, so a register holds
+ * four independent tiles' partial rows, and the 256-bit twins hold eight with
+ * the identical sequence.
  *
  * WINDOWS. checkasm maps each kernel's declared w x h window against a
  * PROT_NONE page at both tails, so a load is sized to the block and never to
@@ -84,32 +81,73 @@ static inline int y264_hsum_sad(__m128i v)
 
 /* ---- the SATD core ------------------------------------------------------- */
 
-/* Four residual rows of eight columns -> the 32 coefficient magnitudes of the
- * two 4x4 tiles they span, as four partial int32 sums.
- *
- * The vertical butterfly is four adds and four subtracts between whole rows.
- * The horizontal one is the hadd/hsub identity twice: the first pair leaves
- * (x0+x1, x2+x3) beside (x0-x1, x2-x3) for every row, the second pair combines
- * those into the four coefficients of that row without ever ordering them.
- *
- * Range, 8-bit: a residual is within +-255 and a 2-D 4x4 Hadamard coefficient
- * is at most 16*255 = 4080, so four of them add to 16320 and stay inside a
- * signed 16-bit lane; the widening to int32 happens in the final madd. */
-static inline __m128i y264_satd_rows8(__m128i d0, __m128i d1,
-                                      __m128i d2, __m128i d3)
+/* (d0 + d1, d2 + d3, ...) in *a and (d0 - d1, d2 - d3, ...) in *b, straight
+ * from the source and reference bytes: d is s - r */
+static inline void y264_hstage1(__m128i s, __m128i r, __m128i *a, __m128i *b)
 {
-    __m128i t0 = _mm_add_epi16(d0, d1), t1 = _mm_sub_epi16(d0, d1);
-    __m128i t2 = _mm_add_epi16(d2, d3), t3 = _mm_sub_epi16(d2, d3);
-    __m128i o0 = _mm_add_epi16(t0, t2), o2 = _mm_sub_epi16(t0, t2);
-    __m128i o1 = _mm_add_epi16(t1, t3), o3 = _mm_sub_epi16(t1, t3);
-    __m128i h01 = _mm_hadd_epi16(o0, o1), g01 = _mm_hsub_epi16(o0, o1);
-    __m128i h23 = _mm_hadd_epi16(o2, o3), g23 = _mm_hsub_epi16(o2, o3);
-    __m128i a = _mm_abs_epi16(_mm_hadd_epi16(h01, g01));
-    __m128i b = _mm_abs_epi16(_mm_hsub_epi16(h01, g01));
-    __m128i c = _mm_abs_epi16(_mm_hadd_epi16(h23, g23));
-    __m128i d = _mm_abs_epi16(_mm_hsub_epi16(h23, g23));
-    __m128i s = _mm_add_epi16(_mm_add_epi16(a, b), _mm_add_epi16(c, d));
-    return _mm_madd_epi16(s, _mm_set1_epi16(1));
+    const __m128i pp = _mm_set1_epi8(1);
+    const __m128i pm = _mm_set1_epi16((short)0xff01);   /* bytes (1, -1) */
+    *a = _mm_sub_epi16(_mm_maddubs_epi16(s, pp), _mm_maddubs_epi16(r, pp));
+    *b = _mm_sub_epi16(_mm_maddubs_epi16(s, pm), _mm_maddubs_epi16(r, pm));
+}
+
+/* max(|x|, |y|) of each word pair in its low word; the high word is junk */
+static inline __m128i y264_pairmax(__m128i v)
+{
+    v = _mm_abs_epi16(v);
+    return _mm_max_epi16(v, _mm_srli_epi32(v, 16));
+}
+
+/* the four vertical frequencies of four rows */
+static inline void y264_vert4(const __m128i r[4], __m128i c[4])
+{
+    __m128i t0 = _mm_add_epi16(r[0], r[1]), t1 = _mm_sub_epi16(r[0], r[1]);
+    __m128i t2 = _mm_add_epi16(r[2], r[3]), t3 = _mm_sub_epi16(r[2], r[3]);
+    c[0] = _mm_add_epi16(t0, t2);
+    c[1] = _mm_sub_epi16(t0, t2);
+    c[2] = _mm_add_epi16(t1, t3);
+    c[3] = _mm_sub_epi16(t1, t3);
+}
+
+static inline __m128i y264_satd_col4(const __m128i r[4])
+{
+    __m128i c[4];
+    y264_vert4(r, c);
+    return _mm_add_epi16(_mm_add_epi16(y264_pairmax(c[0]), y264_pairmax(c[1])),
+                         _mm_add_epi16(y264_pairmax(c[2]), y264_pairmax(c[3])));
+}
+
+/* Halved magnitude sums of the 4x4 tiles in four 16-byte rows, one per dword
+ * in its low word. At most 8160 a tile (its coefficients' root sum of squares
+ * is at most 16 * 255), so two calls' results still add in 16 bits. */
+static inline __m128i y264_satd_words(const __m128i s[4], const __m128i r[4])
+{
+    __m128i a[4], b[4];
+    for (int i = 0; i < 4; i++)
+        y264_hstage1(s[i], r[i], &a[i], &b[i]);
+    return _mm_add_epi16(y264_satd_col4(a), y264_satd_col4(b));
+}
+
+/* those sums, un-halved, in 32 bits */
+static inline __m128i y264_satd_widen(__m128i w)
+{
+    return _mm_madd_epi16(w, _mm_set1_epi32(2));
+}
+
+/* (x + y, x - y) in each word pair, low word first. */
+static inline __m128i y264_pairbfly(__m128i v)
+{
+    const __m128i swap = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5,
+                                       10, 11, 8, 9, 14, 15, 12, 13);
+    return _mm_add_epi16(_mm_shuffle_epi8(v, swap),
+                         _mm_sign_epi16(v, _mm_set1_epi32((int)0xffff0001)));
+}
+
+/* max(|x|, |y|) over dword pairs within each qword, both places. */
+static inline __m128i y264_dwpairmax(__m128i v)
+{
+    v = _mm_abs_epi16(v);
+    return _mm_max_epi16(v, _mm_shuffle_epi32(v, 0xb1));
 }
 
 /* One 4x4 tile from its residual held as two rows per register.
@@ -127,10 +165,9 @@ static inline __m128i y264_satd_tile4(__m128i d01, __m128i d23)
     __m128i t23 = _mm_unpacklo_epi64(_mm_add_epi16(d23, w23),
                                      _mm_sub_epi16(d23, w23));
     __m128i x = _mm_add_epi16(t01, t23), y = _mm_sub_epi16(t01, t23);
-    __m128i h = _mm_hadd_epi16(x, y), g = _mm_hsub_epi16(x, y);
-    __m128i a = _mm_abs_epi16(_mm_hadd_epi16(h, g));
-    __m128i b = _mm_abs_epi16(_mm_hsub_epi16(h, g));
-    return _mm_madd_epi16(_mm_add_epi16(a, b), _mm_set1_epi16(1));
+    return _mm_madd_epi16(_mm_add_epi16(y264_dwpairmax(y264_pairbfly(x)),
+                                        y264_dwpairmax(y264_pairbfly(y))),
+                          _mm_set1_epi16(1));
 }
 
 /* Two rows of four samples, zero-extended into one register. */
@@ -149,91 +186,27 @@ static inline int y264_satd_4x4_x86(const uint8_t *a, int as,
     return y264_hsum_epi32(y264_satd_tile4(d01, d23));
 }
 
-/* ---- the 8-point Walsh-Hadamard along a row ------------------------------
+/* ---- the 8x8 Walsh-Hadamard, built on the 4x4 one ------------------------
  *
- * Three stages inside one register of eight lanes, which is what SA8D, the
- * 8x8 AC magnitude and the psy 8x8 term all need after their column pass.
- * Stages one and two pair lanes four and two apart, so each is a shuffle, an
- * add, a subtract and a select; stage three pairs neighbours, which is the
- * hadd/hsub identity again -- so this returns the last stage UNRESOLVED, as
- * the pair (sums, differences) whose magnitudes the caller adds up. */
-static inline void y264_had8_row(__m128i v, __m128i *sum, __m128i *dif)
-{
-    __m128i s4 = _mm_shuffle_epi32(v, 0x4e);
-    __m128i a = _mm_unpacklo_epi64(_mm_add_epi16(v, s4), _mm_sub_epi16(v, s4));
-    __m128i s2 = _mm_shufflehi_epi16(_mm_shufflelo_epi16(a, 0x4e), 0x4e);
-    __m128i p = _mm_add_epi16(a, s2), q = _mm_sub_epi16(a, s2);
-    /* q's wanted lanes are 0,1 and 4,5; the shuffle moves them to 2,3 and 6,7
-     * where the blend takes them, so the pair keeps its sign. */
-    __m128i qs = _mm_shufflehi_epi16(_mm_shufflelo_epi16(q, 0x4e), 0x4e);
-    __m128i b = _mm_blend_epi16(p, qs, 0xcc);
-    *sum = _mm_hadd_epi16(b, b);
-    *dif = _mm_hsub_epi16(b, b);
-}
+ * After y264_vert4 each word pair holds a 4x4 tile's partial row. The
+ * in-pair butterfly finishes the 4x4 transforms, and one more butterfly each
+ * way makes the 8x8: vertically between rows r and r + 4, horizontally between
+ * the two dwords of a qword, where the pair-max form ends it. */
 
-/* The eight magnitudes of one row's 8-point transform.
- *
- * `hadd(b, b)` writes its four results into BOTH halves of the register, so
- * the four sums and the four differences are taken from the low halves of the
- * two results and joined: the register that comes back holds eight distinct
- * magnitudes and not four of them twice. */
-static inline __m128i y264_had8_absrow(__m128i v)
+/* Coefficient magnitudes of the two 8x8 blocks whose 4x4 transforms are ca
+ * (rows 0-3) and cb (rows 4-7), one horizontal half of them, as dwords: the
+ * left block's in the low two. A word of u or v sums four maxima, 23080 at
+ * most, and u + v would sum eight, 32640 at most (an 8x8's coefficients have
+ * 64 * 255 as their root sum of squares): both fit a signed word. */
+static inline __m128i y264_had8_join(const __m128i ca[4], const __m128i cb[4])
 {
-    __m128i s, d;
-    y264_had8_row(v, &s, &d);
-    return _mm_abs_epi16(_mm_unpacklo_epi64(s, d));
-}
-
-/* The column pass of an 8x8 Walsh-Hadamard, between eight whole-row
- * registers. Ordering follows the portable reference exactly, though only the
- * multiset of outputs matters to every caller here. */
-#define Y264_HAD8_COLS(v, o) do {                                            \
-    __m128i a0_ = _mm_add_epi16((v)[0], (v)[4]);                             \
-    __m128i a1_ = _mm_add_epi16((v)[1], (v)[5]);                             \
-    __m128i a2_ = _mm_add_epi16((v)[2], (v)[6]);                             \
-    __m128i a3_ = _mm_add_epi16((v)[3], (v)[7]);                             \
-    __m128i a4_ = _mm_sub_epi16((v)[0], (v)[4]);                             \
-    __m128i a5_ = _mm_sub_epi16((v)[1], (v)[5]);                             \
-    __m128i a6_ = _mm_sub_epi16((v)[2], (v)[6]);                             \
-    __m128i a7_ = _mm_sub_epi16((v)[3], (v)[7]);                             \
-    __m128i b0_ = _mm_add_epi16(a0_, a2_), b1_ = _mm_add_epi16(a1_, a3_);    \
-    __m128i b2_ = _mm_sub_epi16(a0_, a2_), b3_ = _mm_sub_epi16(a1_, a3_);    \
-    __m128i b4_ = _mm_add_epi16(a4_, a6_), b5_ = _mm_add_epi16(a5_, a7_);    \
-    __m128i b6_ = _mm_sub_epi16(a4_, a6_), b7_ = _mm_sub_epi16(a5_, a7_);    \
-    (o)[0] = _mm_add_epi16(b0_, b1_); (o)[1] = _mm_sub_epi16(b0_, b1_);      \
-    (o)[2] = _mm_add_epi16(b2_, b3_); (o)[3] = _mm_sub_epi16(b2_, b3_);      \
-    (o)[4] = _mm_add_epi16(b4_, b5_); (o)[5] = _mm_sub_epi16(b4_, b5_);      \
-    (o)[6] = _mm_add_epi16(b6_, b7_); (o)[7] = _mm_sub_epi16(b6_, b7_);      \
-} while (0)
-
-/* Sum of the 64 coefficient magnitudes of an 8x8 Walsh-Hadamard of `d`,
- * eight rows of eight int16. The column pass runs between the registers and
- * the row pass inside them; a coefficient is at most 64*255 = 16320 and eight
- * magnitudes add to 130560, so the accumulation widens to int32 per row. */
-static inline int y264_had8x8_absum(const __m128i d[8])
-{
-    __m128i c[8];
-    __m128i acc = _mm_setzero_si128();
-    Y264_HAD8_COLS(d, c);
-    for (int i = 0; i < 8; i++)
-        acc = _mm_add_epi32(acc, _mm_madd_epi16(y264_had8_absrow(c[i]),
-                                                _mm_set1_epi16(1)));
-    return y264_hsum_epi32(acc);
-}
-
-/* Eight rows of an 8x8 block as residual against `b`, or against nothing. */
-static inline void y264_load8x8_diff(__m128i d[8], const uint8_t *a, int as,
-                                     const uint8_t *b, int bs)
-{
-    for (int i = 0; i < 8; i++)
-        d[i] = _mm_sub_epi16(_mm_cvtepu8_epi16(y264_ld64(a + i * as)),
-                             _mm_cvtepu8_epi16(y264_ld64(b + i * bs)));
-}
-
-static inline void y264_load8x8(__m128i d[8], const uint8_t *p, int stride)
-{
-    for (int i = 0; i < 8; i++)
-        d[i] = _mm_cvtepu8_epi16(y264_ld64(p + i * stride));
+    const __m128i one = _mm_set1_epi16(1);
+    __m128i u = _mm_setzero_si128(), v = u;
+    for (int i = 0; i < 4; i++) {
+        u = _mm_add_epi16(u, y264_dwpairmax(_mm_add_epi16(ca[i], cb[i])));
+        v = _mm_add_epi16(v, y264_dwpairmax(_mm_sub_epi16(ca[i], cb[i])));
+    }
+    return _mm_add_epi32(_mm_madd_epi16(u, one), _mm_madd_epi16(v, one));
 }
 
 /* ---- the fused Intra4x4 edge table ---------------------------------------
@@ -290,17 +263,17 @@ static inline __m128i y264_avg_trunc(__m128i a, __m128i b)
 static inline void y264_i4_edge_tab(__m128i t[4], const uint8_t *rec, int rs,
                                     int ht, int hl, int htl, int htr)
 {
-    uint8_t e[24], top[8], left[4];
-    int tl = 0, st = 0, sl = 0, dc;
+    int l[4] = { 0, 0, 0, 0 }, tl = 0, st = 0, sl = 0, dc;
+    __m128i t8 = _mm_setzero_si128(), lo, e0, e1, e2;
 
-    for (int i = 0; i < 4; i++) {
-        top[i]  = ht ? rec[-rs + i] : 0;
-        left[i] = hl ? rec[i * rs - 1] : 0;
-        st += top[i];
-        sl += left[i];
+    if (ht) {
+        for (int i = 0; i < 4; i++)
+            st += rec[-rs + i];
+        t8 = htr ? y264_ld64(rec - rs) : y264_ld32(rec - rs);
     }
-    for (int i = 4; i < 8; i++)
-        top[i] = htr ? rec[-rs + i] : top[3];
+    if (hl)
+        for (int i = 0; i < 4; i++)
+            sl += l[i] = rec[i * rs - 1];
     if (htl)
         tl = rec[-rs - 1];
 
@@ -309,21 +282,21 @@ static inline void y264_i4_edge_tab(__m128i t[4], const uint8_t *rec, int rs,
     else if (hl)    dc = (sl + 2) >> 2;
     else            dc = 1 << (Y264_BIT_DEPTH - 1);
 
-    e[0] = left[3]; e[1] = left[3]; e[2] = left[2];
-    e[3] = left[1]; e[4] = left[0]; e[5] = (uint8_t)tl;
-    for (int i = 0; i < 8; i++)
-        e[6 + i] = top[i];
-    for (int i = 14; i < 24; i++)
-        e[i] = top[7];
-
-    {
-        __m128i e0 = y264_ld128(e), e1 = y264_ld128(e + 1), e2 = y264_ld128(e + 2);
-        /* (a + 2b + c + 2) >> 2 == (((a + c) >> 1) + b + 1) >> 1 */
-        t[0] = _mm_avg_epu8(y264_avg_trunc(e0, e2), e1);
-        t[1] = _mm_avg_epu8(e0, e1);
-        t[2] = e0;
-        t[3] = _mm_set1_epi8((char)dc);
-    }
+    /* E and its two shifts, in registers: from a byte array each load would
+     * stall on the stores */
+    t8 = _mm_shuffle_epi8(t8, htr
+        ? _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7)
+        : _mm_setr_epi8(0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3));
+    lo = _mm_cvtsi64_si128((int64_t)l[3] | (int64_t)l[3] << 8 | (int64_t)l[2] << 16 |
+                           (int64_t)l[1] << 24 | (int64_t)l[0] << 32 | (int64_t)tl << 40);
+    e0 = _mm_or_si128(lo, _mm_slli_si128(t8, 6));
+    e1 = _mm_or_si128(_mm_srli_si128(lo, 1), _mm_slli_si128(t8, 5));
+    e2 = _mm_or_si128(_mm_srli_si128(lo, 2), _mm_slli_si128(t8, 4));
+    /* (a + 2b + c + 2) >> 2 == (((a + c) >> 1) + b + 1) >> 1 */
+    t[0] = _mm_avg_epu8(y264_avg_trunc(e0, e2), e1);
+    t[1] = _mm_avg_epu8(e0, e1);
+    t[2] = e0;
+    t[3] = _mm_set1_epi8((char)dc);
 }
 
 #endif /* YAH264_DSP_X86_PIXEL_X86_H */
