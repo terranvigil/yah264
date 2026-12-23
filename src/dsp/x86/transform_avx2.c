@@ -157,6 +157,8 @@ void y264_add4x4_idct_avx2(pixel *dst, int ds, const pixel *pred, int ps,
 void y264_add8x8_idct8_avx2(pixel *dst, int ds, const pixel *pred, int ps,
                             const dctcoef coef[64])
 {
+    if (y264_add8x8_idct8_16(dst, ds, pred, ps, coef))
+        return;
     __m256i v[8];
     __m128i z = _mm_setzero_si128();
     y256_idct8_core(coef, v);

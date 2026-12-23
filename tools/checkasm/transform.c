@@ -532,7 +532,7 @@ static int run_add_idct(const char *name, addfn k4, addfn k8)
     pixel *d1 = ca_guard_alloc(DS * 8 * sizeof(pixel));
     pixel d2[DS * 8];
     int bad = 0;
-    for (int t = 0; t < TRIALS * 4; t++) {
+    for (int t = 0; t < TRIALS * 64; t++) {
         blocks();
         for (int i = 0; i < 64; i++)
             c[i] = (dctcoef)(int16_t)(ca_rnd() | ((unsigned)ca_rnd() << 8));
@@ -542,6 +542,21 @@ static int run_add_idct(const char *name, addfn k4, addfn k8)
             for (int i = 0; i < 64; i++)
                 c[i] = (dctcoef)((int)ca_below(1u << 21) - (1 << 20));
 #endif
+        /* magnitudes that sum to about 14000, the x86 8x8 kernels' bound for
+         * 16-bit lanes, spread over the block; or in one to four places and
+         * past 14550, where one coefficient alone can overflow a lane */
+        if ((t & 3) == 2)
+            for (int i = 0; i < 64; i++)
+                c[i] = (dctcoef)((ca_below(2) ? 1 : -1) * (int)(210 + ca_below(18)));
+        if ((t & 3) == 3) {
+            const int k = 1 + (t >> 2) % 4;
+            const int sum = t & 64 ? 14000 + (int)ca_below(1001)
+                                   : 12000 + (int)ca_below(20001);
+            memset(c, 0, sizeof c);
+            for (int i = 0; i < k; i++)
+                c[(ca_below(16) * (t & 4 ? 1 : 9)) % 64] =
+                    (dctcoef)((ca_below(2) ? 1 : -1) * (sum / k));
+        }
         memset(d1, CA_POISON, DS * 8 * sizeof(pixel));
         ca_guard_poison(d1, DS * 8 * sizeof(pixel));
         memset(d2, CA_POISON, sizeof(d2));
@@ -561,6 +576,8 @@ static int run_add_idct(const char *name, addfn k4, addfn k8)
                      ca_check_pad_pix(d1, DS, 8, 8, name))) bad++;
     }
     char b[64];
+    for (int i = 0; i < 64; i++)                /* what an encode dequantises to, not the extremes */
+        c[i] = (dctcoef)(i < 10 ? 80 * ((int)ca_below(5) - 2) : 0);
     CA_BENCH2(lbl(b, sizeof b, name, "4x4"), k4(d1, DS, prd, STRIDE, c),
                     y264_add4x4_idct_c(d2, DS, prd, STRIDE, c));
     CA_BENCH2(lbl(b, sizeof b, name, "8x8"), k8(d1, DS, prd, STRIDE, c),
