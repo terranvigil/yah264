@@ -18,7 +18,7 @@ preset, maps the options below and opens the encoder.
 | ffmpeg | yah264 | note |
 |---|---|---|
 | `-preset` | preset | default `medium` |
-| `-crf` | CRF | default 23; used when no bitrate is set |
+| `-crf` | CRF | 0.1 to 51, default 23; used when no bitrate is set. 0 is refused, because yah264 has no lossless mode |
 | `-b:v` | ABR, kbit/s | any positive bitrate selects ABR |
 | `-maxrate`, `-bufsize` | VBV max rate and buffer | |
 | `-g` | keyint | left to the preset when unset |
@@ -38,8 +38,10 @@ preset, maps the options below and opens the encoder.
 The wrapper has no `-tune`, no free-form parameter string and no way to ask
 for the alternative transfer SEI yet.
 
-Forced keyframes (`-force_key_frames`, or `pict_type` I on a frame) are
-ignored without a warning. Keyframes come only from `-g` and scene cuts.
+`-force_key_frames` works, and adds to the keyframes from `-g` and scene cuts.
+In a program that calls libavcodec, a frame with `pict_type` I becomes a
+keyframe. Clear `pict_type` on decoded frames first, or the source's I frames
+become keyframes too.
 
 ffmpeg takes primaries and transfer from the input frames, and Y4M can't
 carry them, so tag an untagged input on the frames:
