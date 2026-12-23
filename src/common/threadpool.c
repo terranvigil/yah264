@@ -37,7 +37,9 @@
 #include <limits.h>
 #include <time.h>
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sched.h>
+#include <unistd.h>
 #endif
 
 /* --- Y264_NTP_PROF=1: per-worker wait accounting (zero cost when off: every
@@ -341,6 +343,9 @@ struct ntp_lane {
 /* Worker-local, no locking. */
 struct ntp_wctx {
     int      dom;               /* L3 domain, -1 without domains */
+    int      fd;                /* own schedstat, -1 = not open */
+    int      freed;             /* back on the whole mask */
+    uint64_t t_chk, run, wait;  /* the last sample */
     unsigned cur_seq;           /* job seq of the last unit run (thread-local
  * state -- ME hpel -- currently installed) */
 };
@@ -378,7 +383,16 @@ struct ntp_pool {
 
     /* L3 domains (ndom > 1 only with several in the mask, see l3_setup).
      * Scheduling only: they decide which worker runs a row, never what it reads. */
-    int              ndom, l3_bind, l3_steer, l3_home;
+    int              ndom, l3_bind, l3_counted;
+    _Atomic int      l3_steer, l3_home;
+    int              l3_watch;                /* narrow and bound, see l3_watch */
+    _Atomic int      l3_freed;                /* gave its domains up */
+    double           l3_peak;                 /* highest wait share of a window */
+    struct { uint64_t run, wait; int n, bad; } l3_win[Y264_L3_MAXDOM];   /* bad = in a row */
+#if defined(__linux__)
+    cpu_set_t        mask;                    /* the creating thread's */
+    unsigned         id;                      /* never reused, unlike the address */
+#endif
     int              home_dom;                /* the last worker's domain */
     signed char     *wdom;                    /* [nthreads] */
     signed char      cpu_dom[Y264_L3_MAXCPU];
@@ -440,7 +454,7 @@ static void wake_one(struct ntp_pool *p)
 /* Wake an idle worker of L3 domain d, else any. */
 static void wake_dom(struct ntp_pool *p, int d)
 {
-    if (p->l3_steer && d >= 0)
+    if (atomic_load_explicit(&p->l3_steer, memory_order_relaxed) && d >= 0)
         for (int i = p->nidle_stack - 1; i >= 0; i--) {
             int id = p->idle_stack[i];
             if (p->wdom[id] != d)
@@ -639,7 +653,7 @@ static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
 {
     struct ntp_job *best = NULL, *aff = NULL, *hi = NULL, *near = NULL, *far = NULL;
     unsigned aseq = w ? w->cur_seq : 0;         /* seq counter starts at 1 */
-    int steer = w && p->l3_steer, aff_ok = 0;
+    int steer = w && atomic_load_explicit(&p->l3_steer, memory_order_relaxed), aff_ok = 0;
     for (int i = 0; i < NTP_MAX_JOBS; i++) {
         struct ntp_job *j = &p->job[i];
         if (!job_next_ready(j))
@@ -884,7 +898,7 @@ static uint64_t thread_cpu_now(void)
  * claim is still uncounted, so the job and its contexts are alive. */
 static void run_claim(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n)
 {
-    if (j->pairable && (r & 3) == 0) {
+    if (j->pairable && (-r & 3) < n) {          /* covers a fourth row */
         uint64_t t0 = prof_now(), c0 = thread_cpu_now();
         uint64_t slept = run_row(p, j, idx, r, n);
         uint64_t c1 = thread_cpu_now(), ran = prof_now() - t0 - slept;
@@ -912,6 +926,107 @@ static void y264_thread_name(const char *name)
     (void)name;
 #endif
 }
+
+#if defined(__linux__)
+static cpu_set_t dom_mask(const struct ntp_pool *p, int d)
+{
+    cpu_set_t m;
+    CPU_ZERO(&m);
+    for (int c = 0; c < Y264_L3_MAXCPU && c < CPU_SETSIZE; c++)
+        if (p->cpu_dom[c] == d) CPU_SET(c, &m);
+    return m;
+}
+
+/* back on the creating thread's mask, unless someone replaced `set` since */
+static void unbind(const struct ntp_pool *p, const cpu_set_t *set)
+{
+    cpu_set_t m;
+    if (sched_getaffinity(0, sizeof m, &m) == 0 && CPU_EQUAL(&m, set))
+        pthread_setaffinity_np(pthread_self(), sizeof p->mask, &p->mask);
+}
+
+/* ns the calling thread has run and has waited for a CPU; returns 0 if unreadable */
+static int sched_wait(int fd, uint64_t *run, uint64_t *wait)
+{
+    char b[96];
+    ssize_t n = fd < 0 ? -1 : pread(fd, b, sizeof b - 1, 0);
+    if (n <= 0)
+        return 0;
+    b[n] = 0;
+    unsigned long long r, w, n_run;
+    if (sscanf(b, "%llu %llu %llu", &r, &w, &n_run) != 3 || !n_run)
+        return 0;                           /* 0 0 0: the kernel keeps no count */
+    *run = r; *wait = w;
+    return 1;
+}
+
+static int sched_wait_open(void)
+{
+    return open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC);
+}
+#endif
+
+/* A narrow pool can't see what other processes picked, but its workers then
+ * wait for a CPU. Two windows in a row over the limit free the pool for good,
+ * and so does a second pool in this process. */
+#define L3_CHK_NS   20000000u
+#define L3_WAIT_MAX 0.30                     /* waiting share of runnable time */
+
+static _Atomic int l3_live;                  /* live pools counted by l3_setup */
+
+#if defined(__linux__)
+static void l3_free(struct ntp_pool *p)
+{
+    atomic_store_explicit(&p->l3_steer, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->l3_home, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->l3_freed, 1, memory_order_relaxed);
+}
+#endif
+
+static void l3_watch(struct ntp_pool *p, struct ntp_wctx *w)
+{
+#if defined(__linux__)
+    if (!p->l3_watch || w->freed)
+        return;
+    if (atomic_load_explicit(&l3_live, memory_order_relaxed) > 1)
+        l3_free(p);
+    if (atomic_load_explicit(&p->l3_freed, memory_order_relaxed)) {
+        cpu_set_t m = dom_mask(p, w->dom);
+        unbind(p, &m);
+        w->freed = 1;
+        return;
+    }
+    uint64_t now = prof_now(), run, wait;
+    if (now - w->t_chk < L3_CHK_NS)
+        return;
+    int first = !w->t_chk;
+    if (first)
+        w->fd = sched_wait_open();
+    w->t_chk = now;
+    if (!sched_wait(w->fd, &run, &wait)) {
+        l3_free(p);                          /* never bound unwatched */
+        return;
+    }
+    uint64_t dr = run - w->run, dw = wait - w->wait;
+    w->run = run; w->wait = wait;
+    if (first)
+        return;
+    pthread_mutex_lock(&p->mtx);
+    uint64_t sr = p->l3_win[w->dom].run += dr, sw = p->l3_win[w->dom].wait += dw;
+    if (sr + sw >= (uint64_t)p->l3_win[w->dom].n * L3_CHK_NS) {
+        double share = (double)sw / (double)(sr + sw);
+        if (share > p->l3_peak) p->l3_peak = share;
+        p->l3_win[w->dom].run = p->l3_win[w->dom].wait = 0;
+        p->l3_win[w->dom].bad = share > L3_WAIT_MAX ? p->l3_win[w->dom].bad + 1 : 0;
+        if (p->l3_win[w->dom].bad >= 2)
+            l3_free(p);
+    }
+    pthread_mutex_unlock(&p->mtx);
+#else
+    (void)p; (void)w;
+#endif
+}
+
 static void *worker_main(void *arg)
 {
     struct ntp_pool *p = ((void **)arg)[0];
@@ -920,14 +1035,11 @@ static void *worker_main(void *arg)
     { char nm[24]; snprintf(nm, sizeof nm, "y264-w%d", idx); y264_thread_name(nm); }
 #if defined(__linux__)
     if (p->l3_bind) {
-        cpu_set_t m;
-        CPU_ZERO(&m);
-        for (int c = 0; c < Y264_L3_MAXCPU && c < CPU_SETSIZE; c++)
-            if (p->cpu_dom[c] == p->wdom[idx]) CPU_SET(c, &m);
+        cpu_set_t m = dom_mask(p, p->wdom[idx]);
         pthread_setaffinity_np(pthread_self(), sizeof m, &m);   /* best effort */
     }
 #endif
-    struct ntp_wctx w = {0};
+    struct ntp_wctx w = { .fd = -1 };
     w.dom = p->ndom > 1 ? p->wdom[idx] : -1;
 
     pthread_mutex_lock(&p->mtx);
@@ -1026,6 +1138,7 @@ static void *worker_main(void *arg)
         if (p->prof) p->wprof[idx].pick_ns += prof_now() - t_it;
         pthread_mutex_unlock(&p->mtx);
 
+        l3_watch(p, &w);
         unsigned run_seq = j->seq;          /* incarnation at dispatch (trap) */
         NTP_CHECK(p, j, run_seq, "dispatch", idx, r, 0);
         /* THE PHANTOM-COUNT BUG: branching the bottom accounting on j->kind
@@ -1097,7 +1210,8 @@ static void *worker_main(void *arg)
                 if (r2 >= j->nrows) break;
                 if (j->row_ready && !j->row_ready(j->gate_ctx, r2)) break;
                 if (atomic_load_explicit(&j->progress[r2 - 1], memory_order_acquire) < j->start_need) break;
-                if (p->l3_steer && !dom_ok(p, j, r2, w.dom)) break;   /* the picker may find a nearer row */
+                if (atomic_load_explicit(&p->l3_steer, memory_order_relaxed) &&
+                    !dom_ok(p, j, r2, w.dom)) break;   /* the picker may find a nearer row */
                 int n2 = claim_span(j, r2);
                 if (!atomic_compare_exchange_strong_explicit(&j->next_row, &r2, r2 + n2,
                                                              memory_order_acq_rel, memory_order_relaxed))
@@ -1224,26 +1338,44 @@ static void *worker_main(void *arg)
         }
     }
     pthread_mutex_unlock(&p->mtx);
+#if defined(__linux__)
+    if (w.fd >= 0) close(w.fd);
+#endif
     return NULL;
 }
 
 /* Y264_L3_SCHED: bit 0 binds workers to their L3 domain, bit 1 steers rows
  * by domain, bit 2 (with bit 1) homes the ntp_home_hint jobs in the last
- * worker's domain. Worker i takes the domain of the i-th CPU of the
- * mask in domain order, scaled to the pool. */
+ * worker's domain, bit 3 lets a pool narrower than the mask do so too, until
+ * its CPUs turn out contended (l3_watch). Worker i takes the domain of the
+ * i-th kept CPU in domain order, scaled to the pool. */
 static void l3_setup(struct ntp_pool *p)
 {
     static _Atomic int mode = -1;
     int m = atomic_load_explicit(&mode, memory_order_relaxed);
     if (m < 0) {
         const char *e = y264_env("Y264_L3_SCHED");
-        m = e ? atoi(e) & 7 : 7;
+        m = e ? atoi(e) & 15 : 15;
         atomic_store_explicit(&mode, m, memory_order_relaxed);
     }
     p->ndom = 1;
-    if (!m || p->nthreads < 2)
+#if defined(__linux__)
+    static _Atomic unsigned ids;
+    p->id = atomic_fetch_add(&ids, 1) + 1;
+    if (sched_getaffinity(0, sizeof p->mask, &p->mask) != 0)
         return;
-    int nd = y264_l3_domains(p->cpu_dom, p->nthreads);
+#endif
+    if (!(m & 7) || p->nthreads < 2)
+        return;
+    p->l3_counted = 1;
+    int alone = atomic_fetch_add(&l3_live, 1) == 0 && (m & 8);
+#if defined(__linux__)
+    uint64_t run, wait;
+    int fd = sched_wait_open();
+    alone = alone && sched_wait(fd, &run, &wait);
+    if (fd >= 0) close(fd);
+#endif
+    int nd = y264_l3_domains(p->cpu_dom, p->nthreads, alone);
     if (nd < 2)
         return;
     int cnt[Y264_L3_MAXDOM] = {0}, ncpu = 0;
@@ -1255,24 +1387,36 @@ static void l3_setup(struct ntp_pool *p)
         while ((long)i * ncpu >= (long)cum * p->nthreads && d < nd - 1)
             cum += cnt[++d];
         p->wdom[i] = (signed char)d;
+        p->l3_win[d].n++;
     }
     p->ndom = nd;
+#if defined(__linux__)
+    p->l3_watch = p->nthreads < CPU_COUNT(&p->mask);
+#endif
     p->l3_bind = m & 1;
-    p->l3_steer = (m >> 1) & 1;
-    p->l3_home = p->l3_steer && (m >> 2) & 1;
+    int steer = (m >> 1) & 1;
+    atomic_init(&p->l3_steer, steer);
+    atomic_init(&p->l3_home, steer && (m >> 2) & 1);
     p->home_dom = p->wdom[p->nthreads - 1];
 }
 
 void ntp_pool_home_bind(ntp_pool_t *p)
 {
 #if defined(__linux__)
-    if (!p || !p->l3_home)
+    static _Thread_local unsigned bound;     /* id of the pool this thread is bound for, or 0 */
+    static _Thread_local cpu_set_t set;
+    if (!p)
         return;
-    cpu_set_t m;
-    CPU_ZERO(&m);
-    for (int c = 0; c < Y264_L3_MAXCPU && c < CPU_SETSIZE; c++)
-        if (p->cpu_dom[c] == p->home_dom) CPU_SET(c, &m);
-    pthread_setaffinity_np(pthread_self(), sizeof m, &m);   /* best effort */
+    int want = atomic_load_explicit(&p->l3_home, memory_order_relaxed);
+    if (bound == (want ? p->id : 0))
+        return;
+    if (want) {
+        set = dom_mask(p, p->home_dom);
+        pthread_setaffinity_np(pthread_self(), sizeof set, &set);   /* best effort */
+    } else {
+        unbind(p, &set);
+    }
+    bound = want ? p->id : 0;
 #else
     (void)p;
 #endif
@@ -1331,7 +1475,9 @@ ntp_pool_t *ntp_pool_create(int nthreads)
             for (int k = 0; k < NTP_CV_SLOTS; k++) pthread_cond_destroy(&p->prog_cv[k]);
             for (int k = 0; k < NTP_MAX_JOBS; k++) pthread_cond_destroy(&p->job[k].done_cv);
             free(p->threads); free(p->worker_cv); free(p->idle_stack);
-            free(p->in_stack); free(p->wprof); free(p->wdom); free(p);
+            free(p->in_stack); free(p->wprof); free(p->wdom);
+            if (p->l3_counted) atomic_fetch_sub(&l3_live, 1);
+            free(p);
             return NULL;
         }
     }
@@ -1441,8 +1587,11 @@ static void ntp_prof_dump(struct ntp_pool *p, uint64_t t_end)
         }
         fprintf(stderr, "  L3 domains %d (bind %d, steer %d, home %d): %ld of %ld row claims "
                 "follow a row claimed in another domain; %ld of %ld home-job claims "
-                "outside the home\n", p->ndom, p->l3_bind, p->l3_steer, p->l3_home,
-                x, n, hx, hn);
+                "outside the home\n", p->ndom, p->l3_bind, atomic_load(&p->l3_steer),
+                atomic_load(&p->l3_home), x, n, hx, hn);
+        if (p->l3_watch)
+            fprintf(stderr, "  L3 narrow bind: %s, peak CPU wait %.0f%%\n",
+                    atomic_load(&p->l3_freed) ? "given up" : "held", 100 * p->l3_peak);
     }
     double cap = life * p->nthreads;
     fprintf(stderr, "  SUM %9.1f %9.1f(%7ld) %8.1f %9.1f(%6ld) %9.1f(%6ld) %9.1f(%6ld) "
@@ -1598,6 +1747,7 @@ void ntp_pool_destroy(ntp_pool_t *p)
     free(p->idle_stack);
     free(p->in_stack);
     free(p->wdom);
+    if (p->l3_counted) atomic_fetch_sub(&l3_live, 1);
     free(p);
 }
 
@@ -1703,8 +1853,8 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
         }
     }
     __atomic_store_n(&j->prio, ntp_tls_prio, __ATOMIC_RELAXED);   /* E3 peeks unlocked */
-    __atomic_store_n(&j->home, p->l3_home && ntp_tls_home ? p->home_dom : -1,
-                     __ATOMIC_RELAXED);
+    int homed = ntp_tls_home && atomic_load_explicit(&p->l3_home, memory_order_relaxed);
+    __atomic_store_n(&j->home, homed ? p->home_dom : -1, __ATOMIC_RELAXED);
     j->pairable = kind == 0 && ntp_tls_pair;
     j->pair = j->pairable && (p->pair < 0 ? cpus_shared(p) : p->pair);
     j->tail = ntp_tls_tail;

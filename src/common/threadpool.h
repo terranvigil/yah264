@@ -136,7 +136,9 @@ void ntp_tail_hint(void (*fn)(void *ctx), void *ctx);
  * 2 * nthreads. Scheduling-only. */
 void ntp_pair_hint(void);
 
-/* Bind the calling thread to the home domain's CPUs (Linux; no-op unless homing is on). */
+/* Bind the calling thread to the home domain's CPUs (Linux; no-op unless homing
+ * is on). Call it again between jobs: it undoes the bind once the pool gives
+ * its domains up, or when the thread moves to a pool without homing. */
 void ntp_pool_home_bind(ntp_pool_t *p);
 
 /*
