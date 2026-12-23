@@ -57,11 +57,11 @@ yah264 also wins at 1, 2, 4 and 8 vCPUs on all three machines, on every clip, wi
 
 x86 doesn't match Graviton4 yet in three places:
 
-- At 8 and 16 vCPUs, yah264 on the EPYC takes 10% and 22% longer than on Graviton4. Below 2160p mb-tree propagation is serial and runs slower on the EPYC. At 16 vCPUs the threads also span two L3 caches.
+- At 8 and 16 vCPUs, yah264 on the EPYC takes 10% and 22% longer than on Graviton4. At 16 vCPUs its threads span two L3 caches.
 - With only the AVX2 tier, the EPYC matches Graviton4 at 1 and 2 vCPUs and trails it from 4 vCPUs up, by 24% at 16.
 - On the whole machine, auto runs up to 24 threads while x264 runs up to 48. x264 still wins on the EPYC by 3%. yah264 wins on the Xeon and Graviton4. Against Graviton4's whole machine, the EPYC takes 1.28 of its time and the Xeon, with 16 cores against 32, takes 1.56.
 
-The plan is to run mb-tree on the pool below 2160p, keep cross-cache reads local, and add AVX-512 kernels, starting with motion compensation. The [threading notes](docs/threading.md) cover the causes.
+The plan is to keep cross-cache reads local and add AVX-512 kernels, starting with motion compensation. The [threading notes](docs/threading.md) cover the causes.
 
 ## Verify
 
