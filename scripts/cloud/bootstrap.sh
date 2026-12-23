@@ -26,7 +26,8 @@
 #       CLOUD=1 BUCKET_URL=gs://<the bucket> scripts/cloud/bootstrap.sh
 #
 # CLOUD=1 is the whole difference: it turns on the AVX-512 build and the two
-# SDE legs, and it asserts real silicon. Everything that cannot run where it is
+# SDE legs, asserts real silicon, and installs packages through sudo when not
+# root. Everything that cannot run where it is
 # -- no AVX-512 under an emulator, no sde64 on an ARM host, no perf counters in
 # a VM without PMU passthrough -- detects that for itself and prints a NAMED
 # skip. Nothing fails for being in the wrong place.
@@ -35,7 +36,8 @@
 #   scripts/cloud/bootstrap.sh
 #
 # Environment:
-#   CLOUD=1            real silicon: AVX-512 build, SDE legs, full conformance
+#   CLOUD=1            real silicon: AVX-512 build, SDE legs, full conformance,
+#                      packages through sudo when not root
 #   BUCKET_URL         file:///dir | gs://b/p | s3://b/p | https://host/p
 #   YAH264_REPO        clone source (default: the public GitHub repo)
 #   YAH264_COMMIT      commit/branch/tag to clone (default: main)
@@ -123,17 +125,20 @@ echo
 st_deps() {
     [ "${SKIP_APT:-0}" = 1 ] && { c_skip "SKIP_APT=1"; return; }
     command -v apt-get >/dev/null 2>&1 || { c_skip "no apt-get on this box"; return; }
-    [ "$(id -u)" = 0 ] || { c_skip "not root; the image is expected to carry the deps already"; return; }
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update || return 1
-    apt-get install -y --no-install-recommends \
+    local apt="env DEBIAN_FRONTEND=noninteractive apt-get"
+    if [ "$(id -u)" != 0 ]; then
+        [ "$CLOUD" = 1 ] && sudo -n true 2>/dev/null || { c_skip "not root, and no CLOUD=1 with passwordless sudo; the image is expected to carry the deps already"; return; }
+        apt="sudo $apt"
+    fi
+    $apt update || return 1
+    $apt install -y --no-install-recommends \
         build-essential clang cmake curl ffmpeg git linux-tools-common \
         linux-tools-generic meson nasm ninja-build pkg-config python3 \
         python3-pip python3-numpy unzip xxd xz-utils yasm || return 1
     # perf on a GCP instance comes from the kernel-matched package, which
     # linux-tools-generic is not; missing it is not fatal, it costs the
     # CPU-seconds column and campaign.sh says so.
-    apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" \
+    $apt install -y --no-install-recommends "linux-tools-$(uname -r)" \
         || echo "note: no linux-tools-$(uname -r); perf may be unusable"
     return 0
 }
