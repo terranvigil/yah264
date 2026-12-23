@@ -3285,13 +3285,14 @@ static void encode_chroma(y264_frame_t *f, int mbx, int mby,
 
     pixel pred[2][256], best_pred[2][256];
     int best_cost = -1, best_mode = Y264_IC_DC;
+    const y264_intra_chroma_fn build = y264_intra_chroma_pick(cw);
     for (int i = 0; i < nm; i++) {
         int cost = 0;
         for (int c = 0; c < 2; c++) {
             int ss = f->src_stride[1 + c], rs = f->rec_stride[1 + c];
             const pixel *src = f->src[1 + c] + (mby * ch) * ss + mbx * cw;
             pixel *rec = f->rec[1 + c] + (mby * ch) * rs + mbx * cw;
-            y264_intra_chroma(pred[c], rec, rs, modes[i], have_top, have_left, cw, ch);
+            build(pred[c], rec, rs, modes[i], have_top, have_left, cw, ch);
             cost += satd_block(src, ss, pred[c], cw, cw, ch);
         }
         if (best_cost < 0 || cost < best_cost) {

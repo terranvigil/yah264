@@ -328,10 +328,10 @@
 #define y264_intra8x8_from_edge_c       y264_intra8x8_from_edge_c_10
 #define y264_intra8x8_from_edge_neon    y264_intra8x8_from_edge_neon_10
 #define y264_intra8x8_from_edge_sse4    y264_intra8x8_from_edge_sse4_10
-#define y264_intra_chroma               y264_intra_chroma_10
 #define y264_intra_chroma_avx2          y264_intra_chroma_avx2_10
 #define y264_intra_chroma_c             y264_intra_chroma_c_10
 #define y264_intra_chroma_neon          y264_intra_chroma_neon_10
+#define y264_intra_chroma_pick          y264_intra_chroma_pick_10
 #define y264_intra_chroma_sse4          y264_intra_chroma_sse4_10
 #define y264_ip_beg                     y264_ip_beg_10
 #define y264_ip_end                     y264_ip_end_10
