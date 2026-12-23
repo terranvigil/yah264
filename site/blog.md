@@ -21,7 +21,7 @@ yah264 is faster than x264 in every group of the test corpus, CIF to 4K. Median 
 |---|--:|--:|
 | plain C, one thread | 1.37x to 2.17x | 1.75x |
 | plain C, all cores | 1.37x to 2.08x | 2.27x |
-| SIMD-optimized, all cores (yah264 NEON vs x264's assembly) | 1.28x to 1.92x | 1.43x |
+| SIMD-optimized, all cores (yah264 NEON vs x264's assembly) | 1.28x to 1.92x | 2.14x |
 
 Mac ranges run from the slowest group's median to the fastest's.
 
@@ -64,7 +64,7 @@ Until the wrapper is upstream, it lives on the `yah264` branch of my [ffmpeg for
 
 ## Still being optimized
 
-x86-64 works and is verified, with AVX2 and AVX-512 where the chip has it. At one thread it beats x264 on CPU time. The next fix is all-core speed, where it trails on some clips.
+x86-64 works and is verified, with AVX2 and AVX-512 where the chip has it. On the AMD and Intel cloud machines I tested, it beats x264 on average at every size, from 1 vCPU to the whole 32-vCPU machine. The next fix is the AMD EPYC at 8 and 16 vCPUs, where yah264 runs slower than it does on Graviton4.
 
 ## Docs
 
