@@ -435,24 +435,36 @@ static inline void y264_fdct8_rows(__m128i r[8], dctcoef coef[64])
     Y264_FDCT8_PASS(r);
     y264_trn8_s16(r);
     Y264_FDCT8_PASS(r);
-    for (int i = 0; i < 8; i++)
-        y264_stc8(coef + 8 * i, r[i]);
+    y264_stc8(coef, r[0]);
+    y264_stc8(coef + 8, r[1]);
+    y264_stc8(coef + 16, r[2]);
+    y264_stc8(coef + 24, r[3]);
+    y264_stc8(coef + 32, r[4]);
+    y264_stc8(coef + 40, r[5]);
+    y264_stc8(coef + 48, r[6]);
+    y264_stc8(coef + 56, r[7]);
 }
 
+/* The rows are written out here and in y264_fdct8_rows: with AVX2, gcc turns
+ * loops over r[] into 32-byte copies through the stack, which stall. */
 static inline void y264_fdct8x8_core(const dctcoef diff[64], dctcoef coef[64])
 {
-    __m128i r[8];
-    for (int i = 0; i < 8; i++)
-        r[i] = y264_ldc8(diff + 8 * i);
+    __m128i r[8] = {
+        y264_ldc8(diff),      y264_ldc8(diff + 8),  y264_ldc8(diff + 16), y264_ldc8(diff + 24),
+        y264_ldc8(diff + 32), y264_ldc8(diff + 40), y264_ldc8(diff + 48), y264_ldc8(diff + 56),
+    };
     y264_fdct8_rows(r, coef);
 }
 
 static inline void y264_sub8x8_dct8_core(dctcoef coef[64], const pixel *src, int ss,
                                          const pixel *pred, int ps)
 {
-    __m128i r[8];
-    for (int i = 0; i < 8; i++)
-        r[i] = y264_diff8(src + i * ss, pred + i * ps);
+    __m128i r[8] = {
+        y264_diff8(src, pred),                   y264_diff8(src + ss, pred + ps),
+        y264_diff8(src + 2 * ss, pred + 2 * ps), y264_diff8(src + 3 * ss, pred + 3 * ps),
+        y264_diff8(src + 4 * ss, pred + 4 * ps), y264_diff8(src + 5 * ss, pred + 5 * ps),
+        y264_diff8(src + 6 * ss, pred + 6 * ps), y264_diff8(src + 7 * ss, pred + 7 * ps),
+    };
     y264_fdct8_rows(r, coef);
 }
 
