@@ -8,6 +8,11 @@ test_nal = executable('test_nal',
   dependencies : yah264_dep)
 test('nal', test_nal, timeout : test_timeout_floor)
 
+test_hugemem = executable('test_hugemem',
+  'test_hugemem.c',
+  dependencies : yah264_dep)
+test('hugemem', test_hugemem, timeout : test_timeout_floor)
+
 test_transform = executable('test_transform',
   'test_transform.c',
   dependencies : yah264_dep)

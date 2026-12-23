@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <limits.h>
 #include "../common/env.h"
+#include "../common/hugemem.h"
 #include "../common/iprof.h"
 #include "rcreplay.h"
 /* Under rate-control replay the pixel work is switched off (rcreplay.h). */
@@ -1148,7 +1149,7 @@ static pixel *plane_alloc(int w, int h, int b, int vmul)
  * layout rather than an origin at row zero and a heap it writes behind. */
     if (vmul < 1) vmul = 1;
     size_t stride = (size_t)w + 2 * b;
-    pixel *base = malloc(stride * (h + 2 * b * vmul) * sizeof(pixel));
+    pixel *base = y264_huge_malloc(stride * (h + 2 * b * vmul) * sizeof(pixel));
     return base ? base + (size_t)b * vmul * stride + b : NULL;
 }
 
@@ -1156,7 +1157,7 @@ static void plane_free(pixel *interior, int w, int b, int vmul)
 {
     if (vmul < 1) vmul = 1;             /* the same clamp plane_alloc applied */
     if (interior)
-        free(interior - (size_t)b * vmul * ((size_t)w + 2 * b) - b);
+        y264_huge_free(interior - (size_t)b * vmul * ((size_t)w + 2 * b) - b);
 }
 
 /* Claim slot k of the half-pel FALLBACK set, allocating it the first time the
