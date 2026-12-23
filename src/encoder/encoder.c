@@ -1237,6 +1237,12 @@ static const yah264_zone_t *zone_at(const yah264_encoder_t *e, int disp)
     return NULL;
 }
 
+static int zone_idr_at(const yah264_encoder_t *e, int disp)
+{
+    const yah264_zone_t *z = e->nzones ? zone_at(e, disp) : NULL;
+    return z && (z->flags & YAH264_ZONE_IDR) && disp == z->first;
+}
+
 /* A zone's base QP for a frame the rate control put at `q`: the offset on top
  * of it, or with YAH264_ZONE_QP the zone's own QP in its place, so a fixed-QP
  * zone takes the same frame-type cascade --qp does. */
@@ -11958,11 +11964,8 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
     int type_oc = type_oracle_next();
     if (type_oc == 'I') { raw_cut = 1; }
     else if (type_oc)   { raw_cut = 0; }
-    if (e->nzones) {                                /* a zone's forced IDR is a cut */
-        const yah264_zone_t *z = zone_at(e, (int)(en->push_idx - 1));
-        if (z && (z->flags & YAH264_ZONE_IDR) && (int)(en->push_idx - 1) == z->first)
-            raw_cut = 1;
-    }
+    if (zone_idr_at(e, (int)(en->push_idx - 1)))    /* a zone's forced IDR is a cut */
+        raw_cut = 1;
     /* A per-frame force reaches the type decision here, where the plan's forced
  * IDR already does: an IDR is a cut, and any other force clears one, so a
  * frame the caller named is the type the caller named and not a scene cut's.
@@ -17342,20 +17345,24 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * the reference encoder inserts an I there and spends 24%. */
     /* rate-control replay: the cut and anchor decisions come from the recording */
     int rcr_flags = RCR_PLAY(e) ? (int)rcr_get(e->rcr, RCR_FLAGS) : -1;
-    /* --intra-refresh turns the detector off, but a keyframe the caller forced
- * (a zone's, a per-frame force) still arrives as a lookahead cut and is
- * still an IDR. Elsewhere sc.off drops it here as before. */
+    /* the lookahead's cuts include the caller's forced keyframes, detector on
+     * or off; without a lookahead they are looked up here */
+    const yah264_frame_force_t *ff = e->nforces ? force_at(e, (int)e->frame_count) : NULL;
+    int force = ff ? ff->type : YAH264_FORCE_NONE;
+    int ctl_key = ctl_key_at(e, (int)e->frame_count);
+    int forced_idr = force == YAH264_FORCE_IDR || ctl_key || zone_idr_at(e, (int)e->frame_count);
     int is_cut = rcr_flags >= 0 ? (rcr_flags >> 1) & 1
-               : (sc.off ? (e->ir_on && have_flags ? flag_cut : 0)
-                  : (have_flags ? flag_cut
-                     : (e->since_idr >= sc.keyint_min &&
-                        detect_scenecut(e, e->since_idr))));
+               : have_flags ? flag_cut
+               : !sc.off && force == YAH264_FORCE_NONE && e->since_idr >= sc.keyint_min
+                 && detect_scenecut(e, e->since_idr);
     /* the content's own cut, before a live keyframe request; the lookahead
      * kept it apart from the keys a zone, force or request asked for */
     int det_cut = rcr_flags >= 0 ? (rcr_flags >> 2) & 1
                 : is_cut && (have_flags ? e->cur_la_en && e->cur_la_en->det_cut : !sc.off);
-    if (rcr_flags < 0 && ctl_key_at(e, (int)e->frame_count))
-        is_cut = 1;                             /* a live keyframe request, whatever the detector */
+    /* a type force outranks a zone's key, as it does in the lookahead */
+    if (rcr_flags < 0 && (ctl_key || (!have_flags && forced_idr &&
+                                      (force == YAH264_FORCE_NONE || force == YAH264_FORCE_IDR))))
+        is_cut = 1;
     if (is_cut)
         e->since_idr = 0;
     { pixel *t = e->lowres_prev; e->lowres_prev = e->lowres_cur; e->lowres_cur = t; }
@@ -17373,24 +17380,12 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * engine-interface contract, because the orchestrator addresses the segment
  * starting there as a file and re-encodes it alone. Everything else, keyint and adaptive cut
  * alike, becomes a recovery point. */
-    int zone_idr = 0;
-    if (is_key && e->nzones) {
-        const yah264_zone_t *z = zone_at(e, (int)e->frame_count);
-        zone_idr = z && (z->flags & YAH264_ZONE_IDR) && (int)e->frame_count == z->first;
-    }
-    /* ...and so is a per-frame force that names an IDR (a --qpfile I),
- * which is what the force says */
-    if (is_key && e->nforces) {
-        const yah264_frame_force_t *ff = force_at(e, (int)e->frame_count);
-        zone_idr |= ff && ff->type == YAH264_FORCE_IDR;
-    }
-    zone_idr |= is_key && ctl_key_at(e, (int)e->frame_count);
-    int is_idr = is_key && (!e->open_gop || e->frame_count == 0 || zone_idr);
+    int is_idr = is_key && (!e->open_gop || e->frame_count == 0 || forced_idr);
     int open_key = is_key && !is_idr;
     /* With window flags the anchor decision was made at push time (b-adapt);
  * the legacy path keeps the fixed cadence. */
     int is_anchor = have_flags ? flag_anchor
-                               : (is_key || (since_idr % period) == 0);
+                               : (is_key || force == YAH264_FORCE_P || (since_idr % period) == 0);
     if (rcr_flags >= 0)
         is_anchor = rcr_flags & 1;
     else if (e->rcr)
