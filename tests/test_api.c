@@ -479,6 +479,23 @@ int main(void)
         }
     }
 
+    /* 7c. capped CRF's wider reference window keeps 1080p at level 4, with open
+     * GOPs and field pairs too */
+    for (int k = 0; k < 3; k++) {
+        yah264_param_t c; yah264_nal_t *nal = NULL; int cnt = 0;
+        yah264_param_default(&c); yah264_param_apply_preset(&c, "superfast");
+        c.width = 1920; c.height = 1080; c.csp = YAH264_CSP_I420; c.threads = 4;
+        c.timebase.fps_num = 25; c.timebase.fps_den = 1; c.bframes = 3;
+        c.rc.method = YAH264_RC_CRF; c.rc.rf = 23; c.rc.vbv_maxrate = 8000; c.rc.vbv_bufsize = 16000;
+        c.open_gop = k == 1; c.interlaced = k == 2;
+        yah264_encoder_t *e = yah264_encoder_open(&c);
+        CHECK(e && yah264_encoder_headers(e, &nal, &cnt) == 0);
+        const uint8_t *sps = nal[0].payload;            /* start code, NAL header, profile, flags, level */
+        while (*sps != 1) sps++;
+        CHECK(sps[4] == 40);
+        yah264_encoder_close(e);
+    }
+
     /* 8. per-encoder profile state. The CAVLC level cap (below High) and its
  * writer check were process-wide, so a CAVLC encoder beside a CABAC one
  * quantised with whichever cap the last open set. Each encoder's output

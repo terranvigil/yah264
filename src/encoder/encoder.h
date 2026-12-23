@@ -1427,6 +1427,8 @@ struct yah264_encoder {
  * a function of (input, config, --threads) and single-run determinism at
  * a fixed thread count holds. See stair_wide_capable in encoder.c. */
     int              rcp_lag;
+    /* capped CRF may overlap bursts; its burst gate decides each time (vbv_lag_for) */
+    int              vbv_lag;
 
     /* W2 emit-overlap (env Y264_W2, on whenever there is a pool). Frame N's entropy emit runs on
  * a background thread (bg) concurrent with frame N+1's analyze. Recon never

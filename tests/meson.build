@@ -134,7 +134,7 @@ endif
 # where the cap binds, and no stream underflows its buffer
 if rc_python.found()
   test('capped_crf', rc_python,
-    args : [files('capped_crf_check.py'), yah264_cli_exe],
+    args : [files('capped_crf_check.py'), yah264_cli_exe] + (get_option('dev_knobs') ? ['--dev-knobs'] : []),
     timeout : 300)
 endif
 
@@ -143,6 +143,14 @@ endif
 if rc_python.found()
   test('lead', rc_python,
     args : [files('lead_check.py'), yah264_cli_exe] + (get_option('dev_knobs') ? ['--dev-knobs'] : []),
+    timeout : 300)
+endif
+
+# overlapped rows on a frame pool: the stream decodes to the encoder's own
+# reconstruction under each rate control
+if rc_python.found() and get_option('bit_depth') == 8
+  test('threaded_recon', rc_python,
+    args : [files('threaded_recon_check.py'), reconcmp],
     timeout : 300)
 endif
 

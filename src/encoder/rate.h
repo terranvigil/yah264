@@ -54,6 +54,7 @@ void rcp_flush_all(yah264_encoder_t *e);
 void rcp_head(yah264_encoder_t *e, int type, int is_ref, pixel *const src[3]);
 void rcp_reqp(yah264_encoder_t *e, int type, int is_ref);
 void rcp_vbv_gate(yah264_encoder_t *e, int is_idr);
+int rcp_vbv_lag_gate(yah264_encoder_t *e);
 void rcp_note_first_build(yah264_encoder_t *e, double bits);
 double rcp_vbv_vfill(const yah264_encoder_t *e, int drop_tail);
 double rcp_vbv_vfill_bound(const yah264_encoder_t *e, int drop_tail);

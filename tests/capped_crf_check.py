@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """capped_crf_check.py - CRF under a VBV keeps its keyframes and holds the buffer.
 
-    python3 tests/capped_crf_check.py path/to/cli/y264
+    python3 tests/capped_crf_check.py path/to/cli/y264 [--dev-knobs]
 
 keys    a noisy textured pan. A key costs many frames of arrival and the frames
         between keys almost nothing, so the buffer can pay for every key: each
@@ -46,7 +46,19 @@ slack   content that fits its cap at the CRF QP keeps it. A free encode under a
         huge cap is walked for the smallest cap that holds it. Capped at a
         multiple of that, size and every key's QP must match. The pan, a still
         page, the strokes and two seconds of page against two of heavy noise,
-        with one encoder and as parallel GOPs.
+        with one encoder, serial and with its bursts overlapped, and as
+        parallel GOPs.
+onset   the pan turning to heavy noise, which codes many times what the frames
+        before it did. At four threads two bursts are in flight, and the buffer
+        must still have held both when the second one started.
+lull    noise that stops, under a cap the whole clip fits. The frames in flight
+        must not make the ones after them look too big: every anchor keeps its QP.
+return  noise that stops and comes back. An anchor far finer than the last one is
+        measured before the next burst starts. Otherwise that burst starves.
+overlap (a -Ddev_knobs=true build) one encoder overlaps its bursts, which moves
+        its QPs. Parallel GOPs that hand their buffer on don't.
+window  one reference and B frames: the stream keeps the previous anchor beside
+        the two pictures of the mini-GOP and its own, four in all.
 
 Each stream's buffer is walked by scripts/vbv_check.py and may not underflow.
 keys, tight, raised and steady run at one thread, on one encoder with a thread
@@ -57,29 +69,32 @@ import json, os, random, shlex, subprocess, sys, tempfile
 SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
 sys.path.insert(0, SCRIPTS)
 from vbv_check import parse_aus  # noqa: E402
+import h264_syntax as hs  # noqa: E402
 
 WRAP = shlex.split(os.environ.get("YAH264_WRAP", ""))
 W, H, FPS = 320, 192, 30
 JOIN = 0.71875      # the share of the buffer a joined GOP assumes
 
 
-def clip(path, n, step, noise):
+def clip(path, n, step, noise, onset=None, loud=0):
     """n frames of a random 8x8-block texture panning step px a frame, plus
-    fresh noise of up to +-noise"""
+    fresh noise of up to +-noise, +-loud from frame onset on"""
     rng = random.Random(7)
     span = W + n * step
     cells = [[rng.randrange(40, 216) for _ in range(span // 8 + 1)] for _ in range(H // 8)]
-    fresh = [[rng.randrange(-noise, noise + 1) for _ in range(span + 997)] for _ in range(16)]
+    quiet, noisy = ([[r.randrange(-a, a + 1) for _ in range(span + 997)] for _ in range(16)]
+                    for r, a in ((rng, noise), (random.Random(8), loud)))
     base = [[c for c in row for _ in range(8)][:span] for row in cells]
     with open(path, "wb") as f:
         f.write(b"YUV4MPEG2 W%d H%d F%d:1 Ip A1:1 C420jpeg\n" % (W, H, FPS))
         for i in range(n):
             f.write(b"FRAME\n")
+            fresh = quiet if onset is None or i < onset else noisy
             for y in range(H):
                 at = i * step
                 row, nz = base[y // 8][at:at + W], fresh[rng.randrange(16)]
                 k = rng.randrange(997)
-                f.write(bytes(a + b for a, b in zip(row, nz[k:k + W])))
+                f.write(bytes(min(max(a + b, 0), 255) for a, b in zip(row, nz[k:k + W])))
             f.write(b"\x80" * (W * H // 2))
 
 
@@ -129,6 +144,19 @@ def eased(path):
         f.write(b.read(120 * size))
 
 
+def comes_back(path, n, period):
+    """the pan, under heavy noise and without it by turns, period frames each"""
+    size = W * H * 3 // 2 + 6
+    clip(path + ".loud", n, 1, 38)
+    clip(path + ".still", n, 1, 0)
+    with open(path + ".loud", "rb") as a, open(path + ".still", "rb") as b, open(path, "wb") as f:
+        f.write(a.readline())
+        b.readline()
+        for i in range(n):
+            loud, still = a.read(size), b.read(size)
+            f.write(still if i // period % 2 else loud)
+
+
 def holds(aus, kbps):
     """the stream fits a cap of kbps with a buffer of two seconds"""
     size = fill = kbps * 2000
@@ -150,12 +178,12 @@ def exits(frames, kbps, kbit):
     return out
 
 
-def encode(cli, src, out, opts, kbps=0, kbit=0):
+def encode(cli, src, out, opts, kbps=0, kbit=0, env=None):
     st = out + ".json"
     cap = ["--vbv-maxrate", str(kbps), "--vbv-bufsize", str(kbit)] if kbps else []
     r = subprocess.run(WRAP + [cli, "--input-y4m", src, "-o", out, "--frame-stats", st, *cap,
                                "--crf", "21", "--scenecut", "0", *opts],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env={**os.environ, **(env or {})})
     if r.returncode:
         sys.exit(f"capped_crf: encode failed: {r.stderr[-500:]}")
     with open(st) as f:
@@ -334,6 +362,7 @@ def main():
         for name, src in (("pan", pan), ("still", still), ("strokes", thin), ("turns", turn)):
             for how, opts, times in (("t1", lone + ["--threads", "1"], (1.2, 2)),
                                      ("t4", lone + ["--threads", "4"], (1.2, 2)),
+                                     ("t4 overlapped", ["--keyint", "300", "--threads", "4"], (1.2, 2)),
                                      ("gops", gops(60), (2.5,) if name != "turns" else ())):
                 if not times:
                     continue
@@ -346,6 +375,39 @@ def main():
                     keys = [a["qp"] - b["qp"] for a, b in zip(fr, fr0) if b["idr"]]
                     want(abs(size) <= 0.01 and not any(keys) and held,
                          f"slack {name} {how}: {x}x the least cap, size {size:+.1%}, keys {keys} QP off")
+        fast = ["--keyint", "250", "--threads", "4", "--preset", "superfast"]
+        for noise, caps in ((8, ((200, 400), (300, 300))), (12, ((600, 600),))):
+            clip(pan, 107, 1, noise, 91, 40)
+            for kbps, kbit in caps:
+                _, _, held, buf = encode(cli, pan, out, fast, kbps, kbit)
+                want(held, f"onset {noise}, {kbps}/{kbit}: {buf}")
+
+        clip(pan, 100, 0, 24, 40, 1)
+        lull = ["--keyint", "250", "--threads", "4", "--preset", "veryfast", "--bframes", "2", "--crf", "16"]
+        free, capped = ([f["qp"] for f in encode(cli, pan, out, lull, r, z)[0] if f["type"] != "B"]
+                        for r, z in ((400000, 800000), (2700, 4050)))
+        want(capped == free, f"lull: anchors {[a - b for a, b in zip(capped, free)]} QP off")
+
+        comes_back(pan, 150, 40)
+        for kbps in (703, 777):
+            fr, _, held, buf = encode(cli, pan, out, ["--keyint", "250", "--threads", "8", "--preset", "superfast",
+                                                      "--crf", "18"], kbps, 2 * kbps)
+            q = [f["qp"] for f in fr if f["type"] != "B"]
+            want(max(q) <= 41 and held, f"return, {kbps}: anchors up to QP {max(q)}, {buf}")
+
+        if "--dev-knobs" in sys.argv:
+            for name, opts, moves in (("one encoder", ["--keyint", "250", "--threads", "4"], True),
+                                      ("parallel GOPs", ["--keyint", "45", "--threads", "8"], False)):
+                off, on = ([(f["qp"], f["bytes"]) for f in encode(
+                    cli, hard, out, opts, 1000, 2000, {"Y264_VBV_LAG": v})[0] if f["frame"] < 90]
+                    for v in "01")
+                want((off != on) == moves, f"overlap, {name}: {sum(a != b for a, b in zip(off, on))} "
+                                           "of 90 frames move")
+
+        encode(cli, pan, out, ["--keyint", "250", "--threads", "1", "--preset", "veryfast"], 600, 600)
+        with open(out, "rb") as f:
+            sps = next(hs.parse_sps(n["rbsp"]) for n in hs.split_nals(f.read()) if n["type"] == 7)
+        want(sps["max_num_ref_frames"] == 4, f"window: {sps['max_num_ref_frames']} references")
     print("capped_crf:", "FAIL" if bad else "PASS")
     return 1 if bad else 0
 

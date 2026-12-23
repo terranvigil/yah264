@@ -547,6 +547,10 @@ static double abr_scale_for(yah264_encoder_t *e, int type)
 /* capped CRF: an anchor planned this many QP under the last is measured. a
  * settled plan moves less than that */
 #define VBV_SEG_DROP 2.0
+/* A burst decided with frames in flight: the predictions' margin, and the most
+ * bits x qscale per complexity that content codes, whatever was predicted */
+#define VBV_LAG_RHI 4.0
+#define VBV_LAG_KMAX 2.0
 
 static double rc_tunable(const char *n, double def)
 {
@@ -1872,14 +1876,14 @@ void rcp_flush_all(yah264_encoder_t *e)
  * before its own entry is pushed and passes 0; the first-frame measured-size
  * bound runs after and passes 1, so both read the occupancy the frame is
  * removed FROM rather than one that already charges the frame against itself. */
-static double vbv_vfill(const yah264_encoder_t *e, int drop_tail, int meas)
+static double vbv_vfill(const yah264_encoder_t *e, int drop_tail, int meas, double rhi, double kmin)
 {
-    double rhi = VBV_RHI;
     double fill = e->vbv.fill;
     int n = e->rcp_n - drop_tail;
     for (int i = 0; i < n; i++) {
         const struct rcp_pend *p = &e->rcp[(e->rcp_head + i) % RCP_MAX];
-        double b = meas && p->filled ? p->bits + p->framing : rhi * p->vpred;
+        double b = meas && p->filled ? p->bits + p->framing
+                 : fmax(rhi * p->vpred, kmin * p->vcplx / pow(2.0, (p->fqp - 12) / 6.0));
         fill = rcbuf_step(&e->vbv, fill, b, NULL);
     }
     return fill;
@@ -1887,7 +1891,7 @@ static double vbv_vfill(const yah264_encoder_t *e, int drop_tail, int meas)
 
 double rcp_vbv_vfill(const yah264_encoder_t *e, int drop_tail)
 {
-    return vbv_vfill(e, drop_tail, 0);
+    return vbv_vfill(e, drop_tail, 0, VBV_RHI, 0.0);
 }
 
 /* the occupancy the measured-size bound reads: a pass 2 charges frames
@@ -1895,7 +1899,7 @@ double rcp_vbv_vfill(const yah264_encoder_t *e, int drop_tail)
  * to pop and at their predictions a B the buffer couldn't hold got past */
 double rcp_vbv_vfill_bound(const yah264_encoder_t *e, int drop_tail)
 {
-    return vbv_vfill(e, drop_tail, e->tp_pass >= 2);
+    return vbv_vfill(e, drop_tail, e->tp_pass >= 2, VBV_RHI, 0.0);
 }
 
 /* Capped VBR: plan the whole burst at the anchor (Y264_VBV_PLAN, default on).
@@ -2160,8 +2164,8 @@ static int tp_cbr(const yah264_encoder_t *e)
 }
 
 /* VBV clip against the virtual buffer. At an
- * anchor decide the pending set is empty (zero-lag) and this IS the serial
- * computation; only in-burst B decides see the conservative bound, and only in
+ * anchor decide the pending set is empty (zero-lag, unless rcp_vbv_lag_gate let
+ * two bursts overlap) and this IS the serial computation; only in-burst B decides see the conservative bound, and only in
  * pipelined (non-tight) bursts -- a tight burst's pending set is empty too
  * (pops at fill). */
 static void rcp_vbv_clip(yah264_encoder_t *e, double C, int type, int is_ref)
@@ -2174,7 +2178,7 @@ static void rcp_vbv_clip(yah264_encoder_t *e, double C, int type, int is_ref)
     /* a pass 2's corridor reads the frames already coded at their real size;
      * the fit test keeps the predictions' margin, whose reserve carries a
      * scene change */
-    e->tp_fill_gap = e->tp_pass >= 2 ? vbv_vfill(e, 0, 1) - fill : 0.0;
+    e->tp_fill_gap = e->tp_pass >= 2 ? vbv_vfill(e, 0, 1, VBV_RHI, 0.0) - fill : 0.0;
     /* The extrapolation guard the pipelined B decides already have, for the
  * anchor of a burst that is not tight: that anchor is coded where no
  * measured-size retry can reach it (the stair publishes its rows to the B
@@ -2245,7 +2249,10 @@ static void rcp_vbv_clip(yah264_encoder_t *e, double C, int type, int is_ref)
         if (pq > newqp) newqp = pq;
     }
     if (type != 2 && vbv_seg_on(e)) {
-        double q = vbv_seg_decide(e, type, is_ref, fill, e->qp + hold, frame_zone_qp(e) - e->qp);
+        /* frames still in flight count at what they're expected to take: at the
+         * fit test's margin they would raise content that fits its cap */
+        double q = vbv_seg_decide(e, type, is_ref, vbv_vfill(e, 0, 0, 1.0, 0.0), e->qp + hold,
+                                  frame_zone_qp(e) - e->qp);
         if (q > e->qp + hold)
             newqp = fmax(newqp, q);
     }
@@ -2279,12 +2286,12 @@ static void rcp_vbv_clip(yah264_encoder_t *e, double C, int type, int is_ref)
 }
 
 /* the burst gate's walk: the coming anchor and its B frames through the
- * buffer at r_hi times their predictions; 1 if any prefix underflows, or the
- * burst leaves less than need. plan is the anchor's QP where it's known, 0
- * otherwise */
-static int rcp_vbv_walk(const yah264_encoder_t *e, double rhi, double need, double plan)
+ * buffer at r_hi times their predictions, or at kmin bits x qscale per
+ * complexity when that's more; 1 if any prefix underflows, or the burst leaves
+ * less than need. plan is the anchor's QP where it's known, 0 otherwise */
+static int rcp_vbv_walk(const yah264_encoder_t *e, double rhi, double kmin, double need, double plan)
 {
-    double fill = e->vbv.fill;
+    double fill = vbv_vfill(e, 0, 0, rhi, kmin);
     double vs1 = rcp_vbv_scale_eff(e, 1);
     int tight = 0;
     /* The anchor at the current base QP (type-1 frame_qp offset is 0)... */
@@ -2310,7 +2317,7 @@ static int rcp_vbv_walk(const yah264_encoder_t *e, double rhi, double need, doub
     double mg = ext > rhi ? ext : rhi;
     if (e->pool && ext > 1.0)
         mg = ext * rhi;
-    fill -= mg * vs1 * e->rcp_arr_cvi / q;     /* removed, then refilled */
+    fill -= fmax(mg * vs1, kmin) * e->rcp_arr_cvi / q;     /* removed, then refilled */
     if (fill < 0) tight = 1;
     fill = rcbuf_refill(&e->vbv, fill);
     /* ...then the B's at the smallest cascade offset (+1) over the QPD
@@ -2324,7 +2331,7 @@ static int rcp_vbv_walk(const yah264_encoder_t *e, double rhi, double need, doub
     }
     double qb = pow(2.0, (bqp - 12) / 6.0);
     for (int i = 0; i < e->nbuf && !tight; i++) {
-        fill -= rhi * vs2 * e->rcp_bcvi[i] / qb;
+        fill -= fmax(rhi * vs2, kmin) * e->rcp_bcvi[i] / qb;
         if (fill < 0) tight = 1;
         fill = rcbuf_refill(&e->vbv, fill);
     }
@@ -2338,6 +2345,70 @@ int vbv_seg_last(const yah264_encoder_t *e)
 {
     return vbv_seg_on(e) && e->vbv_exit_n > 0
         && e->vbv_exit_n - e->vbv_ndec <= SEG_LAST * (e->fields ? 2 : 1);
+}
+
+/* The anchor codes against the previous anchor, across every B of its burst, so
+ * it costs at least what the costliest of them does against its neighbour; its
+ * own cost against the previous display frame can collapse where theirs does
+ * not (samsung, frame 33: 12k against 1.5M, 89 kbit predicted, 448 kbit coded
+ * into a 720 kbit buffer). */
+static void vbv_floor_anchor(yah264_encoder_t *e)
+{
+    for (int i = 0; i < e->nbuf; i++)
+        if (e->rcp_bcvi[i] > e->rcp_arr_cvi)
+            e->rcp_arr_cvi = e->rcp_bcvi[i];
+}
+
+/* 1 when the coming burst's complexity is VBV_CJUMP or more away from what the
+ * bits model was calibrated on */
+static int vbv_regime_jump(const yah264_encoder_t *e)
+{
+    double cj = VBV_CJUMP;
+    /* Content-jump guard: the scale is calibrated on the regime it has
+     * SEEN; a coming frame whose complexity jumps far past it (missed
+     * cut, fade-end flash) breaks the model by more than any fixed
+     * multiplier. Take the serial schedule for that burst. */
+    if (e->bm_rvbv.cplx[1] > 0 && e->rcp_arr_cvi > cj * e->bm_rvbv.cplx[1])
+        return 1;
+    if (e->bm_rvbv.have[2] && e->bm_rvbv.cplx[2] > 0)
+        for (int i = 0; i < e->nbuf; i++)
+            if (e->rcp_bcvi[i] > cj * e->bm_rvbv.cplx[2])
+                return 1;
+    /* ...and a COLLAPSE the same distance the other way. A complexity
+     * far below the calibrated regime is no safer: the anchor of samsung's
+     * burst at frame 33 read a complexity of 12k against 1.5M on its own
+     * B frames, predicted 89 kbit and coded 500 kbit into a 720 kbit
+     * buffer. Tight sends it down the serial schedule, where the
+     * measured-size bound catches what the prediction cannot. */
+    return e->bm_rvbv.cplx[1] > 0 && e->rcp_arr_cvi * cj < e->bm_rvbv.cplx[1];
+}
+
+/* decays 0.7 over four frames, however the bursts fall */
+static void vbv_bshock_decay(yah264_encoder_t *e)
+{
+    double dk = e->rcp_vbv_bshock * pow(0.7, (e->nbuf + 1) / 4.0);
+    e->rcp_vbv_bshock = dk > 1.0 ? dk : 1.0;
+}
+
+/* Capped CRF, at an anchor's arrival with the last burst in flight: 1 when the
+ * buffer holds the frames of both bursts at VBV_LAG_RHI times their predictions,
+ * or at the recent overshoot when that's more, and at VBV_LAG_KMAX. The burst is
+ * then decided on predictions. On 0 the caller drains everything and runs rcp_vbv_gate. */
+int rcp_vbv_lag_gate(yah264_encoder_t *e)
+{
+    rcp_commit_filled(e);
+    vbv_floor_anchor(e);
+    if (rcp_warm(e) || e->rcp_posti_left > 0 || rcp_vbv_scale_eff(e, 1) <= 0.0
+        || vbv_regime_jump(e))
+        return 0;
+    double plan = vbv_seg_next(e, vbv_vfill(e, 0, 0, 1.0, 0.0));
+    if (e->qp - plan >= VBV_SEG_DROP)
+        return 0;
+    if (rcp_vbv_walk(e, fmax(VBV_LAG_RHI, fmax(e->rcp_vbv_shock, e->rcp_vbv_bshock)), VBV_LAG_KMAX, 0.0, plan))
+        return 0;
+    vbv_bshock_decay(e);
+    e->rcp_vbv_tight = e->rcp_vbv_bstight = 0;
+    return 1;
 }
 
 /* Per-burst VBV fallback trigger, at anchor ARRIVAL on the API thread with
@@ -2354,15 +2425,7 @@ int vbv_seg_last(const yah264_encoder_t *e)
 void rcp_vbv_gate(yah264_encoder_t *e, int is_idr)
 {
     rcp_commit_filled(e);
-    /* The anchor codes against the previous anchor, across every B of its
- * burst, so it costs at least what the costliest of them does against its
- * neighbour; its own cost against the previous display frame can collapse
- * where theirs does not (samsung, frame 33: 12k against 1.5M, 89 kbit
- * predicted, 448 kbit coded into a 720 kbit buffer). Floor the anchor's VBV
- * complexity there before anything prices it. */
-    for (int i = 0; i < e->nbuf; i++)
-        if (e->rcp_bcvi[i] > e->rcp_arr_cvi)
-            e->rcp_arr_cvi = e->rcp_bcvi[i];
+    vbv_floor_anchor(e);
     int tight = 1;
     double vs1 = rcp_vbv_scale_eff(e, 1);
     double plan = vbv_seg_on(e) && !is_idr ? vbv_seg_next(e, e->vbv.fill) : 0.0;
@@ -2374,34 +2437,11 @@ void rcp_vbv_gate(yah264_encoder_t *e, int is_idr)
         double rhi = VBV_RHI;
         if (e->rcp_vbv_shock > rhi)
             rhi = e->rcp_vbv_shock;     /* recent overshoot widens the margin */
-        double cj = VBV_CJUMP;
-        tight = 0;
-        /* Content-jump guard: the scale is calibrated on the regime it has
- * SEEN; a coming frame whose complexity jumps far past it (missed
- * cut, fade-end flash) breaks the model by more than any fixed
- * multiplier. Take the serial schedule for that burst. */
-        if (e->bm_rvbv.cplx[1] > 0 && e->rcp_arr_cvi > cj * e->bm_rvbv.cplx[1])
-            tight = 1;
-        if (e->bm_rvbv.have[2] && e->bm_rvbv.cplx[2] > 0)
-            for (int i = 0; i < e->nbuf; i++)
-                if (e->rcp_bcvi[i] > cj * e->bm_rvbv.cplx[2])
-                    tight = 1;
-        /* ...and a COLLAPSE the same distance the other way. A complexity
- * far below the calibrated regime is no safer: the anchor of samsung's
- * burst at frame 33 read a complexity of 12k against 1.5M on its own
- * B frames, predicted 89 kbit and coded 500 kbit into a 720 kbit
- * buffer. Tight sends it down the serial schedule, where the
- * measured-size bound catches what the prediction cannot. */
-        if (e->bm_rvbv.cplx[1] > 0 && e->rcp_arr_cvi * cj < e->bm_rvbv.cplx[1])
-            tight = 1;
         /* capped CRF: the last bursts before a handoff are measured, and any
          * that could miss it */
-        if (vbv_seg_last(e))
-            tight = 1;
         double need = vbv_seg_on(e) && e->vbv_exit_n > 0
                     ? vbv_exit_need(e, (1 + e->nbuf) * (e->fields ? 2 : 1)) : 0.0;
-        if (rcp_vbv_walk(e, rhi, need, plan))
-            tight = 1;
+        tight = vbv_regime_jump(e) || vbv_seg_last(e) || rcp_vbv_walk(e, rhi, 0.0, need, plan);
     }
     /* Y264_VBV_POSTI (default 1; 0 = the output before 2026-10-12): under
  * capped VBR the anchor that follows an intra frame takes the serial
@@ -2487,14 +2527,12 @@ void rcp_vbv_gate(yah264_encoder_t *e, int is_idr)
     if (!tight && e->pool && e->crf_on && !e->abr_on && !is_idr && !rcp_warm(e)
         && rcp_vbv_scale_eff(e, 1) > 0.0) {
         double rhi = e->rcp_vbv_shock > VBV_RHI ? e->rcp_vbv_shock : VBV_RHI;
-        if (e->rcp_vbv_bshock > rhi && rcp_vbv_walk(e, e->rcp_vbv_bshock, 0.0, plan)) {
+        if (e->rcp_vbv_bshock > rhi && rcp_vbv_walk(e, e->rcp_vbv_bshock, 0.0, 0.0, plan)) {
             tight = 1;
             e->rcp_vbv_bstight = 1;
         }
     }
-    /* decays 0.7 over four frames, however the bursts fall */
-    double dk = e->rcp_vbv_bshock * pow(0.7, (e->nbuf + 1) / 4.0);
-    e->rcp_vbv_bshock = dk > 1.0 ? dk : 1.0;
+    vbv_bshock_decay(e);
     e->rcp_vbv_tight = tight;
 }
 
@@ -4211,6 +4249,7 @@ YAH264_EXPORT int yah264_encoder_vbv_handoff(yah264_encoder_t *e, int nframes)
 {
     if (!e || e->hw || !e->vbv_on || nframes <= 0) return -1;
     if (e->frame_count > 0 || e->vbv_ndec > 0) return -1;
+    e->vbv_lag = 0;     /* only coded frames can prove the level it leaves */
     /* a pass 2 decides per picture, two a frame under field coding */
     e->vbv_exit_n = (e->tp_pass >= 2 || vbv_seg_on(e)) && e->fields ? 2 * nframes : nframes;
     /* Half of the refill a frame leaves at the average rate (the target

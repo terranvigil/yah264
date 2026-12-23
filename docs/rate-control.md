@@ -152,6 +152,11 @@ The anchor after a key the buffer raised codes no finer than that key, and the
 limit then drops by one QP a frame. A frame much finer than the picture it
 predicts from codes that picture again.
 
+With one reference and up to 3 B frames, capped CRF keeps four pictures in the
+reference window, except with open GOPs or interlaced coding. With three, the reference B pushes the previous anchor out,
+and the B frame before it has to predict from the reference B before that. Four
+still fit level 4 at 1080p.
+
 `--crf-max` bounds how far the buffer may raise a frame's coded QP. The buffer
 is then allowed to under-run. That's the trade the flag asks for.
 
@@ -596,6 +601,25 @@ serial:
 - Under CBR and under `--nal-hrd` (pass 1 of a two-pass aside), every burst
   coded on a frame pool.
 - Every frame of a two-pass pass 2, which still decides as one thread does.
+
+The bursts in this list run one at a time. With up to 3 B frames and closed
+GOPs, capped CRF on a frame pool can start a burst while the one before it is still being coded
+(`rcp_vbv_lag_gate`). Nobody has measured the frames of either burst yet, up to
+eight of them, so the buffer must hold them all at whichever of these is
+highest:
+
+- 4 times their predictions.
+- The recent overshoot times their predictions.
+- The highest price we've measured for their complexity and QP
+  (`VBV_LAG_KMAX`). Noise that was quantized away can come back at many times
+  its prediction.
+
+Otherwise the encoder waits for the burst in flight, and the gate above decides
+on actual sizes. It also waits for an anchor planned 2 or more QP finer than the
+last one, because that anchor has to be measured. The prices above are read at
+the QP the anchor is planned at. An encoder that hands its buffer to another one
+(`yah264_encoder_vbv_handoff`) always waits, and so does the anchor a live rate
+or CRF change lands on.
 
 Within a pipelined burst, a B may not decide more than 6 QP below the QP regime
 its model was calibrated at. The VBV model runs on

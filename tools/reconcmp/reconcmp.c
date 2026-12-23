@@ -68,7 +68,9 @@ int main(int argc,char**argv)
     if(W<=0||H<=0){fprintf(stderr,"bad y4m header\n");return 1;}
 
     yah264_param_t pm; yah264_param_default(&pm);
-    yah264_param_apply_preset(&pm,"medium");
+    const char *preset=getenv("RECONCMP_PRESET");
+    if(yah264_param_apply_preset(&pm,preset&&*preset?preset:"medium")){
+        fprintf(stderr,"bad RECONCMP_PRESET\n"); return 1; }
     pm.width=W; pm.height=H; pm.csp=YAH264_CSP_I420;
     pm.timebase.fps_num=30; pm.timebase.fps_den=1;
     pm.rc.method=YAH264_RC_ABR; pm.rc.bitrate=bitrate;
@@ -77,6 +79,9 @@ int main(int argc,char**argv)
      * path at all and every stair defect is invisible to it. */
     { const char *cq=getenv("RECONCMP_CRF");
       if(cq&&*cq){ pm.rc.method=YAH264_RC_CRF; pm.rc.rf=atof(cq); } }
+    { const char *v=getenv("RECONCMP_VBV");     /* <maxrate>:<bufsize>, kbit */
+      if(v&&*v&&sscanf(v,"%d:%d",&pm.rc.vbv_maxrate,&pm.rc.vbv_bufsize)!=2){
+          fprintf(stderr,"bad RECONCMP_VBV\n"); return 1; } }
     pm.bframes=3; pm.threads=threads;
     /* RECONCMP_DIRECT=temporal: arm the B direct mode from the environment, so
      * the threaded recon gate can reach a path the CLI-only flag otherwise hides. */

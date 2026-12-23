@@ -88,6 +88,8 @@ void ctl_note_emit(yah264_encoder_t *e, int disp);
 void ctl_flush_end(yah264_encoder_t *e);
 /* the decide hook: apply RATE/CRF events due at e->cur_disp */
 void ctl_rc_land_slow(yah264_encoder_t *e);
+/* a rate or CRF change is queued for frame `at` or one before it */
+int ctl_rc_due(yah264_encoder_t *e, int64_t at);
 /* the status snapshot, at the end of a rate decision */
 void ctl_rc_snapshot(yah264_encoder_t *e);
 

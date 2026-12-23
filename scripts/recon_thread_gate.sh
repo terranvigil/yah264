@@ -16,6 +16,7 @@
 #   scripts/recon_thread_gate.sh                      # default matrix
 #   CLIPS='bus_cif' THREADS='1 12' scripts/recon_thread_gate.sh
 #   Y264_RCP_LAG=1 scripts/recon_thread_gate.sh       # arm a suspect
+#   RECONCMP_PRESET=veryfast RECONCMP_CRF=21 RECONCMP_VBV=1000:2000 scripts/recon_thread_gate.sh   # capped CRF
 set -uo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${RECONCMP:-$root/build/tools/reconcmp/reconcmp}"
