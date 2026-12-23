@@ -304,19 +304,19 @@ tier alone. The Xeon is an m7i, with the same chip as a c7i.
 
 | machine | tier | wall time against x264 |
 |---|---|--:|
-| AMD EPYC 9R14 | AVX2 | 0.75 |
-| AMD EPYC 9R14 | AVX-512 | 0.74 |
-| Intel Xeon 8488C | AVX2 | 0.79 |
-| Intel Xeon 8488C | AVX-512 | 0.77 |
-| AWS Graviton4 | NEON | 0.61 |
+| AMD EPYC 9R14 | AVX2 | 0.73 |
+| AMD EPYC 9R14 | AVX-512 | 0.72 |
+| Intel Xeon 8488C | AVX2 | 0.74 |
+| Intel Xeon 8488C | AVX-512 | 0.74 |
+| AWS Graviton4 | NEON | 0.60 |
 
-yah264 retires 3% to 11% fewer instructions on x86-64 than on arm64. At
-one thread its time on the EPYC is 0.97 of Graviton4's with AVX-512 and
-0.99 with only AVX2. One Xeon core, running two threads on 2 vCPUs, takes
-0.86 of the time one Graviton4 vCPU does. The ratio is worse on x86 for two reasons. x264 has x86-only assembly for entropy cost, trellis and
-motion search, which run as C in its arm64 build. And Neoverse-V2 runs
-yah264 at 3.1 to 3.2 instructions per cycle, against 2.1 to 2.5 on the two x86
-chips.
+yah264 retires 3% to 11% fewer instructions on x86-64 than on arm64. At one
+thread its time on the EPYC is 0.97 of Graviton4's with AVX-512 and 0.98 with
+only AVX2. One Xeon core, running two threads on 2 vCPUs, takes 0.83 of the
+time one Graviton4 vCPU does. The ratio is worse on x86 for two reasons. x264
+has x86-only assembly for entropy cost, trellis and motion search, which run as
+C in its arm64 build. And Neoverse-V2 runs yah264 at 3.1 to 3.2 instructions
+per cycle, against 2.1 to 2.5 on the two x86 chips.
 
 ## What didn't work
 

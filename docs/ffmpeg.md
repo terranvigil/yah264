@@ -22,8 +22,11 @@ preset, maps the options below and opens the encoder.
 | `-b:v` | ABR, kbit/s | any positive bitrate selects ABR |
 | `-maxrate`, `-bufsize` | VBV max rate and buffer | |
 | `-g` | keyint | left to the preset when unset |
+| `-keyint_min` | minimum keyframe interval | auto (`keyint/10`) when unset; ffmpeg's own default of 25 isn't passed on. yah264 clamps it to `[1, keyint/2+1]`, so `-g N -keyint_min N` alone doesn't fix the interval |
+| `-sc_threshold` | scenecut | 0 turns scene cut keyframes off, a positive value is the strength, and unset or -1 keeps the preset's. `-g N -sc_threshold 0` puts a keyframe exactly every N frames |
+| `-profile:v` | forced `profile_idc` | `baseline`, `main`, `high`, `high10`, `high422` or `high444`. The preset's tools are narrowed to fit, as with the CLI's `--profile`. An explicit `-bf` that doesn't fit is refused at open, with the reason |
 | `-bf` | B-frame count | left to the preset when unset |
-| `-refs` | reference count | only when explicitly set (see below). At medium on a picture 3840 or more on its longer side, `-refs 3` becomes 2, because the wrapper doesn't mark it as explicit |
+| `-refs` | reference count | only when explicitly set (see below) |
 | `-threads` | thread budget | 0 passes through as "encoder decides" |
 | sample aspect ratio | SAR | |
 | frame rate, or the inverse time base | timebase | |
@@ -34,6 +37,9 @@ preset, maps the options below and opens the encoder.
 
 The wrapper has no `-tune`, no free-form parameter string and no way to ask
 for the alternative transfer SEI yet.
+
+Forced keyframes (`-force_key_frames`, or `pict_type` I on a frame) are
+ignored without a warning. Keyframes come only from `-g` and scene cuts.
 
 ffmpeg takes primaries and transfer from the input frames, and Y4M can't
 carry them, so tag an untagged input on the frames:
@@ -118,7 +124,7 @@ moved field means wrong settings.
 | from ABI 3 on, the parameter struct records its own size and open refuses a mismatch | a wrapper one field behind the library compiled, loaded and encoded garbage settings with no error |
 | soname = ABI version | an ffmpeg built against an older ABI can't load a newer install at all |
 | depth in pkg-config Cflags, and `yah264_bit_depth()` checked at init | a consumer compiled for the wrong depth links fine and reads every plane at the wrong stride |
-| `-refs` applied only when explicitly set | ffmpeg's default of 1 looks like a real value. Treating it as a choice ran every encode at one reference. In exchange, an explicit `-refs 1` reads as unset, and at medium with a longer side of 3840 or more an explicit `-refs 3` becomes 2 |
+| `-refs` applied only when explicitly set | ffmpeg's default of 1 looks like a real value. Treating it as a choice ran every encode at one reference. In exchange, an explicit `-refs 1` reads as unset |
 | extradata holds SPS and PPS only | MP4 and Matroska rebuild extradata as a decoder configuration record with no room for SEI. Mastering display and light level SEI written there never reached the file |
 | HDR10 metadata read from the codec context at init, not from frames | the encoder takes it at open, before the first frame. Side data that only appears on a later frame can't reach the stream |
 | threads passed through unchanged | core counting and clamping are the encoder's policy |

@@ -44,24 +44,23 @@ NOTE: Most of the work was on arm64, because an Apple M5 is my development machi
 
 On 52 rate ladders over real titles, yah264 uses a median 10% fewer bits than x264 for the same VMAF v1 score. See the [results page](https://terranvigil.github.io/yah264/results.html) for every cell.
 
-The table shows how many times faster yah264 is than x264 on three rented 32-vCPU cloud machines. It's a geometric mean over five clips from 1080p to 4K at the same file size. The all-core goals run on 16 vCPUs fixed with `taskset`. The y4m feeder gets the rest.
+The table shows how many times faster yah264 is than x264 on three rented 32-vCPU cloud machines. It's a geometric mean over five clips from 1080p to 4K at the same file size. The all-core goals run on 16 vCPUs fixed with `taskset`. The plain C rows come from an earlier run.
 
 | goal | AMD EPYC 9R14 (AVX-512) | Intel Xeon 8488C (AVX-512) | AWS Graviton4 (NEON) |
 |---|--:|--:|--:|
-| 3: as shipped, SIMD on 16 vCPUs | 1.28x | 1.29x | 1.86x |
+| 3: as shipped, SIMD on 16 vCPUs | 1.49x | 1.47x | 2.14x |
 | 1: plain C on one thread | 1.67x | 1.63x | 1.75x |
 | 2: plain C on 16 vCPUs | 1.79x | 1.69x | 2.09x |
-| as shipped, whole machine, auto threads | 0.97x | 1.03x | 1.54x |
+| as shipped, whole machine, auto threads | 1.12x | 1.23x | 1.84x |
 
-yah264 also wins at 1, 2, 4 and 8 vCPUs on all three machines, on every clip, with AVX-512 or only AVX2. The Xeon ran on an m7i, which has the same chip as a c7i, because no c7i spot capacity was free. The ratio to x264 is better on Graviton4 for two reasons. x264's x86 build has hand-written assembly for parts that run as C on arm64. And Graviton4 runs yah264 at more instructions per cycle than the x86 chips do. At one thread, yah264 on the EPYC takes 0.97 of its time on Graviton4. Judged per physical core, the Xeon takes 0.85 to 0.95 of Graviton4's time from 1 to 8 cores.
+yah264 also wins at 1, 2, 4 and 8 vCPUs on all three machines, on every clip, with AVX-512 or only AVX2. The Xeon ran on an m7i, which has the same chip as a c7i, because no c7i spot capacity was free. The ratio to x264 is better on Graviton4 for two reasons. x264's x86 build has hand-written assembly for parts that run as C on arm64. And Graviton4 runs yah264 at more instructions per cycle than the x86 chips do. At one thread, yah264 on the EPYC takes 0.97 of its time on Graviton4. Judged per physical core, the Xeon takes 0.82 to 0.91 of Graviton4's time from 1 to 8 cores.
 
-x86 doesn't match Graviton4 yet in three places:
+x86 doesn't match Graviton4 yet in two places:
 
-- At 8 and 16 vCPUs, yah264 on the EPYC takes 10% and 22% longer than on Graviton4. At 16 vCPUs its threads span two L3 caches.
-- With only the AVX2 tier, the EPYC matches Graviton4 at 1 and 2 vCPUs and trails it from 4 vCPUs up, by 24% at 16.
-- On the whole machine, auto runs up to 24 threads while x264 runs up to 48. x264 still wins on the EPYC by 3%. yah264 wins on the Xeon and Graviton4. Against Graviton4's whole machine, the EPYC takes 1.28 of its time and the Xeon, with 16 cores against 32, takes 1.56.
+- At 8 and 16 vCPUs, yah264 on the EPYC takes 8% and 23% longer than on Graviton4 on the six-second clips. On two full two-minute clips it takes 5% and 9% longer.
+- On the whole machine, the EPYC takes 1.35 times as long as Graviton4. The Xeon takes 1.55 times as long, with 16 cores against 32. yah264 runs up to 24 threads there and x264 up to 48, and yah264 still finishes first on average on all three.
 
-The plan is to keep cross-cache reads local and add AVX-512 kernels, starting with motion compensation. The [threading notes](docs/threading.md) cover the causes.
+The plan is to cut the time threads wait at 8 and 16 vCPUs and to keep cross-cache reads local. The [threading notes](docs/threading.md) cover the causes.
 
 ## Verify
 
@@ -87,7 +86,7 @@ A full search encodes each shot several ways in parallel, keeps the best and joi
 
 ## Up next
 
-Next are the EPYC rows that still trail Graviton4: 8 and 16 vCPUs, the AVX2 tier and the whole machine ([threading notes](docs/threading.md)). Then come the convex-hull stages in [the plan](docs/plan.md) and [shot-based encoding](docs/shot-based.md).
+Next are the EPYC rows that still trail Graviton4: 8 and 16 vCPUs and the whole machine ([threading notes](docs/threading.md)). Then come the convex-hull stages in [the plan](docs/plan.md) and [shot-based encoding](docs/shot-based.md).
 
 ## Documentation
 
