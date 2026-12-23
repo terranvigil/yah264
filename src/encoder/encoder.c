@@ -17080,7 +17080,10 @@ static int yah264_encoder_encode_inner(yah264_encoder_t *e, yah264_nal_t **nal, 
         if (off == 0 && flush_buffered_p(e, &off) < 0)
             return -1;
         g_ew_site = 7;
-        w2_flush(e, &off);              /* end of stream: nothing left to hide behind */
+        /* only when nothing else is left: sooner, and the next anchor's decide
+         * would see one frame's bits more than it does mid-stream */
+        if (off == 0)
+            w2_flush(e, &off);
         /* Commit the tail's RC actuals only on the TERMINAL flush call (this
  * call emitted nothing => every NAL, and therefore every fill, has
  * landed on every path). Flushing on the earlier calls would pop
