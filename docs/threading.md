@@ -362,8 +362,8 @@ auto output: auto runs up to 24 threads but sizes the lag for 16.
 ### Cloud machines
 
 The parity rows run both encoders on vCPUs fixed with `taskset`, whole cores
-first. The y4m feeder shares those vCPUs. A last row runs auto threads on the
-whole 32-vCPU machine. In the first table each figure is yah264's wall
+first. A last row runs auto threads on the whole 32-vCPU machine. In the first
+table the y4m feeder shares the encoder's vCPUs, and each figure is yah264's wall
 time over x264's at the same file size, as a geometric mean over five clips
 from 1080p to 4K, so under 1.00 means yah264 finished first. The two files
 differ by less than 2% in size. The AVX2 columns are a build without the
@@ -377,26 +377,27 @@ because no c7i spot capacity was free.
 
 At 2 to 16 vCPUs, x264 runs its default of 1.5 threads per vCPU. It's slower
 with one thread per vCPU, so giving both encoders the same count flatters
-yah264. On 16 vCPUs, as medians over short clips of each size, with one 4K clip
-on the Xeon:
+yah264. The feeder has its own vCPUs in these rows. On 16 vCPUs, as medians
+over short clips of each size:
 
 | 16 vCPUs, by size | EPYC 9R14, AVX-512 | EPYC 9R14, AVX2 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 | Graviton4 |
 |---|--:|--:|--:|--:|--:|
-| CIF | 0.71 | 0.73 | 0.74 | 0.71 | 0.57 |
-| 720p | 0.88 | 0.89 | 0.88 | 0.85 | 0.68 |
-| 1080p | 0.83 | 0.84 | 0.85 | 0.81 | 0.64 |
-| 4K | 0.80 | 0.79 | 0.88 | 0.87 | 0.61 |
+| CIF | 0.69 | 0.69 | 0.70 | 0.71 | 0.55 |
+| 720p | 0.84 | 0.85 | 0.87 | 0.85 | 0.65 |
+| 1080p | 0.79 | 0.78 | 0.85 | 0.82 | 0.60 |
+| 4K | 0.72 | 0.71 | 0.80 | 0.81 | 0.56 |
 
-With only SSE4.2, the 1080p figure is 0.88 on the EPYC and 0.85 on the Xeon.
-At 2 to 8 vCPUs, as medians over four clips:
+With only SSE4.2, the 1080p figure is 0.83 on the EPYC and 0.84 on the Xeon.
+At 2 to 8 vCPUs, with AVX-512 on x86, as medians over four clips:
 
 | vCPUs | EPYC 9R14 | Xeon 8488C | Graviton4 |
 |---|--:|--:|--:|
 | 2 | 0.76 | 0.79 | 0.61 |
-| 4 | 0.75 | 0.79 | 0.60 |
-| 8 | 0.77 | 0.83 | 0.60 |
+| 4 | 0.75 | 0.80 | 0.60 |
+| 8 | 0.77 | 0.82 | 0.60 |
 
-yah264 wins on every clip at 1 to 8 vCPUs, and at every size on 16. The ratio is worse on x86 for the two reasons the
+yah264 wins on every clip at 1 to 16 vCPUs. The ratio is worse on x86 for the two
+reasons the
 [SIMD notes](simd.md) give: x264's x86-only assembly, and yah264's higher
 instructions per cycle on Neoverse-V2. Because each tier ran on its own
 host, the gap between the AVX2 and AVX-512 columns isn't the tier's cost

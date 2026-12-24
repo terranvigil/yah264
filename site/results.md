@@ -133,7 +133,7 @@ figure yet, because x264 had fewer threads than its default in that run. See
 |---|--:|--:|--:|--:|
 | goal 1, C, one thread | 0.46-0.73 | 0.60 | 0.61 | 0.57 |
 | goal 2, C, all cores | 0.48-0.73 | not measured | not measured | not measured |
-| goal 3, SIMD, all cores | 0.52-0.78 | 0.83 | 0.85 | 0.64 |
+| goal 3, SIMD, all cores | 0.52-0.78 | 0.79 | 0.85 | 0.60 |
 
 The same machines with SIMD on, at one vCPU and with auto threads on the whole
 machine, over the same five clips. The AVX2 columns are a build without the AVX-512 tier.
@@ -146,24 +146,25 @@ spot capacity was free.
 | whole machine, auto | 0.89 | 0.90 | 0.81 | 0.81 | 0.54 |
 
 On 16 vCPUs, x264 starts 24 threads by default. These are medians over short
-clips of each size, and the Xeon's 4K figures come from one clip:
+clips of each size:
 
 | 16 vCPUs, by size | AMD EPYC 9R14, AVX-512 | AMD EPYC 9R14, AVX2 | Intel Xeon 8488C, AVX-512 | Intel Xeon 8488C, AVX2 | AWS Graviton4 |
 |---|--:|--:|--:|--:|--:|
-| CIF | 0.71 | 0.73 | 0.74 | 0.71 | 0.57 |
-| 720p | 0.88 | 0.89 | 0.88 | 0.85 | 0.68 |
-| 1080p | 0.83 | 0.84 | 0.85 | 0.81 | 0.64 |
-| 4K | 0.80 | 0.79 | 0.88 | 0.87 | 0.61 |
+| CIF | 0.69 | 0.69 | 0.70 | 0.71 | 0.55 |
+| 720p | 0.84 | 0.85 | 0.87 | 0.85 | 0.65 |
+| 1080p | 0.79 | 0.78 | 0.85 | 0.82 | 0.60 |
+| 4K | 0.72 | 0.71 | 0.80 | 0.81 | 0.56 |
 
-At 2 to 8 vCPUs, also with x264 at its default, these are medians over four clips:
+At 2 to 8 vCPUs, also with x264 at its default and with AVX-512 on x86, these are
+medians over four clips:
 
 | vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
 |---|--:|--:|--:|
 | 2 | 0.76 | 0.79 | 0.61 |
-| 4 | 0.75 | 0.79 | 0.60 |
-| 8 | 0.77 | 0.83 | 0.60 |
+| 4 | 0.75 | 0.80 | 0.60 |
+| 8 | 0.77 | 0.82 | 0.60 |
 
-yah264 wins on every clip at 1 to 8 vCPUs, and at every size on 16. At one thread
+yah264 wins on every clip at 1 to 16 vCPUs. At one thread
 its bitstream is the same on all three machines. The ratio is worse on x86 because x264's x86
 build has hand-written assembly for entropy cost, trellis and motion search,
 which run as C in its arm64 build. Neoverse-V2 also runs yah264 at more
@@ -359,8 +360,8 @@ The `rows` leg of `scripts/cloud/campaign.sh` reproduces the one-thread and
 whole-machine cloud rows. At 2 to 16 vCPUs it gives both encoders the same
 explicit thread count, which is fewer than x264 uses by default, so it flatters
 yah264 there. Only the whole-machine row runs auto. The tables add `1` to `ROWS` and set
-`CLIPS` to the five clips. In the SIMD rows the y4m feeder shares the encoder's
-vCPUs, while the script gives it the other ones.
+`CLIPS` to the five clips. In the one-vCPU and whole-machine SIMD rows the y4m
+feeder shares the encoder's vCPUs, while the script gives it the other ones.
 
 x264's configure always adds `-fno-tree-vectorize`, which denies its C the
 auto-vectorization ours gets. For the pure C rows we build x264 with
