@@ -21,7 +21,7 @@ yah264 is faster than x264 in every group of the test corpus, CIF to 4K. Median 
 |---|--:|--:|
 | plain C, one thread | 1.37x to 2.17x | 1.75x |
 | plain C, all cores | 1.37x to 2.08x | 2.27x |
-| SIMD-optimized, all cores (yah264 NEON vs x264's assembly) | 1.28x to 1.92x | 2.14x |
+| SIMD-optimized, all cores (yah264 NEON vs x264's assembly) | 1.28x to 1.92x | 1.68x |
 
 Mac ranges run from the slowest group's median to the fastest's.
 

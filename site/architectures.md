@@ -83,7 +83,8 @@ hence matching instruction counts:
 The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
 In the parity rows at the same file size, yah264 beats x264 at 1 to 16 vCPUs on
-the AMD, Intel and Graviton4 machines, with AVX-512 or only AVX2. With auto
+the AMD, Intel and Graviton4 machines. At 1 and 16 vCPUs it also wins with only
+AVX2, which wasn't measured at 2 to 8. With auto
 threads on the whole 32-vCPU machine it wins on average on all three, as the
 [results page](results.md#by-processor) shows. Against Graviton4's own wall
 time, AMD matches it at 1 to 4 vCPUs and trails at 8 and 16. Judged per
