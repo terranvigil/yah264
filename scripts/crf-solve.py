@@ -271,6 +271,7 @@ def main():
     ap.add_argument("--x264-crf", type=float,
                     help="target the rate x264 achieves at this CRF")
     ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--x264-threads", type=int, help="threads for x264 alone (default: --threads)")
     ap.add_argument("--preset", default="medium")
     # The caller passes the SAME arg strings it will hand perf-comp.sh. Not a
     # convenience: a solve run under different flags than the measurement lands
@@ -335,6 +336,8 @@ def main():
     pin_target, pin_state = target, "none"
     # only when set, so other callers' pins still match
     xc = [] if args.x264_crf is None else [args.x264_crf]
+    if args.x264_threads is not None:
+        xc.append(f"x264-threads={args.x264_threads}")
     if os.environ.get("Y264_CRF_PIN", "1") == "1":
         ph = hashlib.md5()
         ph.update("|".join(str(x) for x in [
@@ -385,7 +388,7 @@ def main():
               f"--threads {{threads}} -o {{out}} {{src}}")
 
     encs = [Encoder("yah264", yah264, n_tmpl, args.threads),
-            Encoder("x264", x264, x_tmpl, args.threads)]
+            Encoder("x264", x264, x_tmpl, args.threads if args.x264_threads is None else args.x264_threads)]
     res = {}
     if args.x264_crf is not None:
         out = encs[1].encode(ref, args.x264_crf, work, "anchor")
