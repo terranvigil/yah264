@@ -1413,8 +1413,9 @@ along GOP boundaries:
 
 ### Memory: the parallel path streams through a bounded window
 
-The parallel path reads the input on its own thread, and a GOP worker frees
-each input frame once its encoder has taken it. How much the input store holds
+The parallel path reads the input on its own thread. A GOP worker releases
+each input frame once its encoder has taken it, and the reader uses its memory
+again. How much the input store holds
 depends on whether the input can seek.
 
 From a file, the frame count and GOP table are known up front and every frame
@@ -1548,7 +1549,9 @@ y264: encode a segment with --frames, split the input, or raise Y264_MAX_INPUT_M
 The guard computes from the real geometry: a raw 8-bit frame is `w*h*1.5` bytes
 at 4:2:0, `w*h*2` at 4:2:2 and `w*h*3` at 4:4:4. On top of the window sits a
 fixed per-worker cost that doesn't scale with it, around 330 MiB for one 1080p
-worker and another 50 for a second.
+worker and another 50 for a second. Input frames come in blocks of up to 32 MB,
+or one frame if that is larger. A block stays in memory until all its frames are
+released.
 
 ### The saved pre-scan: `--scan-out` and `--scan-in`
 

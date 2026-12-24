@@ -6,6 +6,7 @@
 #include "yah264.h"
 #include "common/env.h"
 #include "common/cpu.h"
+#include "common/hugemem.h"
 #include "hw/vt_map.h"
 #include "ctl_log.h"
 #include <stdio.h>
@@ -1914,7 +1915,14 @@ static void recon_dump_cb(void *ud, const yah264_picture_t *rec, int disp, int d
  * config AND thread count always give the same output -- anything else would
  * be a race. */
 
-typedef struct { uint8_t *y, *u, *v; } frame_t;
+typedef struct fs_block {               /* frames follow, from byte 64 */
+    struct fs_block *next;
+    int live;
+    size_t n_fresh; uint8_t *fresh;     /* frames never used */
+    void *spare;                        /* retired frames, each pointing to the next */
+} fs_block_t;
+_Static_assert(sizeof(fs_block_t) <= 64, "frames start at byte 64");
+typedef struct { uint8_t *y, *u, *v; fs_block_t *blk; } frame_t;
 
 /* --- the streaming frame window ------------------------------------------
  *
@@ -1928,13 +1936,19 @@ typedef struct { uint8_t *y, *u, *v; } frame_t;
  *
  * Slots live in fixed segments, never in one realloc'd array: the reader grows
  * the store while workers index it, and a realloc would move the array out from
- * under a worker mid-GOP. A segment is 512 slots (12 KiB of pointers), and the
+ * under a worker mid-GOP. A segment is 512 slots (16 KiB of pointers), and the
  * segment table is allocated once -- 33.5M frames, 387 hours at 24 fps. The
- * pixel buffers inside a segment are freed on retire; the segments themselves
- * are not, because at 12 KiB each even a two-hour title's worth is 4 MB. */
+ * pixel buffers live in blocks, reused or freed as frames retire; the segments
+ * are kept, because at 16 KiB each even a two-hour title's worth is 6 MB. */
 #define FS_SEG_SH  9
 #define FS_SEG_N   (1 << FS_SEG_SH)
 #define FS_SEG_MAX 65536
+/* frames are carved from blocks of about this size */
+#ifdef Y264_HUGE_ASAN
+#define FS_BLOCK   ((size_t)0)          /* one frame each, freed at once, so a late read is reported */
+#else
+#define FS_BLOCK   ((size_t)32 << 20)
+#endif
 
 typedef struct {
     const yah264_param_t *param;
@@ -2004,6 +2018,8 @@ typedef struct {
  * the GOP table has stopped growing, which is true from the start whenever
  * the frame count was known up front. */
     frame_t **seg;
+    fs_block_t *blocks;             /* the memory all frames live in, oldest first */
+    size_t n_blocks, block_frames;
     int n_read, live, window;
     /* Workers currently blocked on a frame the reader has not published. The
  * reader ignores the window while this is non-zero, which is what makes the
@@ -2104,18 +2120,73 @@ static frame_t *fs_slot(gop_job_t *j, int i)
     return j->seg[s] ? &j->seg[s][i & (FS_SEG_N - 1)] : NULL;
 }
 
-/* Retire [start, end): the frames of a GOP whose worker has published. Under
- * the lock, so the count the reader blocks on moves with the free. */
-static void fs_retire(gop_job_t *j, int start, int end)
+/* free empty blocks, but keep room for the window while frames are still read */
+static void fs_trim(gop_job_t *j)
 {
-    for (int i = start; i < end; i++) {
-        /* the seek reader leaves holes, so a segment may never have been touched */
-        if (!j->seg[i >> FS_SEG_SH]) continue;
-        frame_t *f = &j->seg[i >> FS_SEG_SH][i & (FS_SEG_N - 1)];
-        free(f->y); free(f->u); free(f->v);
-        f->y = f->u = f->v = NULL;
-        j->live--;
+    for (fs_block_t **p = &j->blocks, *b; (b = *p); ) {
+        if (b->live || (FS_BLOCK && !j->eof && (j->n_blocks - 1) * j->block_frames < (size_t)j->window)) {
+            p = &b->next;
+            continue;
+        }
+        *p = b->next;
+        j->n_blocks--;
+        y264_huge_free(b);
     }
+}
+
+/* Retire a frame its worker has encoded. Under the lock, so the count the
+ * reader blocks on moves with the free. */
+static void fs_retire(gop_job_t *j, int i)
+{
+    frame_t *f = &j->seg[i >> FS_SEG_SH][i & (FS_SEG_N - 1)];
+    if (FS_BLOCK) {
+        *(void **)(void *)f->y = f->blk->spare;
+        f->blk->spare = f->y;
+    }
+    if (!--f->blk->live) fs_trim(j);
+    f->y = f->u = f->v = NULL;
+    j->live--;
+}
+
+/* from the oldest block with room, so newer ones empty; every call has the same sizes */
+static int frame_new(gop_job_t *j, frame_t *f, size_t ys, size_t cs)
+{
+    size_t sz = y264_huge_part(ys) + 2 * y264_huge_part(cs);
+    uint8_t *m;
+    pthread_mutex_lock(&j->lock);
+    fs_block_t **p = &j->blocks, *b;
+    while ((b = *p) && !b->spare && !b->n_fresh) p = &b->next;
+    if (!b) {
+        size_t n = FS_BLOCK > sz + 64 ? (FS_BLOCK - 64) / sz : 1;
+        b = y264_huge_malloc(64 + n * sz);
+        if (!b) { pthread_mutex_unlock(&j->lock); return -1; }
+        *b = (fs_block_t){ .n_fresh = n, .fresh = (uint8_t *)b + 64 };
+        *p = b;
+        j->n_blocks++;
+        j->block_frames = n;
+    }
+    if (b->spare) {
+        m = b->spare;
+        b->spare = *(void **)b->spare;
+    } else {
+        m = b->fresh;
+        b->fresh += sz;
+        b->n_fresh--;
+    }
+    b->live++;
+    pthread_mutex_unlock(&j->lock);
+    f->blk = b;
+    f->y = y264_huge_carve(&m, ys);
+    f->u = y264_huge_carve(&m, cs);
+    f->v = y264_huge_carve(&m, cs);
+    return 0;
+}
+
+static void fs_free(gop_job_t *j)
+{
+    for (fs_block_t *b; (b = j->blocks); ) { j->blocks = b->next; y264_huge_free(b); }
+    for (int s = 0; s < FS_SEG_MAX; s++) free(j->seg[s]);
+    free(j->seg);
 }
 
 /* Frame i has been read and not yet taken. Under the lock. */
@@ -2534,7 +2605,7 @@ static void *gop_worker(void *arg)
                 buf_append(&buf, &sz, &cap, nal[i].payload, nal[i].size);
 
         for (int i = start; i < end; i++) {
-            /* Wait for this frame, then free it as soon as the encoder has
+            /* Wait for this frame, then retire it as soon as the encoder has
  * taken it. yah264_encoder_encode pads the picture into the
  * lookahead ring slot (or into e->plane with the window off) before
  * it returns, so the frame is dead on return -- the same ownership
@@ -2594,7 +2665,7 @@ static void *gop_worker(void *arg)
             }
 
             pthread_mutex_lock(&j->lock);
-            fs_retire(j, i, i + 1);
+            fs_retire(j, i);
             if (j->gop_cons) j->gop_cons[g] = i + 1;
             pthread_cond_broadcast(&j->cv_space);
             pthread_mutex_unlock(&j->lock);
@@ -2735,18 +2806,15 @@ static void *y4m_reader(void *arg)
                      reader_fail(j); return NULL; }
 
         frame_t f;
-        f.y = malloc(r->ys * (size_t)g_enc_sample_sz);
-        f.u = malloc(r->cs * (size_t)g_enc_sample_sz);
-        f.v = malloc(r->cs * (size_t)g_enc_sample_sz);
-        if (!f.y || !f.u || !f.v) {
+        if (frame_new(j, &f, r->ys * (size_t)g_enc_sample_sz, r->cs * (size_t)g_enc_sample_sz) != 0) {
             fprintf(stderr, "y264: out of memory at frame %ld\n", n + g_seek_frames);
-            free(f.y); free(f.u); free(f.v); reader_fail(j); return NULL;
+            reader_fail(j); return NULL;
         }
         unsigned bad = 0;
         int rp = read_planes3(r->in, f.y, f.u, f.v, r->ys, r->cs, &bad);
         if (rp != RP_OK) {
             read_fail_report(rp, bad, n);
-            free(f.y); free(f.u); free(f.v); reader_fail(j); return NULL;
+            reader_fail(j); return NULL;
         }
 
         pthread_mutex_lock(&j->lock);
@@ -2772,10 +2840,12 @@ static void *y4m_reader(void *arg)
             reader_fail(j); return NULL;
         }
     }
-    if (g_gop_trace)
-        fprintf(stderr, "gop-trace eof t %.3f frames %d\n", gop_trace_now(), n);
     pthread_mutex_lock(&j->lock);
+    if (g_gop_trace)
+        fprintf(stderr, "gop-trace eof t %.3f frames %d held %zu\n", gop_trace_now(), n,
+                j->n_blocks * j->block_frames);
     j->eof = 1;
+    fs_trim(j);
     if (!j->gops_final) {
         if (n > (j->n_gops ? j->gop_start[j->n_gops] : 0)) gop_push(j, n);
         j->gops_final = 1;
@@ -2892,18 +2962,15 @@ static void *y4m_reader_seek(void *arg)
             }
         }
         frame_t f;
-        f.y = malloc(r->ys * (size_t)g_enc_sample_sz);
-        f.u = malloc(r->cs * (size_t)g_enc_sample_sz);
-        f.v = malloc(r->cs * (size_t)g_enc_sample_sz);
-        if (!f.y || !f.u || !f.v) {
+        if (frame_new(j, &f, r->ys * (size_t)g_enc_sample_sz, r->cs * (size_t)g_enc_sample_sz) != 0) {
             fprintf(stderr, "y264: out of memory at frame %ld\n", i + g_seek_frames);
-            free(f.y); free(f.u); free(f.v); reader_fail(j); return NULL;
+            reader_fail(j); return NULL;
         }
         unsigned bad = 0;
         int rp = read_planes3(r->in, f.y, f.u, f.v, r->ys, r->cs, &bad);
         if (rp != RP_OK) {
             read_fail_report(rp, bad, i);
-            free(f.y); free(f.u); free(f.v); reader_fail(j); return NULL;
+            reader_fail(j); return NULL;
         }
         pthread_mutex_lock(&j->lock);
         *slot = f;
@@ -2931,6 +2998,7 @@ static void *y4m_reader_seek(void *arg)
         fprintf(stderr, "gop-trace eof t %.3f frames %ld\n", gop_trace_now(), r->stop_at);
     pthread_mutex_lock(&j->lock);
     j->eof = 1;
+    fs_trim(j);
     pthread_cond_broadcast(&j->cv_ready);
     pthread_cond_broadcast(&j->cv_emit);
     pthread_mutex_unlock(&j->lock);
@@ -4082,19 +4150,14 @@ static int tp_split_pass2(const char *in_file, char **gop_stats, double *gop_tar
 
 /* ---- input memory guard -------------------------------------------------
  *
- * encode_threaded holds the WHOLE clip resident: the GOP workers index frames[]
- * by display order, so no frame can be retired until every worker is past it.
- * At 1080p 4:2:0 8-bit that is 3.0 MiB a frame, i.e. 537 GiB for a two-hour
- * 24 fps title and 45 GiB for ten minutes -- and the failure mode is the OOM
- * killer, which tells the user nothing. Refuse first, and name the number.
+ * Prices the read-ahead window, or the whole clip for a piped --cut-split.
+ * Running out ends in the OOM killer, which tells the user nothing. Refuse
+ * first, and name the number.
  *
- * Measured on this tree (sintel_720p, --threads 1 --keyint 10000, peak RSS at
- * 100 vs 400 frames): 1.442 MiB resident per 1280x720 frame against 1.3824 MiB
- * of payload, so the array itself costs 1.04x its arithmetic -- three mallocs a
- * frame, page-rounded. Sitting on top of it, and NOT in the arithmetic below:
- * a fixed per-worker encoder cost (~330 MiB for one 1080p worker at --threads 1,
- * ~+50 MiB for a second) and the entire compressed output, which this path also
- * buffers to the end. Both live inside the headroom the share leaves. */
+ * Sitting on top of the frames, and NOT in the arithmetic below: spare frames
+ * in blocks that are still held, and a fixed per-worker encoder cost (~330 MiB
+ * for one 1080p worker at --threads 1, ~+50 MiB for a second). Both live inside
+ * the headroom the share leaves. */
 #define Y264_INPUT_MEM_SHARE 0.50
 /* The input store's ceiling under hungry GOP workers, as a share of physical
  * RAM, for frames above 1080p. */
@@ -5475,9 +5538,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         pthread_mutex_unlock(&job.lock);
         if (!rd_joined) { pthread_join(rtid, NULL); rd_joined = 1; }
         int bad = job.rerr;
-        for (int i = 0; i < job.n_read; i++) fs_retire(&job, i, i + 1);
-        for (int s = 0; s < FS_SEG_MAX; s++) free(job.seg[s]);
-        job_rc_free(&job); free(job.seg); free(job.gop_start);
+        fs_free(&job);
+        job_rc_free(&job); free(job.gop_start);
         free(job.gop_data); free(job.gop_size); free(job.gop_done); free(job.gop_rd); free(job.gop_cons);
         return bad;
     }
@@ -5508,9 +5570,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         pthread_cond_broadcast(&job.cv_space);
         pthread_mutex_unlock(&job.lock);
         if (!rd_joined) { pthread_join(rtid, NULL); rd_joined = 1; }
-        for (int i = 0; i < job.n_read; i++) fs_retire(&job, i, i + 1);
-        for (int s = 0; s < FS_SEG_MAX; s++) free(job.seg[s]);
-        job_rc_free(&job); free(job.seg); free(job.gop_start);
+        fs_free(&job);
+        job_rc_free(&job); free(job.gop_start);
         free(job.gop_data); free(job.gop_size); free(job.gop_done); free(job.gop_rd); free(job.gop_cons);
         return 1;
     }
@@ -5544,9 +5605,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
                 pthread_cond_broadcast(&job.cv_space);
                 pthread_mutex_unlock(&job.lock);
                 if (!rd_joined) { pthread_join(rtid, NULL); rd_joined = 1; }
-                for (int i = 0; i < job.n_read; i++) fs_retire(&job, i, i + 1);
-                for (int s = 0; s < FS_SEG_MAX; s++) free(job.seg[s]);
-                job_rc_free(&job); free(job.seg); free(job.gop_start);
+                fs_free(&job);
+                job_rc_free(&job); free(job.gop_start);
                 free(job.gop_data); free(job.gop_size); free(job.gop_done); free(job.gop_rd); free(job.gop_cons);
                 return 1;
             }
@@ -5646,9 +5706,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         pthread_cond_broadcast(&job.cv_space);
         pthread_mutex_unlock(&job.lock);
         if (!rd_joined) { pthread_join(rtid, NULL); rd_joined = 1; }
-        for (int i = 0; i < job.n_read; i++) fs_retire(&job, i, i + 1);
-        for (int s = 0; s < FS_SEG_MAX; s++) free(job.seg[s]);
-        job_rc_free(&job); free(job.seg); free(job.gop_start);
+        fs_free(&job);
+        job_rc_free(&job); free(job.gop_start);
         free(job.gop_data); free(job.gop_size); free(job.gop_done); free(job.gop_rd); free(job.gop_cons);
         return stats_clash ? 2 : 1;
     }
@@ -5662,9 +5721,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         pthread_cond_broadcast(&job.cv_space);
         pthread_mutex_unlock(&job.lock);
         if (!rd_joined) { pthread_join(rtid, NULL); rd_joined = 1; }
-        for (int i = 0; i < job.n_read; i++) fs_retire(&job, i, i + 1);
-        for (int s = 0; s < FS_SEG_MAX; s++) free(job.seg[s]);
-        job_rc_free(&job); free(job.seg); free(job.gop_start);
+        fs_free(&job);
+        job_rc_free(&job); free(job.gop_start);
         free(job.gop_data); free(job.gop_size); free(job.gop_done); free(job.gop_rd); free(job.gop_cons);
         return 1;
     }
@@ -5694,10 +5752,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
  * encoder copies each frame into its own lookahead ring before
  * encoder_encode returns, so a worker holds ONE input frame at a time and
  * everything else the window carries is read-ahead. g + 1 lots of it is
- * generous at 16 frames each (720p: 44 MB against 249 MB pinned by a
- * 180-frame clip under the g x keyint sizing), and it is a budget rather
- * than a bound -- a worker that starves overrides it, so a forced g needs
- * no widening of its own.
+ * generous at 16 frames each, and it is a budget rather than a bound -- a
+ * worker that starves overrides it, so a forced g needs no widening of its own.
  *
  * Y264_STREAM_WINDOW overrides the whole thing, clamped by the worst case
  * above so this can only ever lower it. */
@@ -5853,13 +5909,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
             job.window == INT_MAX ? n : job.window);
 
     for (int i = 0; i < n_gops; i++) free(job.gop_data[i]);
-    for (int i = 0; i < job.n_read; i++) {
-        if (!job.seg[i >> FS_SEG_SH]) continue;
-        frame_t *f = &job.seg[i >> FS_SEG_SH][i & (FS_SEG_N - 1)];
-        free(f->y); free(f->u); free(f->v);
-    }
-    for (int s = 0; s < FS_SEG_MAX; s++) free(job.seg[s]);
-    free(job.seg); free(tid);
+    fs_free(&job);
+    free(tid);
     free(job.gop_data); free(job.gop_size); free(job.gop_done); free(job.gop_start); free(job.gop_rd); free(job.gop_cons); free(job.idr_run);
     free(job.wait_at);
     job_rc_free(&job);

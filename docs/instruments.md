@@ -60,7 +60,8 @@ tree already under a name nobody remembered. Feature knobs live in
 
 `Y264_GOP_TRACE=1` (CLI) is the only instrument that sees the CLI's outer
 layer. It prints one stderr line per GOP, then the reader's EOF, the dispatch
-time and plan, and process totals. Output is unchanged.
+time and plan, and process totals. For piped input the EOF line ends with
+`held`, the number of frames the input store has room for. Output is unchanged.
 
 | field | meaning |
 |---|---|
@@ -596,10 +597,10 @@ byte.**
 
 - `scripts/san_matrix.sh`: **ASan/UBSan over edge inputs** (odd sizes, 1-2
   frame clips with B, keyint 1, qp 0, extreme bitrates, 4:2:2/4:4:4, CBR,
-  2-pass, direct temporal, the hardware backend, 1-12 threads), and one
-  threaded encode with `--frame-stats` under ThreadSanitizer. Builds `build-san/`
-  and `build-tsan/` once, about 3 min. Exit status is the number of cases with
-  reports.
+  2-pass, direct temporal, the hardware backend, 1-12 threads), and two
+  threaded encodes under ThreadSanitizer, one with `--frame-stats` and one from
+  a pipe. Builds `build-san/` and `build-tsan/` once, about 3 min. Exit status
+  is the number of cases with reports.
 - `scripts/identity_ab.sh`: **do two binaries, or two env arms, produce the
   same bitstreams?** The gate for refactors, layout changes and knob removals.
   - About 100 cells (`MATRIX=quick`: 15) across every rate mode (CQP, CRF,

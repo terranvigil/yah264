@@ -32,6 +32,22 @@ int main(void)
         }
     }
     y264_huge_free(NULL);
+
+    /* arrays in one block: aligned, apart, inside it, and fenced under address sanitizer */
+    size_t room = 0;
+    for (int i = 0; i < N; i++) room += y264_huge_part(sizes[i]);
+    uint8_t *block = y264_huge_malloc(room), *at = block;
+    if (!block) return 1;
+    for (int i = 0; i < N; i++) {
+        uint8_t *a = y264_huge_carve(&at, sizes[i]);
+        if ((uintptr_t)a % 64 || at < a + sizes[i]) fails++;
+        memset(a, i, sizes[i]);
+#ifdef Y264_HUGE_ASAN
+        if (__asan_address_is_poisoned(a + sizes[i] - 1) || !__asan_address_is_poisoned(a + sizes[i])) fails++;
+#endif
+    }
+    if (at != block + room) fails++;
+    y264_huge_free(block);
     if (fails) return 1;
     printf("test_hugemem: all passed\n");
     return 0;

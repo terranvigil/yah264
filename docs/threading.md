@@ -289,7 +289,7 @@ fully serial path and warns when it can't honor an explicit `--threads` above
 ### Streaming input and its memory window
 
 The parallel path reads input on its own thread and never holds the whole
-clip, so title length doesn't limit what can be encoded. Workers free each
+clip, so title length doesn't limit what can be encoded. Workers release each
 frame as soon as the encoder copies it into its lookahead ring. The encoder
 keeps no pointer to the caller's buffer. Because a worker owns its GOP's frame
 range outright, nothing needs reference counting.
@@ -452,6 +452,7 @@ bound yet).
 | `--threads 1` quality mode | A serial encode has the speed margin. | Turning the trades off costs about 6% wall for 0.4% fewer bits |
 | greedy split keeps the g x k total | Wavefront ramp gaps let a sleeping worker free its core. | Trimming the oversubscribed total down to N read 0.89x on an 8-GOP clip |
 | per-frame input retirement | Fewer page faults. | Holds 17 frames against 300 for whole-GOP retirement, on 300 frames at 18 threads. About 3% faster |
+| frame buffers carved from 32 MB blocks and reused | A fresh buffer per frame made the reader thread fault in every 4 KB page of the input. The blocks ask for 2 MB pages. | One 4K encode at medium: 2% less wall with 8 and 16 threads on the EPYC and 1% to 2% less on Graviton4. At 720p and 1080p, up to 4% less with 16 |
 | seek reader for files | The store is bounded by construction. The in-order reader let a starving worker drag it far ahead. | 0.6 GiB of store on a ten-minute title against 6.6 GiB for the in-order reader |
 | workers bound to their L3 domain, rows kept in the domain of the row above | Row r reads what row r-1 just wrote. | On the EPYC at 16 threads: 3.4% less wall on pedestrian and 2.7% on riverbed, 3% to 5% less CPU. At 8 threads over two domains: 6.6% and 6.0% less wall. Binding alone was within noise at 16 threads. Machines with one L3 don't change |
 | a pool narrower than its CPU mask bound to L3 domains until its CPUs are contended | Its rows stay in one cache, and encodes that land on the same domain separate again. | On the EPYC with 32 vCPUs, one 8-thread encode alone: 9% less wall on riverbed and 6% less on pedestrian at medium, 10% less on riverbed at veryfast. Under an 8-CPU quota at medium: 8% and 7% less. Four at once on riverbed: 13% less at medium, 11% less at veryfast. An encode that runs as two GOP encoders lets go and doesn't change |
@@ -464,6 +465,7 @@ bound yet).
 | the next anchor's mb-tree computed while the current burst is coded | The thread that launches the bursts spent 12% to 19% of a capped encode on it with 8 and 16 threads, while most of the pool was idle. | Games at 1080p, veryfast, capped CRF, EPYC and Graviton4: 11% to 12% less wall with 8 threads and 16% to 19% less with 16. Without a cap, riverbed took 2% to 3% less with 8 threads and games changed by 2% at most. With 16 threads on the EPYC, veryfast took 1% to 3% more |
 | a thread that submits bands to the pool runs some of them | The workers come only when they finish a row. | At veryfast without a cap, up to 2% less wall with 16 threads. Under a cap, 1% more on the EPYC with 16 and no change elsewhere |
 | the lookahead counts each frame's flat blocks, and the launching thread skips copies and sums it doesn't need | Every slice read the whole source frame for the count, with the pool idle. | Capped veryfast: 2% to 3% less wall with 8 and 16 threads, 1% to 2% less CPU |
+| the lookahead ring's small planes and costs in one block, each quarter-pel plane set from the shared pool in another | At 4K and 8 bits a half-size plane is just under 2 MB, so none of them could use a 2 MB page alone. | At medium from 720p to 4K, 2% less wall on the EPYC with 8 and 16 threads, and 1% less on Graviton4 |
 
 ## What didn't work
 
@@ -496,7 +498,9 @@ bound yet).
 | mb-tree split over the pool by rows and bands below 2160p | No less wall at 1080p on Graviton4 with 8 or 16 threads, for 1% more CPU. |
 | the lookahead's quarter-pel planes built in bands on the pool | No less wall at veryfast, for 1% to 2% more CPU on the EPYC. |
 | storing a reference's co-located motion in chunks on the pool | About 1% less wall on riverbed at medium with 16 threads on Graviton4, and inside the noise everywhere else. |
-| two B runs of automatic lookahead lead | At veryfast without a rate cap, 1% to 4% less wall with 16 threads. Nothing at medium, with 8 threads or under a cap, and it costs four more frames of latency. `--sync-lookahead 8` gets it. |
+| the lookahead's motion search in groups of four rows, from 8 threads up | At medium with 16 threads, about 2% less wall on the EPYC and 1% less on Graviton4, up to 5% on a static 720p clip and nothing at 4K. No gain with 8 threads on the EPYC. It took 1% more on the EPYC with one thread at superfast. Groups of eight took a further 0.5% to 1% off, inside the noise. |
+| keeping the EPYC's idle CPUs out of deep sleep (C2) | Wall time stayed within 3% on every clip with 8 and 16 threads, with no pattern. |
+| two B runs of automatic lookahead lead | At veryfast without a rate cap, 1% to 4% less wall with 16 threads. At medium with 16 threads, up to 8% less on the EPYC and up to 4% less on Graviton4, with no gain on several clips. Nothing with 8 threads or under a cap, and it costs four more frames of latency. `--sync-lookahead 8` gets it. |
 
 ## Open questions
 
