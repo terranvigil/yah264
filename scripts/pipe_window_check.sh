@@ -119,6 +119,16 @@ else
     echo "SKIP the frame store check: it needs a -Ddev_knobs=true build"
     skipped=$((skipped + 1))
 fi
+# --frames bounds the window: 120 frames of 720p are over this limit and 10 aren't.
+for t in 1 4; do
+    perl -e '$t = shift; alarm $t; exec @ARGV' "$alarm" env Y264_MAX_INPUT_MB=100 \
+        ${wrap[@]+"${wrap[@]}"} "$Y" --input-y4m - --frames 10 --threads $t --keyint 60 --preset superfast \
+        -o "$work/lim.264" --quiet --no-progress < <(cat "$work/blocks.y4m") >/dev/null 2>"$work/err"
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        echo "FAIL --frames 10 under a memory limit, threads $t: exited $rc: $(head -1 "$work/err")"; fail=1
+    fi
+done
 # A piped 2160p encode at --threads 0 with no memory override. The input
 # pre-check used to price (threads + 1) x keyint frames of input, which on a
 # box with many cores is more than half of physical RAM at 2160p, and refused
@@ -141,7 +151,10 @@ else
         ${wrap[@]+"${wrap[@]}"} "$Y" --input-y4m - \
         --threads 0 -o "$work/uhd.264" --quiet --no-progress < <(cat "$uhd") >/dev/null 2>"$work/err"
     rc=$?
-    if [ $rc -ne 0 ] || [ ! -s "$work/uhd.264" ]; then
+    if grep -q 'cgroup limit' "$work/err"; then
+        echo "INFO 2160p piped leg skipped: refused under this cgroup's memory limit (not a failure)"
+        uhd_note="the piped 2160p leg was SKIPPED for RAM"
+    elif [ $rc -ne 0 ] || [ ! -s "$work/uhd.264" ]; then
         echo "FAIL 2160p piped at --threads 0: exited $rc: $(head -1 "$work/err")"; fail=1
     fi
 fi

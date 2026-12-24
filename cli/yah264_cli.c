@@ -9,6 +9,7 @@
 #include "common/hugemem.h"
 #include "hw/vt_map.h"
 #include "ctl_log.h"
+#include "memlimit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -300,7 +301,7 @@ static int read_planes3(FILE *in, void *y, void *u, void *v, size_t ys, size_t c
     return rp;
 }
 
-/* The only caller of sysctlbyname() is y264_phys_mem(), and that one is under
+/* The only caller of sysctlbyname() is y264_ram(), and that one is under
  * its own __APPLE__ guard. So the #endif belongs one line down, and while it
  * stretched to the end of this block the CLI did not compile on Linux AT ALL,
  * on any architecture -- 60-odd undeclared identifiers, the log level and the
@@ -1508,13 +1509,14 @@ static void usage(const char *argv0)
         "                     pipe the window is (--threads + 1) x --keyint frames\n"
         "                     at w*h*1.5 bytes each (Y264_STREAM_WINDOW overrides\n"
         "                     the count), and a window needing more than half of\n"
-        "                     physical RAM is refused rather than OOM-killed\n"
+        "                     RAM (physical, or a lower cgroup limit) is refused\n"
+        "                     rather than OOM-killed\n"
         "                     (Y264_MAX_INPUT_MB sets that limit directly).\n"
         "                     --dump-recon forces the serial path (4:2:0, 4:2:2 and\n"
         "                     4:4:4 all thread). A --threads that cannot be honoured\n"
         "                     says so on stderr instead of silently encoding on one.\n"
         "  --max-memory MIB   memory budget for the threaded encode (default half\n"
-        "                     of physical RAM). Each GOP worker is a whole encoder\n"
+        "                     of RAM). Each GOP worker is a whole encoder\n"
         "                     (~0.5 GiB at 1080p, ~1.7 at 2160p); fewer run at\n"
         "                     once, with wider wavefronts, when they would not fit.\n");
     fprintf(stderr,
@@ -4159,8 +4161,8 @@ static int tp_split_pass2(const char *in_file, char **gop_stats, double *gop_tar
  * for one 1080p worker at --threads 1, ~+50 MiB for a second). Both live inside
  * the headroom the share leaves. */
 #define Y264_INPUT_MEM_SHARE 0.50
-/* The input store's ceiling under hungry GOP workers, as a share of physical
- * RAM, for frames above 1080p. */
+/* The input store's ceiling under hungry GOP workers, as a share of
+ * y264_usable_ram(), for frames above 1080p. */
 #define Y264_STORE_SHARE 0.125
 /* Frames at or below this many luma pixels (1920x1088) take no default
  * store ceiling. */
@@ -4172,7 +4174,7 @@ static int tp_split_pass2(const char *in_file, char **gop_stats, double *gop_tar
  * encodes that run fine, and the number moves under you between two runs of the
  * same command. Physical RAM is stable, reproducible, and the figure a user can
  * check; the share above is what keeps the encode off the pager. */
-static uint64_t y264_phys_mem(void)
+static uint64_t y264_ram(void)
 {
 #if defined(__APPLE__)
     uint64_t v = 0; size_t sz = sizeof v;
@@ -4183,6 +4185,24 @@ static uint64_t y264_phys_mem(void)
     if (pages > 0 && psz > 0) return (uint64_t)pages * (uint64_t)psz;
     return 0;
 #endif
+}
+
+/* The RAM this process may use: physical, or its cgroup's limit where that is
+ * lower. *cgroup says which one it is. */
+static uint64_t y264_mem_limit(int *cgroup)
+{
+    uint64_t ram = y264_ram(), lim = 0;
+#if defined(__linux__)
+    lim = y264_cgroup_mem("/proc/self/cgroup", "/sys/fs/cgroup");
+#endif
+    *cgroup = lim && (!ram || lim < ram);
+    return *cgroup ? lim : ram;
+}
+
+static uint64_t y264_usable_ram(void)
+{
+    int cgroup;
+    return y264_mem_limit(&cgroup);
 }
 
 /* Bytes the frame array is allowed to occupy. 0 means no guard, which happens
@@ -4197,18 +4217,16 @@ static uint64_t y264_input_budget(int *from_env)
         double mb = atof(ev);
         if (mb > 0) { *from_env = 1; return (uint64_t)(mb * 1048576.0); }
     }
-    uint64_t phys = y264_phys_mem();
-    return phys ? (uint64_t)((double)phys * Y264_INPUT_MEM_SHARE) : 0;
+    return (uint64_t)((double)y264_usable_ram() * Y264_INPUT_MEM_SHARE);
 }
 
 /* The whole encode's memory budget in bytes: --max-memory, else the same half
- * of physical RAM the input guard takes. 0 = no budget (RAM unknown). */
+ * of RAM the input guard takes. 0 = no budget (RAM unknown). */
 static long g_max_mem_mb;                   /* --max-memory MiB, 0 = default */
 static uint64_t y264_mem_budget(void)
 {
     if (g_max_mem_mb > 0) return (uint64_t)g_max_mem_mb << 20;
-    uint64_t phys = y264_phys_mem();
-    return phys ? (uint64_t)((double)phys * Y264_INPUT_MEM_SHARE) : 0;
+    return (uint64_t)((double)y264_usable_ram() * Y264_INPUT_MEM_SHARE);
 }
 
 /* What one GOP worker's encoder holds at its peak, as a fixed part plus a
@@ -4246,17 +4264,18 @@ static void y264_mem_advice(uint64_t budget, int from_env, uint64_t per_frame,
                             int W, int H)
 {
     char lim[32], ph[32];
+    int cgroup;
     y264_hsize(lim, sizeof lim, budget);
-    y264_hsize(ph, sizeof ph, y264_phys_mem());
+    y264_hsize(ph, sizeof ph, y264_mem_limit(&cgroup));
     if (from_env)
         fprintf(stderr, "y264:   limit %s (Y264_MAX_INPUT_MB), "
                 "%.2f MiB resident per %dx%d frame, so %llu frame(s) fit\n", lim,
                 (double)per_frame / 1048576.0, W, H,
                 (unsigned long long)(budget / per_frame));
     else
-        fprintf(stderr, "y264:   limit %s (%.0f%% of %s physical), "
+        fprintf(stderr, "y264:   limit %s (%.0f%% of %s %s), "
                 "%.2f MiB resident per %dx%d frame, so %llu frame(s) fit\n", lim,
-                Y264_INPUT_MEM_SHARE * 100.0, ph,
+                Y264_INPUT_MEM_SHARE * 100.0, ph, cgroup ? "cgroup limit" : "physical",
                 (double)per_frame / 1048576.0, W, H,
                 (unsigned long long)(budget / per_frame));
     fprintf(stderr, "y264:   encode a segment with --frames, split the input, "
@@ -5273,7 +5292,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
  * stream order, or to the one GOP still being read, which fits under the
  * floor below. A small ceiling costs occupancy (workers wait for their
  * first frame), never progress. */
-        double mb = (double)y264_phys_mem() * Y264_STORE_SHARE / 1048576.0;
+        double mb = (double)y264_usable_ram() * Y264_STORE_SHARE / 1048576.0;
         /* The ceiling is for frames above 1080p only. At 1080p the store's
  * natural peak at --threads 0 is ~2000 frames (6 GiB, under the 8 GiB
  * ceiling of a 64 GiB box) and the whole encode stays near 17 GiB, so a
@@ -5308,7 +5327,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         long cap = waits_for_split || win_forced ? INT_MAX : store_cap;
         long hold = whole ? y264_projected_frames(in, payload + 6)
                           : window_hold(need, nthreads, cap, seek_ok);
-        if (whole && max_frames > 0 && (hold < 0 || hold > max_frames))
+        if (max_frames > 0 && (hold < 0 || hold > max_frames))
             hold = max_frames;
         /* auto above the lag reference drops to it rather than refuse: same bytes */
         if (!whole && !win_forced && (uint64_t)hold * per_frame > budget &&

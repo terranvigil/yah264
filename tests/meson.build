@@ -48,6 +48,12 @@ test_api = executable('test_api',
   dependencies : yah264_dep)
 test('api', test_api, timeout : test_timeout_floor)
 
+test_memlimit = executable('test_memlimit',
+  'test_memlimit.c',
+  include_directories : include_directories('../cli'),
+  dependencies : yah264_dep)
+test('memlimit', test_memlimit, timeout : test_timeout_floor)
+
 test_control = executable('test_control',
   'test_control.c', '../cli/ctl_log.c',
   dependencies : yah264_dep)
