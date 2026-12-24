@@ -44,16 +44,16 @@ NOTE: Most of the work was on arm64, because an Apple M5 is my development machi
 
 On 52 rate ladders over real titles, yah264 uses a median 10% fewer bits than x264 for the same VMAF v1 score. See the [results page](https://terranvigil.github.io/yah264/results.html) for every cell.
 
-The table shows how many times faster yah264 is than x264 on three rented 32-vCPU cloud machines. It's a geometric mean over five clips from 1080p to 4K at the same file size. The all-core goals run on 16 vCPUs fixed with `taskset`. The plain C rows come from an earlier run.
+The table shows how many times faster yah264 is than x264 on three rented 32-vCPU cloud machines. Files are the same size, and x264 picks its own thread count. Goal 3 is the median over 1080p clips on 16 vCPUs fixed with `taskset`. The other rows are geometric means over five clips from 1080p to 4K. Goal 2, plain C on 16 vCPUs, has no fair cloud figure yet: x264 had fewer threads than its default in that run.
 
 | goal | AMD EPYC 9R14 (AVX-512) | Intel Xeon 8488C (AVX-512) | AWS Graviton4 (NEON) |
 |---|--:|--:|--:|
-| 3: as shipped, SIMD on 16 vCPUs | 1.49x | 1.47x | 2.14x |
+| 3: as shipped, SIMD on 16 vCPUs, 1080p | 1.20x | 1.18x | 1.57x |
 | 1: plain C on one thread | 1.67x | 1.63x | 1.75x |
-| 2: plain C on 16 vCPUs | 1.79x | 1.69x | 2.09x |
+| 2: plain C on 16 vCPUs | not measured | not measured | not measured |
 | as shipped, whole machine, auto threads | 1.12x | 1.23x | 1.84x |
 
-yah264 also wins at 1, 2, 4 and 8 vCPUs on all three machines, on every clip, with AVX-512 or only AVX2. The Xeon ran on an m7i, which has the same chip as a c7i, because no c7i spot capacity was free. The ratio to x264 is better on Graviton4 for two reasons. x264's x86 build has hand-written assembly for parts that run as C on arm64. And Graviton4 runs yah264 at more instructions per cycle than the x86 chips do. At one thread, yah264 on the EPYC takes 0.97 of its time on Graviton4. Judged per physical core, the Xeon takes 0.82 to 0.91 of Graviton4's time from 1 to 8 cores.
+yah264 also wins at 1, 2, 4 and 8 vCPUs on all three machines, on every clip. At 2 to 8 vCPUs its median lead is 1.30x to 1.33x on the EPYC, 1.21x to 1.26x on the Xeon and 1.63x to 1.67x on Graviton4. The Xeon ran on an m7i, which has the same chip as a c7i, because no c7i spot capacity was free. The ratio to x264 is better on Graviton4 for two reasons. x264's x86 build has hand-written assembly for parts that run as C on arm64. And Graviton4 runs yah264 at more instructions per cycle than the x86 chips do. At one thread, yah264 on the EPYC takes 0.97 of its time on Graviton4. Judged per physical core, the Xeon takes 0.82 to 0.91 of Graviton4's time from 1 to 8 cores.
 
 x86 doesn't match Graviton4 yet in two places:
 
