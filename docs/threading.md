@@ -362,23 +362,28 @@ auto output: auto runs up to 24 threads but sizes the lag for 16.
 ### Cloud machines
 
 The parity rows run both encoders on vCPUs fixed with `taskset`, whole cores
-first. A last row runs auto threads on the whole 32-vCPU machine. In the first
-table the y4m feeder shares the encoder's vCPUs, and each figure is yah264's wall
-time over x264's at the same file size, as a geometric mean over five clips
-from 1080p to 4K, so under 1.00 means yah264 finished first. The two files
-differ by less than 2% in size. The AVX2 columns are a build without the
-AVX-512 tier. The Xeon ran on an m7i, which has the same Xeon 8488C as a c7i,
-because no c7i spot capacity was free.
+first, with the y4m feeder on the other vCPUs. The last row runs auto threads on
+the whole 32-vCPU machine. x264 always picks its own thread count, because it's
+slower with one thread per vCPU and giving both encoders the same count would
+flatter yah264. Each figure is yah264's wall time over x264's at the same file
+size, so under 1.00 means yah264 finished first. The two files differ by less
+than 2% in size. On x86 each column limits both encoders to that tier. The Xeon
+ran on an m7i, which has the same Xeon 8488C as a c7i.
 
-| vCPUs | EPYC 9R14, AVX-512 | EPYC 9R14, AVX2 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 | Graviton4 |
-|---|--:|--:|--:|--:|--:|
-| 1 | 0.72 | 0.73 | 0.74 | 0.74 | 0.60 |
-| whole machine, auto | 0.89 | 0.90 | 0.81 | 0.81 | 0.54 |
+These are medians over three 1080p clips (sunflower, pedestrian_area and
+riverbed) and one 4K clip (Big Buck Bunny):
 
-At 2 to 16 vCPUs, x264 runs its default of 1.5 threads per vCPU. It's slower
-with one thread per vCPU, so giving both encoders the same count flatters
-yah264. The feeder has its own vCPUs in these rows. On 16 vCPUs, as medians
-over short clips of each size:
+| vCPUs | EPYC 9R14, AVX-512 | EPYC 9R14, AVX2 | EPYC 9R14, SSE4.2 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 | Xeon 8488C, SSE4.2 | Graviton4 |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 0.70 | 0.72 | 0.75 | 0.73 | 0.72 | 0.76 | 0.59 |
+| 2 | 0.70 | 0.71 | 0.75 | 0.77 | 0.77 | 0.79 | 0.57 |
+| 4 | 0.70 | 0.70 | 0.75 | 0.78 | 0.77 | 0.79 | 0.57 |
+| 8 | 0.72 | 0.72 | 0.76 | 0.79 | 0.78 | 0.80 | 0.57 |
+| 16 | 0.78 | 0.78 | 0.82 | 0.84 | 0.82 | 0.83 | 0.58 |
+| whole machine, auto | 0.84 | 0.81 | 0.85 | 0.80 | 0.75 | 0.79 | 0.57 |
+
+The lead depends on the frame size. On 16 vCPUs, these are medians over 2 to 4
+short clips of each size:
 
 | 16 vCPUs, by size | EPYC 9R14, AVX-512 | EPYC 9R14, AVX2 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 | Graviton4 |
 |---|--:|--:|--:|--:|--:|
@@ -388,68 +393,64 @@ over short clips of each size:
 | 4K | 0.72 | 0.71 | 0.80 | 0.81 | 0.56 |
 
 With only SSE4.2, the 1080p figure is 0.83 on the EPYC and 0.84 on the Xeon.
-At 2 to 8 vCPUs, with AVX-512 on x86, as medians over four clips:
 
-| vCPUs | EPYC 9R14 | Xeon 8488C | Graviton4 |
-|---|--:|--:|--:|
-| 2 | 0.76 | 0.79 | 0.61 |
-| 4 | 0.75 | 0.80 | 0.60 |
-| 8 | 0.77 | 0.82 | 0.60 |
+yah264 wins on every clip in these rows. The closest is riverbed on the whole
+machine, at 0.98 with SSE4.2 on the EPYC. The ratio is worse on x86 for the two
+reasons the [SIMD notes](simd.md) give: x264's x86-only assembly, and yah264's
+higher instructions per cycle on Neoverse-V2.
 
-yah264 wins on every clip at 1 to 16 vCPUs. The ratio is worse on x86 for the two
-reasons the
-[SIMD notes](simd.md) give: x264's x86-only assembly, and yah264's higher
-instructions per cycle on Neoverse-V2. Because each tier ran on its own
-host, the gap between the AVX2 and AVX-512 columns isn't the tier's cost
-alone.
+Our goal is for x86 to match Graviton4. The next table divides yah264's own wall
+time on each x86 machine by its wall time on Graviton4, as medians over the same
+four clips. The EPYC is compared at the same vCPU count. Because the Xeon has
+two vCPUs per core, we judge it per physical core: N Xeon cores on 2N vCPUs
+against N vCPUs on Graviton4. Under 1.00 means x86 finished first.
 
-Our goal is for x86 to match Graviton4. The next table divides yah264's
-own wall time on each x86 machine by its wall time on Graviton4. The EPYC
-is compared at the same vCPU count. Because the Xeon has two vCPUs per
-core, we judge it per physical core: N Xeon cores on 2N vCPUs against N
-vCPUs on Graviton4. Under 1.00 means x86 finished first.
+| Graviton4 vCPUs | EPYC, AVX-512 | EPYC, AVX2 | EPYC, SSE4.2 | Xeon per core, AVX-512 | Xeon per core, AVX2 | Xeon per core, SSE4.2 |
+|---|--:|--:|--:|--:|--:|--:|
+| 1 | 0.92 | 0.94 | 1.05 | 0.81 | 0.82 | 0.91 |
+| 2 | 0.96 | 0.97 | 1.09 | 0.81 | 0.81 | 0.90 |
+| 4 | 0.98 | 0.99 | 1.12 | 0.90 | 0.90 | 0.99 |
+| 8 | 1.07 | 1.08 | 1.20 | 0.93 | 0.94 | 1.02 |
+| 16 | 1.20 | 1.22 | 1.33 |  |  |  |
+| whole machine | 1.30 | 1.31 | 1.40 | 1.55 | 1.55 | 1.66 |
 
-| Graviton4 vCPUs | EPYC, AVX-512 | EPYC, AVX2 | Xeon per core, AVX-512 | Xeon per core, AVX2 |
-|---|--:|--:|--:|--:|
-| 1 | 0.97 | 0.98 | 0.83 | 0.83 |
-| 2 | 0.98 | 0.99 | 0.82 | 0.82 |
-| 4 | 1.00 | 1.01 | 0.85 | 0.86 |
-| 8 | 1.08 | 1.09 | 0.91 | 0.91 |
-| 16 | 1.23 | 1.24 | | |
-| whole machine | 1.35 | 1.36 | 1.55 | 1.54 |
+With AVX-512 or AVX2, the EPYC matches Graviton4 at 1 to 4 vCPUs. It's ahead on
+the three 1080p clips and 2% to 5% behind on the 4K one. With only SSE4.2 it's
+5% to 12% behind there. On both wider tiers the Xeon is faster than Graviton4 at
+1 to 4 cores and about level at 8, where it trails on riverbed and the 4K clip.
+Its 16 cores take all 32 vCPUs, so they appear only in the whole-machine row,
+against Graviton4's 32.
 
-On both tiers the EPYC matches Graviton4 at 1 to 4 vCPUs. It's 1% to 7% faster
-on the four 1080p clips and 8% to 10% slower on the 4K one. The Xeon matches it
-at every count up to 8 cores. Its 16 cores take all 32 vCPUs, so they appear
-only in the whole-machine row, against Graviton4's 32.
+Another set of runs on the same machines moved some x86 figures. With AVX-512,
+the EPYC at one vCPU came out at 0.98 instead of 0.92, and the Xeon at 8 cores
+at 1.04 instead of 0.93. Graviton4's own times stayed within 2%.
 
-Six-second clips give start-up and the last frames more weight than a real
-title does. This table has the same comparison on two whole 1080p clips of two
-minutes each. It's yah264's wall time over its wall time on Graviton4:
+Clips of 10 to 20 seconds give start-up and the last frames more weight than a
+real title does. This table has the same comparison on two 1080p clips of about
+two minutes each:
 
 | Graviton4 vCPUs | EPYC, AVX-512 | EPYC, AVX2 | Xeon per core, AVX-512 | Xeon per core, AVX2 |
 |---|--:|--:|--:|--:|
-| 4 | 1.01 | 1.02 | 0.83 | 0.83 |
-| 8 | 1.05 | 1.06 | 0.84 | 0.85 |
-| 16 | 1.09 | 1.10 | | |
+| 4 | 1.03 | 1.02 | 0.84 | 0.85 |
+| 8 | 1.03 | 1.04 | 0.87 | 0.88 |
+| 16 | 1.08 | 1.07 |  |  |
 
 These rows miss:
 
-- **The EPYC at 8 and 16 vCPUs takes 8% and 23% longer than Graviton4,** and 5%
-  and 9% longer on the two-minute clips. Most of it is threads waiting. In a
-  separate run on short clips, the EPYC took 2% more CPU time than Graviton4 at
-  8 vCPUs and 9% more at 16.
-- **The whole EPYC takes 1.35 times as long as the whole Graviton4.** Auto runs
+- **At 8 and 16 vCPUs the EPYC takes 7% and 20% longer than Graviton4.** On the
+  1080p clips most of that is threads waiting, because the EPYC uses at most 5%
+  more CPU time. On the 4K clip it also uses 12% to 13% more CPU time. The
+  two-minute clips are closer, at 3% and 8%, though at 16 one trails by 14% and
+  the other by 1%.
+- **The whole EPYC takes 1.30 times as long as the whole Graviton4.** Auto runs
   up to 24 threads with 16 threads' bytes, and the EPYC's threads span several
   L3 domains. A row that reads cells written in another domain runs at a higher
-  CPI. x264 runs up to 48 threads there. yah264 finishes first on average on
-  every machine, but riverbed is about a tie on the EPYC and the Xeon.
+  CPI.
+- **With only SSE4.2, the EPYC takes 5% to 12% longer at 1 to 4 vCPUs.**
 
-Whole-machine runs last three seconds or less, and on the EPYC and the Xeon
-repeats differ by up to 10%, so that row is less exact than the others. We ran
-AVX-512 on two machines of each x86 type and show the one whose repeats agree
-better. Against Graviton4, the other one was up to 14% slower on the whole
-machine and up to 7% slower in the other rows.
+Whole-machine runs last six seconds or less, and repeats differ by up to 5%. Two
+machines of one type differ too. In a separate pair of runs, the slower one took
+up to 7% longer, and up to 14% longer on the whole machine.
 
 The plan is to cut the waiting at 8 and 16 vCPUs, and to keep the other
 cross-domain reads local (reference frames and the helper threads that aren't

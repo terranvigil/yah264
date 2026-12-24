@@ -838,12 +838,13 @@ PY
 # "all" is ROW_ALL vCPUs (min(16, half the box), whole cores). A pinned row
 # gives both encoders the first cores (SMT siblings together; with an odd
 # count the last sibling stays idle) and the y4m feeder every vCPU of the
-# other cores. Each clip is solved once per arm, on the g3 shape, near the
-# size x264 makes at ROW_X264_CRF (crf-solve.py picks a yah264 rung, then
-# solves x264's CRF onto it); every row reuses that CRF pair and
-# records the size gap it gets. ARMS="<ref> <ref>" builds each
-# yah264 ref and runs every cell once per arm, interleaved, so the arms'
-# spread on an A/A pair is the noise floor.
+# other cores. N is yah264's --threads; x264 keeps its default, 1.5 threads
+# per vCPU, because one per vCPU slows it down. Each clip is solved once per
+# arm, on the g3 shape, near the size x264 makes at ROW_X264_CRF
+# (crf-solve.py picks a yah264 rung, then solves x264's CRF onto it); every
+# row reuses that CRF pair and records the size gap it gets. ARMS="<ref>
+# <ref>" builds each yah264 ref and runs every cell once per arm,
+# interleaved, so the arms' spread on an A/A pair is the noise floor.
 
 ROWS="${ROWS:-g1 2 4 8 g2 g3 whole}"
 ARMS="${ARMS:-}"
@@ -963,10 +964,10 @@ st_rows() {
         for row in $ROWS; do
             read -r mode vc thr <<< "$(row_spec "$row")"
             if [ "$vc" = 0 ]; then
-                echo "# $row: $mode, --threads $thr, unpinned"
+                echo "# $row: $mode, --threads $thr (x264 auto), unpinned"
             else
                 read -r enc feed <<< "$(pin_sets "$vc")"
-                echo "# $row: $mode, --threads $thr, encoder cpus $enc, feeder cpus $feed"
+                echo "# $row: $mode, --threads $thr (x264 auto), encoder cpus $enc, feeder cpus $feed"
             fi
         done
         echo
@@ -984,6 +985,7 @@ st_rows() {
             solve=$(YAH264="${ybin[$a]}" X264_ASM="$X264_ASM" VMAF_V1_BIN="$VMAF_BIN" \
                     VMAF_V1_MODELS="$VMAF_MODELS_DIR" python3 "$C_SRC/scripts/crf-solve.py" \
                     --clip "$src" --seconds "$SET_SECONDS" --threads "$ROW_ALL" \
+                    --x264-threads "$(( ROW_ALL * 3 / 2 ))" \
                     --x264-crf "$ROW_X264_CRF" --y264-args "$ya" --x264-args "$xa" \
                     2>> "$C_LOGS/rows.err")
             ycrf[a]=$(printf '%s\n' "$solve" | sed -n 's/^y264_crf=//p')
@@ -1004,7 +1006,7 @@ st_rows() {
                     yb="${cbin[$a]}"
                     [ -x "$yb" ] || { echo "$clip ${names[a]} $row: SKIP, no -Dsimd=none build" >> "$out"; continue; }
                 fi
-                line=$(env CLIPS="$spec" SET_RC=crf SET_THREADS="$thr" SET_SECONDS="$SET_SECONDS" \
+                line=$(env CLIPS="$spec" SET_RC=crf SET_THREADS="$thr" X264_THREADS=auto SET_SECONDS="$SET_SECONDS" \
                     Y264_CRF="${ycrf[a]}" X264_CRF="${xcrf[a]}" RUNS="$ROW_RUNS" Y264_REFENC_CACHE=0 \
                     PERF_COMP_ENC_CPUS="$enc" PERF_COMP_FEED_CPUS="$feed" \
                     YAH264="$yb" X264_ASM="$X264_ASM" X264_C="$X264_C" \

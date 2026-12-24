@@ -60,6 +60,7 @@
 #                the Homebrew vmaf cannot load the v1 models)
 #   VMAF_V1_MODELS  v1 model directory (default ~/.local/share/vmaf/model)
 #   THREADS      threads for both encoders (default: online CPU count)
+#   X264_THREADS threads for x264 alone, e.g. auto (default: THREADS)
 #   YAH264_ARGS extra/replacement yah264 flags (default: --cabac --bframes 2)
 #   X264_ARGS    extra/replacement x264 flags     (default: --bframes 2 --tune psnr:off)
 #   VMAF_FPS     target VMAF sampling rate in fps  (default 0 = score EVERY frame)
@@ -89,6 +90,7 @@ X264_C="${X264_C:-$root/../x264/x264-noasm-autovec}"
 VMAF="${VMAF_V1_BIN:-$HOME/.local/opt/vmaf-v1/bin/vmaf}"
 VMAF_MODELS="${VMAF_V1_MODELS:-$HOME/.local/share/vmaf/model}"
 THREADS="${THREADS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
+X264_THREADS="${X264_THREADS:-$THREADS}"
 # MATCHED-CONFIG DEFAULTS (fixed 2026-07-15, two sessions). The old defaults ran
 # yah264 with NO --preset -- its subme-10 PLACEBO default -- vs x264's medium
 # default; that ~2x apples-to-oranges trap produced the bogus "4.36x pure-C" /
@@ -274,7 +276,7 @@ if [ "${Y264_REFENC_CACHE:-1}" = 1 ] && [ -z "${OUTDIR:-}" ]; then
     pin="${PERF_COMP_ENC_CPUS:-}/${PERF_COMP_FEED_CPUS:-}"; [ "$pin" = / ] && pin=""
     # rc_mode is in the key because it changes which rate flag x264 is handed;
     # without it a pre-2026-08-11 CRF entry can answer an ABR question.
-    xkey=$(python3 - "$X264" "$(basename "$clip")" "$N" "$crf" "$X264_ARGS" "$THREADS" "${RUNS:-1}" "$subsample" "$rc_mode" "$x_rc" "vmaf_v1:$(basename "$v1model"):$v1rule$v1scaled:$("$VMAF" --version 2>&1)" ${pin:+"pin:$pin"} <<'KEY'
+    xkey=$(python3 - "$X264" "$(basename "$clip")" "$N" "$crf" "$X264_ARGS" "$X264_THREADS" "${RUNS:-1}" "$subsample" "$rc_mode" "$x_rc" "vmaf_v1:$(basename "$v1model"):$v1rule$v1scaled:$("$VMAF" --version 2>&1)" ${pin:+"pin:$pin"} <<'KEY'
 import hashlib, sys
 h = hashlib.md5()
 h.update(open(sys.argv[1], 'rb').read())
@@ -429,7 +431,7 @@ case "$rc_mode" in
 esac
 vmaf_desc="every frame"
 [ "$subsample" -gt 1 ] && vmaf_desc="~${VMAF_FPS}fps, subsample=${subsample} -- MAY ALIAS WITH FRAME TYPE"
-echo ">> $(basename "$clip")  ${N} frames @ ${fps%.*} fps  threads=${THREADS}  vmaf: ${vmaf_desc}"
+echo ">> $(basename "$clip")  ${N} frames @ ${fps%.*} fps  threads=${THREADS} (x264 ${X264_THREADS})  vmaf: ${vmaf_desc}"
 echo ">> rate control: ${rc_desc}"
 echo ">> mode: ${mode}"
 
@@ -456,11 +458,11 @@ fi
 if [ "$rc_mode" = 2pass ]; then
     n_cmd="${pre}${n_env}${enc_pin}'$YAH264' $n_in --pass 1 --stats '$wd/n.stats' $YAH264_ARGS --threads $THREADS -o '$wd/p1.264' && \
            ${pre}${n_env}${enc_pin}'$YAH264' $n_in --pass 2 --stats '$wd/n.stats' $YAH264_ARGS --threads $THREADS -o '$wd/next.264'"
-    x_cmd="${pre}${enc_pin}'$X264' --pass 1 --stats '$wd/x.stats' $x_asm $X264_ARGS --threads $THREADS -o '$wd/xp1.264' $x_in && \
-           ${pre}${enc_pin}'$X264' --pass 2 --stats '$wd/x.stats' $x_asm $X264_ARGS --threads $THREADS -o '$wd/x264.264' $x_in"
+    x_cmd="${pre}${enc_pin}'$X264' --pass 1 --stats '$wd/x.stats' $x_asm $X264_ARGS --threads $X264_THREADS -o '$wd/xp1.264' $x_in && \
+           ${pre}${enc_pin}'$X264' --pass 2 --stats '$wd/x.stats' $x_asm $X264_ARGS --threads $X264_THREADS -o '$wd/x264.264' $x_in"
 else
     n_cmd="${pre}${n_env}${enc_pin}'$YAH264' $n_in $n_rc $YAH264_ARGS --threads $THREADS -o '$wd/next.264'"
-    x_cmd="${pre}${enc_pin}'$X264' $x_rc $x_asm $X264_ARGS --threads $THREADS -o '$wd/x264.264' $x_in"
+    x_cmd="${pre}${enc_pin}'$X264' $x_rc $x_asm $X264_ARGS --threads $X264_THREADS -o '$wd/x264.264' $x_in"
 fi
 
 x_cached=0

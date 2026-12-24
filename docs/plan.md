@@ -74,10 +74,11 @@ into its subsystem doc's "What didn't work" table.
 
 ### Speed on other machines
 
-1. The AMD EPYC at 8 and 16 vCPUs, where yah264 takes 8% and 23% longer than on
-   Graviton4, or 5% and 9% on two-minute clips.
-2. Auto threads on the whole machine, where the EPYC takes 1.35 times as long
-   as Graviton4 (see [threading](threading.md)).
+1. The AMD EPYC at 8 and 16 vCPUs, where yah264 takes 7% and 20% longer than on
+   Graviton4, or 3% and 8% on two-minute clips. With only SSE4.2 it also takes
+   5% to 12% longer at 1 to 4 vCPUs.
+2. Auto threads on the whole machine, where the EPYC takes 1.30 times as long as
+   Graviton4 (see [threading](threading.md)).
 
 ### Rate control ([rate-control.md](rate-control.md))
 

@@ -279,7 +279,7 @@ manual.
 | AVX-512 limited to pixel metrics and the 8x8 scan | The pixel kernels win on both vendors. MC has no AVX-512 kernel yet. |
 | SVE only at 256 bits or wider | At 128 bits it did no better than NEON. On Graviton3 it takes 0.976x NEON's CPU time on one binary. |
 | Unaligned loads everywhere | A frame plane starts at a border offset inside its buffer. Nothing promises alignment. |
-| On Linux, planes and macroblock records of 2 MB or more get their own mappings and ask for huge pages | About 30% to 60% fewer page faults and a third or less of the L2 dTLB misses on EPYC 9R14, with the same output. At medium on 16 vCPUs, a 4K clip takes about 5% less wall time on EPYC 9R14 and 4% less on Xeon 8488C. With 2 and 8 threads on EPYC 9R14 and Graviton4, a 1080p60 superfast encode of a four-clip mosaic takes about 5% less CPU and wall time, and a game clip at veryfast about 3% less. Peak memory stays within 1%. It drops 11% to 35% when the CLI opens an encoder per GOP, because closed encoders give their memory back. The kernel's transparent huge pages must be set to `madvise` or `always` for the speed. |
+| On Linux, large planes, macroblock records, the CLI's input frames, the lookahead ring and quarter-pel sets use mappings that ask for huge pages | About 30% to 60% fewer page faults and a third or less of the L2 dTLB misses on EPYC 9R14, with the same output. At medium on 16 vCPUs, two 4K clips take 6% to 11% less wall time on EPYC 9R14 and Xeon 8488C with AVX-512 and on Graviton4, with the CLI also reusing its input frames. Peak memory in those runs ranges from 43% lower to 10% higher. With only SSE4.2 on EPYC 9R14, the input frames, lookahead ring and quarter-pel sets alone raise it on one of the clips, by 7% to 26% over three runs. With 2 and 8 threads on EPYC 9R14 and Graviton4, a 1080p60 superfast encode of a four-clip mosaic takes about 5% less CPU and wall time, and a game clip at veryfast about 3% less. Peak memory drops 11% to 35% when the CLI opens an encoder per GOP, because closed encoders give their memory back. The kernel's transparent huge pages must be set to `madvise` or `always` for the speed. |
 | On x86, rows are read back at the width they were written | A load that spans several recent stores stalls. Building the edge table in registers instead of a byte array took 19% to 29% off the intra 4x4 search. |
 | Per-class `Y264_ASM_OFF` bits | A profile in a dev_knobs build can price one kernel family without a rebuild. |
 | Tier cap at build time and run time | `-Dsimd=none` gives a truly pure-C binary. In a dev_knobs build, `Y264_SIMD_FORCE` lets one binary on one machine test every tier. |
@@ -297,27 +297,29 @@ ranges span sunflower 1080p and crowd_run 4K.
 
 The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
-In the parity rows, with SIMD on at one pinned vCPU and the file sizes
-matched, yah264 takes this share of x264's wall time. Each figure is a
-geometric mean over five clips from 1080p to 4K. Each tier ran on its own
-host, so the gap between two rows of one chip isn't the cost of the AVX2
-tier alone. The Xeon is an m7i, with the same chip as a c7i.
+In the parity rows, with SIMD on at one pinned vCPU and the file sizes matched,
+yah264 takes this share of x264's wall time. Each figure is the median over
+three 1080p clips and one 4K clip, with both encoders limited to the tier. The
+Xeon is an m7i, with the same chip as a c7i.
 
 | machine | tier | wall time against x264 |
 |---|---|--:|
-| AMD EPYC 9R14 | AVX2 | 0.73 |
-| AMD EPYC 9R14 | AVX-512 | 0.72 |
-| Intel Xeon 8488C | AVX2 | 0.74 |
-| Intel Xeon 8488C | AVX-512 | 0.74 |
-| AWS Graviton4 | NEON | 0.60 |
+| AMD EPYC 9R14 | SSE4.2 | 0.75 |
+| AMD EPYC 9R14 | AVX2 | 0.72 |
+| AMD EPYC 9R14 | AVX-512 | 0.70 |
+| Intel Xeon 8488C | SSE4.2 | 0.76 |
+| Intel Xeon 8488C | AVX2 | 0.72 |
+| Intel Xeon 8488C | AVX-512 | 0.73 |
+| AWS Graviton4 | NEON | 0.59 |
 
 yah264 retires 3% to 11% fewer instructions on x86-64 than on arm64. At one
-thread its time on the EPYC is 0.97 of Graviton4's with AVX-512 and 0.98 with
-only AVX2. One Xeon core, running two threads on 2 vCPUs, takes 0.83 of the
+thread, two sets of runs put its time on the EPYC at 0.92 and 0.98 of
+Graviton4's with AVX-512, 0.94 and 0.99 with only AVX2, and 1.05 both times with
+only SSE4.2. One Xeon core, running two threads on 2 vCPUs, takes 0.81 of the
 time one Graviton4 vCPU does. The ratio is worse on x86 for two reasons. x264
 has x86-only assembly for entropy cost, trellis and motion search, which run as
-C in its arm64 build. And Neoverse-V2 runs yah264 at 3.1 to 3.2 instructions
-per cycle, against 2.1 to 2.5 on the two x86 chips.
+C in its arm64 build. And Neoverse-V2 runs yah264 at 3.1 to 3.2 instructions per
+cycle, against 2.1 to 2.5 on the two x86 chips.
 
 ## What didn't work
 
