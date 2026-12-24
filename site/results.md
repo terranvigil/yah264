@@ -120,58 +120,49 @@ the most a near-null control or a repeat run moved a ladder. Big Buck Bunny at
 The Apple column is the parity table above, as the range of group medians for
 each goal. Its all-core goals use 18 cores.
 
-The cloud columns come from three rented 32-vCPU AWS machines. Five clips from
-1080p to 4K run six seconds each. x264 is built from commit b35605a. yah264
-runs at CRF 23, and x264's CRF is set per clip to make a file of about the same
-size. Both are built with gcc. The goal 1 cloud figures are geometric means over
-the five clips. Goal 3 there is the median over 1080p clips on 16 vCPUs fixed
-with `taskset`, with x264 at its default thread count. Goal 2 has no fair cloud
-figure yet, because x264 had fewer threads than its default in that run. See
+The cloud columns come from three rented 32-vCPU AWS machines. x264 is built
+from commit b35605a and runs at its default thread count. Each clip's CRF pair
+is set so the two files are about the same size, near x264's CRF 23. Both
+encoders are built with gcc. The figures are medians over three 1080p clips of
+10 to 20 seconds. The all-core goals use 16 vCPUs fixed with `taskset`. See
 [architectures](architectures.md) for the tiers.
 
 | goal | Apple M5 Max, NEON | AMD EPYC 9R14, AVX-512 | Intel Xeon 8488C, AVX-512 | AWS Graviton4, NEON |
 |---|--:|--:|--:|--:|
-| goal 1, C, one thread | 0.46-0.73 | 0.60 | 0.61 | 0.57 |
-| goal 2, C, all cores | 0.48-0.73 | not measured | not measured | not measured |
+| goal 1, C, one thread | 0.46-0.73 | 0.67 | 0.69 | 0.63 |
+| goal 2, C, all cores | 0.48-0.73 | 0.63 | 0.67 | 0.53 |
 | goal 3, SIMD, all cores | 0.52-0.78 | 0.79 | 0.85 | 0.60 |
 
-The same machines with SIMD on, at one vCPU and with auto threads on the whole
-machine, over the same five clips. The AVX2 columns are a build without the AVX-512 tier.
-The Xeon ran on an m7i, which has the same chip as a c7i, because no c7i
-spot capacity was free.
+With SIMD on, these are medians over the same three clips and one 4K clip. On
+x86 each column limits both encoders to that tier. The Xeon ran on an m7i, which
+has the same chip as a c7i.
 
-| vCPUs | AMD EPYC 9R14, AVX-512 | AMD EPYC 9R14, AVX2 | Intel Xeon 8488C, AVX-512 | Intel Xeon 8488C, AVX2 | AWS Graviton4 |
-|---|--:|--:|--:|--:|--:|
-| 1 | 0.72 | 0.73 | 0.74 | 0.74 | 0.60 |
-| whole machine, auto | 0.89 | 0.90 | 0.81 | 0.81 | 0.54 |
+| vCPUs | EPYC 9R14, AVX-512 | EPYC 9R14, AVX2 | EPYC 9R14, SSE4.2 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 | Xeon 8488C, SSE4.2 | Graviton4 |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 0.70 | 0.72 | 0.75 | 0.73 | 0.72 | 0.76 | 0.59 |
+| 2 | 0.70 | 0.71 | 0.75 | 0.77 | 0.77 | 0.79 | 0.57 |
+| 4 | 0.70 | 0.70 | 0.75 | 0.78 | 0.77 | 0.79 | 0.57 |
+| 8 | 0.72 | 0.72 | 0.76 | 0.79 | 0.78 | 0.80 | 0.57 |
+| 16 | 0.78 | 0.78 | 0.82 | 0.84 | 0.82 | 0.83 | 0.58 |
+| whole machine, auto | 0.84 | 0.81 | 0.85 | 0.80 | 0.75 | 0.79 | 0.57 |
 
-On 16 vCPUs, x264 starts 24 threads by default. These are medians over short
-clips of each size:
+On 16 vCPUs, these are medians over 2 to 4 short clips of each size:
 
-| 16 vCPUs, by size | AMD EPYC 9R14, AVX-512 | AMD EPYC 9R14, AVX2 | Intel Xeon 8488C, AVX-512 | Intel Xeon 8488C, AVX2 | AWS Graviton4 |
+| 16 vCPUs, by size | EPYC 9R14, AVX-512 | EPYC 9R14, AVX2 | Xeon 8488C, AVX-512 | Xeon 8488C, AVX2 | Graviton4 |
 |---|--:|--:|--:|--:|--:|
 | CIF | 0.69 | 0.69 | 0.70 | 0.71 | 0.55 |
 | 720p | 0.84 | 0.85 | 0.87 | 0.85 | 0.65 |
 | 1080p | 0.79 | 0.78 | 0.85 | 0.82 | 0.60 |
 | 4K | 0.72 | 0.71 | 0.80 | 0.81 | 0.56 |
 
-At 2 to 8 vCPUs, also with x264 at its default and with AVX-512 on x86, these are
-medians over four clips:
-
-| vCPUs | AMD EPYC 9R14 | Intel Xeon 8488C | AWS Graviton4 |
-|---|--:|--:|--:|
-| 2 | 0.76 | 0.79 | 0.61 |
-| 4 | 0.75 | 0.80 | 0.60 |
-| 8 | 0.77 | 0.82 | 0.60 |
-
-yah264 wins on every clip at 1 to 16 vCPUs. At one thread
-its bitstream is the same on all three machines. The ratio is worse on x86 because x264's x86
-build has hand-written assembly for entropy cost, trellis and motion search,
-which run as C in its arm64 build. Neoverse-V2 also runs yah264 at more
-instructions per cycle than the x86 chips do. yah264 on the EPYC matches its
-time on Graviton4 at 1 to 4 vCPUs, with AVX-512 or only AVX2, and is slower at
-8 and 16. Judged per physical core, the Xeon runs faster than Graviton4 at 1 to
-8 cores. The [threading
+yah264 wins on every clip in these tables. At one thread its bitstream is the
+same on all three machines. The ratio is worse on x86 because x264's x86 build
+has hand-written assembly for entropy cost, trellis and motion search, which run
+as C in its arm64 build. Neoverse-V2 also runs yah264 at more instructions per
+cycle than the x86 chips do. yah264 on the EPYC matches its time on Graviton4 at
+1 to 4 vCPUs, with AVX-512 or only AVX2, and is slower at 8 and 16. Compared
+core for core on the same tiers, the Xeon is faster than Graviton4 at 1 to 4
+cores and about level at 8. The [threading
 notes](https://github.com/terranvigil/yah264/blob/main/docs/threading.md#cloud-machines)
 have both comparisons.
 
@@ -179,17 +170,18 @@ Both encoders' plain C was built with gcc. In a separate Graviton4 check,
 x264's clang build ran 12% to 18% faster on three cells, so goals 1 and 2 may
 flatter yah264 by about that much.
 
-yah264 also wins the whole-machine row on average on all three machines.
-Riverbed is about a tie on the EPYC and the Xeon. Auto runs up to 24 threads
-with the bytes of 16. x264 runs up to 48 on these machines, and more threads
-cost x264 some compression, as the [threading
+On the whole machine, riverbed is the closest clip, at 0.94 to 0.98 on the EPYC
+and 0.93 to 0.96 on the Xeon across the three SIMD tiers. Auto runs up to 24
+threads with the bytes of 16. x264 runs up to 48 on these machines, and more
+threads cost x264 some compression, as the [threading
 notes](https://github.com/terranvigil/yah264/blob/main/docs/threading.md#thread-count-and-quality)
-show. Against Graviton4's whole machine, the EPYC takes 1.35 times as long and
+show. Against Graviton4's whole machine, the EPYC takes 1.30 times as long and
 the Xeon, with 16 cores against 32, 1.55.
 
-The EPYC takes 8% and 23% longer than Graviton4 at 8 and 16 vCPUs. On two whole
-two-minute 1080p clips it takes 5% and 9% longer. The plan is to cut the time
-threads wait there and to keep reads within one L3 cache.
+The EPYC takes 7% and 20% longer than Graviton4 at 8 and 16 vCPUs. On two
+two-minute 1080p clips it takes 3% and 8% longer. The plan is to cut the time
+threads wait there and to keep reads within one L3 cache. With only SSE4.2 the
+EPYC also takes 5% to 12% longer at 1 to 4 vCPUs.
 
 The SIMD tiers on their own come from a one-thread profile at CRF 23 on 60
 frames of sunflower at 1080p and 20 of crowd_run at 4K. Retired instructions
@@ -356,12 +348,12 @@ Both get the same thread count: one for goal 1, and 0 (auto, as each ships) for
 goals 2 and 3. Our auto is the smaller of the online core count and 24; on
 Linux an affinity mask or cgroup quota caps it too.
 
-The `rows` leg of `scripts/cloud/campaign.sh` reproduces the one-thread and
-whole-machine cloud rows. At 2 to 16 vCPUs it gives both encoders the same
-explicit thread count, which is fewer than x264 uses by default, so it flatters
-yah264 there. Only the whole-machine row runs auto. The tables add `1` to `ROWS` and set
-`CLIPS` to the five clips. In the one-vCPU and whole-machine SIMD rows the y4m
-feeder shares the encoder's vCPUs, while the script gives it the other ones.
+The `rows` leg of `scripts/cloud/campaign.sh` runs the same comparison on a
+cloud machine at its highest SIMD tier, with x264 at its default thread count.
+For the tables' clips, add `1` to `ROWS` (`g3` is the 16-vCPU row), set
+`SET_SECONDS=20`, and point `CLIPS` at sunflower, pedestrian_area and riverbed
+at 1080p and a 10-second cut of Big Buck Bunny at 4K. The leg prints each clip
+and a geometric mean. The tables here take the median.
 
 x264's configure always adds `-fno-tree-vectorize`, which denies its C the
 auto-vectorization ours gets. For the pure C rows we build x264 with

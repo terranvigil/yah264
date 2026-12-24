@@ -297,27 +297,29 @@ ranges span sunflower 1080p and crowd_run 4K.
 
 The AVX-512 rows were measured before the SAD kernels moved to AVX2.
 
-In the parity rows, with SIMD on at one pinned vCPU and the file sizes
-matched, yah264 takes this share of x264's wall time. Each figure is a
-geometric mean over five clips from 1080p to 4K. Each tier ran on its own
-host, so the gap between two rows of one chip isn't the cost of the AVX2
-tier alone. The Xeon is an m7i, with the same chip as a c7i.
+In the parity rows, with SIMD on at one pinned vCPU and the file sizes matched,
+yah264 takes this share of x264's wall time. Each figure is the median over
+three 1080p clips and one 4K clip, with both encoders limited to the tier. The
+Xeon is an m7i, with the same chip as a c7i.
 
 | machine | tier | wall time against x264 |
 |---|---|--:|
-| AMD EPYC 9R14 | AVX2 | 0.73 |
-| AMD EPYC 9R14 | AVX-512 | 0.72 |
-| Intel Xeon 8488C | AVX2 | 0.74 |
-| Intel Xeon 8488C | AVX-512 | 0.74 |
-| AWS Graviton4 | NEON | 0.60 |
+| AMD EPYC 9R14 | SSE4.2 | 0.75 |
+| AMD EPYC 9R14 | AVX2 | 0.72 |
+| AMD EPYC 9R14 | AVX-512 | 0.70 |
+| Intel Xeon 8488C | SSE4.2 | 0.76 |
+| Intel Xeon 8488C | AVX2 | 0.72 |
+| Intel Xeon 8488C | AVX-512 | 0.73 |
+| AWS Graviton4 | NEON | 0.59 |
 
 yah264 retires 3% to 11% fewer instructions on x86-64 than on arm64. At one
-thread its time on the EPYC is 0.97 of Graviton4's with AVX-512 and 0.98 with
-only AVX2. One Xeon core, running two threads on 2 vCPUs, takes 0.83 of the
+thread, two sets of runs put its time on the EPYC at 0.92 and 0.98 of
+Graviton4's with AVX-512, 0.94 and 0.99 with only AVX2, and 1.05 both times with
+only SSE4.2. One Xeon core, running two threads on 2 vCPUs, takes 0.81 of the
 time one Graviton4 vCPU does. The ratio is worse on x86 for two reasons. x264
 has x86-only assembly for entropy cost, trellis and motion search, which run as
-C in its arm64 build. And Neoverse-V2 runs yah264 at 3.1 to 3.2 instructions
-per cycle, against 2.1 to 2.5 on the two x86 chips.
+C in its arm64 build. And Neoverse-V2 runs yah264 at 3.1 to 3.2 instructions per
+cycle, against 2.1 to 2.5 on the two x86 chips.
 
 ## What didn't work
 
