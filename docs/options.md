@@ -1443,6 +1443,8 @@ records, and peak memory is close to the worker count times its size:
 | 2160p | 1.4 to 1.7 GiB | up to 3.0 GiB |
 
 `--max-memory MIB` budgets the whole encode, half of physical RAM by default.
+On Linux, a cgroup memory limit below physical RAM takes its place in every
+limit here, so an encode in a container sizes itself to the container.
 When the workers wouldn't fit, fewer GOPs run at once, each with a wider
 wavefront. The thread budget doesn't change. On a 64 GiB machine the default
 never limits 1080p, or 2160p titles at 16 threads. On a 16 GiB laptop it
@@ -1534,10 +1536,11 @@ and bitstream identical to a whole-input read. A pipe gets the same schedule by
 waiting for EOF or the `--threads + 1`'th GOP boundary before dispatching.
 
 The memory refusal measures the window, not the clip. The limit is half of
-physical RAM (`Y264_MAX_INPUT_MB` overrides it in MiB), counted on physical
-rather than free memory because macOS reclaims most inactive, speculative or
-purgeable pages on demand. A free-page gate would refuse encodes that could
-run, and answer differently between runs.
+physical RAM, or of a lower cgroup limit (`Y264_MAX_INPUT_MB` overrides it in
+MiB). With `--frames`, the window is never counted as more than that many
+frames. The limit is counted on physical rather than free memory because macOS
+reclaims most inactive, speculative or purgeable pages on demand. A free-page
+gate would refuse encodes that could run, and answer differently between runs.
 
 ```
 y264: this encode needs 41.7 GiB of memory and the limit is 32.0 GiB
