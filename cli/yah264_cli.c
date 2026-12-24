@@ -310,6 +310,23 @@ static int read_planes3(FILE *in, void *y, void *u, void *v, size_t ys, size_t c
 #include <sys/sysctl.h>
 #endif
 
+static _Noreturn void die(const char *why);
+
+/* allocations with nothing to fall back on */
+static void *xrealloc(void *p, size_t n)
+{
+    p = realloc(p, n ? n : 1);
+    if (!p) die("out of memory");
+    return p;
+}
+static void *xmalloc(size_t n) { return xrealloc(NULL, n); }
+static void *xcalloc(size_t n, size_t sz)
+{
+    void *p = calloc(n ? n : 1, sz);
+    if (!p) die("out of memory");
+    return p;
+}
+
 /* Video signal (VUI) from --range/--colorprim/--transfer/--colormatrix/
  * --chromaloc and the Y4M XCOLORRANGE tag. H.273 codes; names for the
  * common ones. Unset = nothing signalled. */
@@ -456,7 +473,7 @@ static int parse_plan(const char *path)
         char *h = strchr(line, '#'); if (h) *h = 0;
         int first, last, nread = 0;
         if (sscanf(line, "%d %d%n", &first, &last, &nread) < 2) continue;
-        g_zones = realloc(g_zones, (size_t)(g_nzones + 1) * sizeof *g_zones);
+        g_zones = xrealloc(g_zones, (size_t)(g_nzones + 1) * sizeof *g_zones);
         yah264_zone_t *z = &g_zones[g_nzones++];
         z->first = first; z->last = last; z->flags = 0; z->qp_offset = 0;
         for (char *tok = strtok(line + nread, " \t\r\n"); tok; tok = strtok(NULL, " \t\r\n")) {
@@ -528,7 +545,7 @@ static int parse_zones_arg(const char *arg)
                 rc = -1; break;
             }
         if (rc) break;
-        g_zones = realloc(g_zones, (size_t)(g_nzones + 1) * sizeof *g_zones);
+        g_zones = xrealloc(g_zones, (size_t)(g_nzones + 1) * sizeof *g_zones);
         g_zones[g_nzones++] = z;
     }
     if (!rc && !n) { fprintf(stderr, "y264: --zones: no zones in '%s'\n", arg); rc = -1; }
@@ -600,7 +617,7 @@ static int parse_qpfile(const char *path)
                 fprintf(stderr, "y264: qpfile %s:%d: frame %d is named twice\n", path, lineno, frame);
                 fclose(f); return -1;
             }
-        if (g_nforces == cap) { cap = cap ? cap * 2 : 64; g_forces = realloc(g_forces, (size_t)cap * sizeof *g_forces); }
+        if (g_nforces == cap) { cap = cap ? cap * 2 : 64; g_forces = xrealloc(g_forces, (size_t)cap * sizeof *g_forces); }
         g_forces[g_nforces++] = (yah264_frame_force_t){ frame, type, qp };
         if (type == YAH264_FORCE_IDR) g_force_idr = 1;
     }
@@ -620,7 +637,7 @@ static void apply_forces(yah264_encoder_t *e, int start, int end, int grid,
     for (int d = start + 1; (keys || grid > 0) && d < end; d++)
         nk += keys ? keys[d] : grid > 0 && d % grid == 0;
     if (!g_nforces && !nk) return;
-    yah264_frame_force_t *f = malloc((size_t)(g_nforces + nk) * sizeof *f); int m = 0;
+    yah264_frame_force_t *f = xmalloc((size_t)(g_nforces + nk) * sizeof *f); int m = 0;
     for (int i = 0; i < g_nforces; i++) {
         int d = g_forces[i].disp;
         if (d < start || d >= end) continue;
@@ -674,7 +691,7 @@ static void apply_forces(yah264_encoder_t *e, int start, int end, int grid,
 static void apply_zones(yah264_encoder_t *e, int start, int end)
 {
     if (!g_nzones) return;
-    yah264_zone_t *z = malloc((size_t)g_nzones * sizeof *z); int m = 0;
+    yah264_zone_t *z = xmalloc((size_t)g_nzones * sizeof *z); int m = 0;
     for (int i = 0; i < g_nzones; i++) {
         int a = g_zones[i].first, b = g_zones[i].last;
         if (b < start || a >= end) continue;
@@ -1877,7 +1894,7 @@ static void recon_dump_cb(void *ud, const yah264_picture_t *rec, int disp, int d
     if (disp >= rd->cap) {
         int nc = rd->cap ? rd->cap : 16;
         while (nc <= disp) nc *= 2;
-        rd->frames = realloc(rd->frames, (size_t)nc * sizeof(uint8_t *));
+        rd->frames = xrealloc(rd->frames, (size_t)nc * sizeof(uint8_t *));
         for (int i = rd->cap; i < nc; i++) rd->frames[i] = NULL;
         rd->cap = nc;
     }
@@ -1885,7 +1902,7 @@ static void recon_dump_cb(void *ud, const yah264_picture_t *rec, int disp, int d
     /* The library that produced this recon names its own sample width, so a
      * dumper registered once serves either encoder. */
     size_t sz = depth > 8 ? 2 : 1;
-    uint8_t *buf = malloc((ys + 2 * cs) * sz), *dst = buf;
+    uint8_t *buf = xmalloc((ys + 2 * cs) * sz), *dst = buf;
     for (int p = 0; p < 3; p++) {
         int pw = p ? rd->w / g_sub_w : rd->w, ph = p ? rd->h / g_sub_h : rd->h;
         const uint8_t *src = rec->plane[p];
@@ -2200,38 +2217,32 @@ static int fs_ready(const gop_job_t *j, int i)
 /* Append a GOP boundary and grow the per-GOP output arrays with it. Only the
  * unknown-frame-count path calls this; when n is known the table is built whole
  * before the reader starts. Under the lock. */
-static int gop_grow(gop_job_t *j);
-static int gop_push(gop_job_t *j, int end)
+static void gop_grow(gop_job_t *j);
+static void gop_push(gop_job_t *j, int end)
 {
-    if (j->n_gops + 2 > j->gops_cap && gop_grow(j) != 0)
-        return -1;
+    if (j->n_gops + 2 > j->gops_cap) gop_grow(j);
     j->gop_start[++j->n_gops] = end;
-    return 0;
 }
 
 /* Grow the per-GOP arrays by one step (64, then doubling). Under the lock,
  * or before the workers exist. */
-static int gop_grow(gop_job_t *j)
+static void gop_grow(gop_job_t *j)
 {
     {
         int nc = j->gops_cap ? j->gops_cap * 2 : 64;
-        int *gs = realloc(j->gop_start, (size_t)(nc + 1) * sizeof(int));
-        uint8_t **gd = realloc(j->gop_data, (size_t)nc * sizeof(uint8_t *));
-        size_t *gz = realloc(j->gop_size, (size_t)nc * sizeof(size_t));
-        unsigned char *gk = realloc(j->gop_done, (size_t)nc);
-        yah264_rc_state_t *rs = realloc(j->rc_state, (size_t)nc * sizeof(*rs));
-        unsigned char *rr = realloc(j->rc_ready, (size_t)nc);
-        int *pg = realloc(j->pull_gop, (size_t)nc * sizeof(int));
+        int *gs = xrealloc(j->gop_start, (size_t)(nc + 1) * sizeof(int));
+        uint8_t **gd = xrealloc(j->gop_data, (size_t)nc * sizeof(uint8_t *));
+        size_t *gz = xrealloc(j->gop_size, (size_t)nc * sizeof(size_t));
+        unsigned char *gk = xrealloc(j->gop_done, (size_t)nc);
+        yah264_rc_state_t *rs = xrealloc(j->rc_state, (size_t)nc * sizeof(*rs));
+        unsigned char *rr = xrealloc(j->rc_ready, (size_t)nc);
+        int *pg = xrealloc(j->pull_gop, (size_t)nc * sizeof(int));
         /* Grown with the rest rather than beside it: --frame-stats reached this
  * path with its array never allocated, because the array is built only
  * where the whole-input scan builds the GOP table. The symptom was an
  * empty stats file and no diagnostic. */
-        char **gf = j->want_fst ? realloc(j->gop_fst, (size_t)nc * sizeof(char *)) : NULL;
-        if (!gs || !gd || !gz || !gk || !rs || !rr || !pg || (j->want_fst && !gf)) return -1;
-        if (gs) j->gop_start = gs;
-        if (gd) j->gop_data = gd;
-        if (gz) j->gop_size = gz;
-        if (gk) j->gop_done = gk;
+        char **gf = j->want_fst ? xrealloc(j->gop_fst, (size_t)nc * sizeof(char *)) : NULL;
+        j->gop_start = gs; j->gop_data = gd; j->gop_size = gz; j->gop_done = gk;
         if (gf) j->gop_fst = gf;
         j->rc_state = rs; j->rc_ready = rr; j->pull_gop = pg;
         for (int i = j->gops_cap; i < nc; i++) {
@@ -2241,7 +2252,6 @@ static int gop_grow(gop_job_t *j)
         }
         j->gops_cap = nc;
     }
-    return 0;
 }
 
 /* Longest GOP first, index breaking ties -- a total order, so the queue hands
@@ -2260,7 +2270,7 @@ static void buf_append(uint8_t **buf, size_t *sz, size_t *cap,
 {
     if (*sz + n > *cap) {
         while (*sz + n > *cap) *cap *= 2;
-        *buf = realloc(*buf, *cap);
+        *buf = xrealloc(*buf, *cap);
     }
     memcpy(*buf + *sz, data, n);
     *sz += n;
@@ -2279,9 +2289,9 @@ static int rc_carry_on(void)
  * gop_push handles the streamed case). */
 static void job_rc_alloc(gop_job_t *j, int n)
 {
-    j->rc_state = calloc((size_t)n, sizeof(*j->rc_state));
-    j->rc_ready = calloc((size_t)n, 1);
-    j->pull_gop = malloc((size_t)n * sizeof(int));
+    j->rc_state = xcalloc((size_t)n, sizeof(*j->rc_state));
+    j->rc_ready = xcalloc((size_t)n, 1);
+    j->pull_gop = xmalloc((size_t)n * sizeof(int));
     for (int i = 0; i < n; i++) j->pull_gop[i] = -1;
 }
 /* Both allocators' release (job_rc_alloc above, the growth path in gop_push).
@@ -2401,17 +2411,15 @@ static void *gop_worker(void *arg)
             if (g >= j->idr_run_cap) {
                 int nc = j->idr_run_cap ? j->idr_run_cap : 64;
                 while (nc <= g) nc *= 2;
-                int *q = realloc(j->idr_run, (size_t)nc * sizeof(int));
-                if (q) { j->idr_run = q; j->idr_run_cap = nc; }
+                j->idr_run = xrealloc(j->idr_run, (size_t)nc * sizeof(int));
+                j->idr_run_cap = nc;
             }
-            if (g < j->idr_run_cap) {
-                for (; j->idr_run_n <= g; j->idr_run_n++) {
-                    int i = j->idr_run_n;
-                    j->idr_run[i] = i > 0 && j->gop_start[i] - j->gop_start[i - 1] == 1
-                                  ? j->idr_run[i - 1] + 1 : 0;
-                }
-                idr_base = j->idr_run[g] & 1;
+            for (; j->idr_run_n <= g; j->idr_run_n++) {
+                int i = j->idr_run_n;
+                j->idr_run[i] = i > 0 && j->gop_start[i] - j->gop_start[i - 1] == 1
+                              ? j->idr_run[i - 1] + 1 : 0;
             }
+            idr_base = j->idr_run[g] & 1;
             if (k >= 0 && j->pull_gop) j->pull_gop[k] = g;   /* a GOP waited for is a pull like any other */
         }
         /* Wait for the GOP's FIRST frame, not for all of it. Blocking until
@@ -2593,10 +2601,11 @@ static void *gop_worker(void *arg)
         struct fst_carry fcarry = { 0 };
         if (g_frame_stats && e) {
             fst = open_memstream(&fst_buf, &fst_len);
-            st_by = calloc((size_t)(end - start), sizeof *st_by);
+            if (!fst) die("out of memory");
+            st_by = xcalloc((size_t)(end - start), sizeof *st_by);
         }
         size_t cap = 1 << 16, sz = 0;
-        uint8_t *buf = malloc(cap);
+        uint8_t *buf = xmalloc(cap);
         yah264_nal_t *nal;
         int cnt;
 
@@ -2824,9 +2833,7 @@ static void *y4m_reader(void *arg)
         /* Without a known frame count the GOP table is built as the frames
  * arrive: a GOP becomes dispatchable exactly when its last frame is
  * read, which is also what keeps the queue running forward. */
-        if (!j->gops_final && n % r->keyint == 0 && gop_push(j, n) != 0) {
-            pthread_mutex_unlock(&j->lock); reader_fail(j); return NULL;
-        }
+        if (!j->gops_final && n % r->keyint == 0) gop_push(j, n);
         pthread_cond_broadcast(&j->cv_ready);
         pthread_mutex_unlock(&j->lock);
     }
@@ -3183,13 +3190,9 @@ static _Atomic(clean_set_t *) g_clean;
  * clean_hold, read by the waiter under the write lock */
 static struct { char *path; dev_t dev; ino_t ino; } g_clean_out[2];
 
-static void *clean_waiter(void *arg)
+/* remove the scratch files of a run that is ending; g_clean_dying is set */
+static void clean_files(void)
 {
-    (void)arg;
-    int sig = 0;
-    if (sigwait(&g_clean_set, &sig) != 0)
-        return NULL;
-    atomic_store(&g_clean_dying, 1);
     /* creates in flight finish first, but one stuck for seconds (a hung
      * mount) doesn't hold the signal off for good: past that the waiter
      * unlinks and raises anyway, and that one file may be left */
@@ -3208,6 +3211,29 @@ static void *clean_waiter(void *arg)
             && st.st_dev == g_clean_out[i].dev && st.st_ino == g_clean_out[i].ino)
             unlink(g_clean_out[i].path);
     }
+}
+
+/* End the run from any thread. _exit, since exit() would run the atexit hooks
+ * and close stdio under the threads still running. */
+static _Noreturn void die(const char *why)
+{
+    if (atomic_exchange(&g_clean_dying, 1))
+        for (;;)
+            pause();
+    fprintf(stderr, "y264: %s\n", why);
+    clean_files();
+    control_fd_restore();
+    _exit(1);
+}
+
+static void *clean_waiter(void *arg)
+{
+    (void)arg;
+    int sig = 0;
+    if (sigwait(&g_clean_set, &sig) != 0)
+        return NULL;
+    atomic_store(&g_clean_dying, 1);
+    clean_files();
     signal(sig, SIG_DFL);
     sigset_t one;
     sigemptyset(&one);
@@ -3712,7 +3738,7 @@ static int stats_tmp_finish(int rc)
 static char *tp_gop_path(const char *base, const char *tag, int g)
 {
     size_t n = strlen(base) + 64;
-    char *s = malloc(n);
+    char *s = xmalloc(n);
     snprintf(s, n, "%s.%s%d.%ld", base, tag, g, (long)getpid());
     return s;
 }
@@ -4508,11 +4534,11 @@ static int scan_pass(const yah264_param_t *param, FILE *in, long max_frames, int
     memset(plan, 0, sizeof *plan);
     if (!rc && n > 0) {
         plan->n = n;
-        plan->idr = malloc((size_t)n);
-        if (!plan->idr || g_api->shotscan_finish(ss) != n ||
+        plan->idr = xmalloc((size_t)n);
+        if (g_api->shotscan_finish(ss) != n ||
             g_api->shotscan_idr(ss, plan->idr, n) < 0 ||
             (plan->ns = g_api->shotscan_shots(ss, NULL, 0)) <= 0 ||
-            !(plan->shots = malloc((size_t)plan->ns * sizeof *plan->shots)) ||
+            !(plan->shots = xmalloc((size_t)plan->ns * sizeof *plan->shots)) ||
             g_api->shotscan_shots(ss, plan->shots, plan->ns) != plan->ns) {
             fprintf(stderr, "y264: the pre-scan failed\n");
             rc = -1;
@@ -4699,7 +4725,7 @@ static int scan_apply(gop_job_t *job, const yah264_param_t *param, int n,
         double ctitle = 0; long nf = 0;
         for (int k = 0; k < ns; k++) { int L = shots[k].last - shots[k].first + 1; ctitle += shots[k].pcost_mean * L; nf += L; }
         ctitle = nf ? ctitle / nf : 1.0;
-        double *soff = calloc((size_t)ns, sizeof *soff);
+        double *soff = xcalloc((size_t)ns, sizeof *soff);
         for (int k = 0; k < ns; k++) {
             double c = shots[k].pcost_mean > 0 ? shots[k].pcost_mean : ctitle;
             double off = 6.0 * (1.0 - qcomp) * log2(c / ctitle);
@@ -4708,7 +4734,7 @@ static int scan_apply(gop_job_t *job, const yah264_param_t *param, int n,
             if (L < minshot && k > 0) off = soff[k - 1];
             soff[k] = off;
         }
-        job->gop_rf = calloc((size_t)n, sizeof *job->gop_rf);   /* per frame here, per GOP below */
+        job->gop_rf = xcalloc((size_t)n, sizeof *job->gop_rf);   /* per frame here, per GOP below */
         for (int k = 0; k < ns; k++)
             for (int f = shots[k].first; f <= shots[k].last; f++) job->gop_rf[f] = crf0 + soff[k];
         if (g_shot_table)
@@ -4743,7 +4769,7 @@ static int scan_apply(gop_job_t *job, const yah264_param_t *param, int n,
     int keyint = job->keyint, n_gops = (n + keyint - 1) / keyint;
     free(job->gop_start);
     if (nidr > 0) {
-        job->gop_start = malloc((size_t)(nidr + 1) * sizeof(int));
+        job->gop_start = xmalloc((size_t)(nidr + 1) * sizeof(int));
         int m = 0;
         /* a two-pass takes its keys a segment of TP_SEG_MIN frames or more at
          * a time, the ones inside forced where the map has them */
@@ -4755,23 +4781,23 @@ static int scan_apply(gop_job_t *job, const yah264_param_t *param, int n,
         n_gops = m;
         if (seg && m < nidr) {
             free(job->tp_keys);
-            job->tp_keys = malloc((size_t)n);
-            if (job->tp_keys) memcpy(job->tp_keys, idr, (size_t)n);
+            job->tp_keys = xmalloc((size_t)n);
+            memcpy(job->tp_keys, idr, (size_t)n);
         }
     } else {
-        job->gop_start = malloc((size_t)(n_gops + 1) * sizeof(int));
+        job->gop_start = xmalloc((size_t)(n_gops + 1) * sizeof(int));
         for (int i = 0; i < n_gops; i++) job->gop_start[i] = i * keyint;
         job->gop_start[n_gops] = n;
     }
     if (job->gop_rf) {                     /* per-frame -> per-GOP (the GOP's first frame's shot) */
-        double *g_rf = calloc((size_t)n_gops, sizeof *g_rf);
+        double *g_rf = xcalloc((size_t)n_gops, sizeof *g_rf);
         for (int g = 0; g < n_gops; g++) g_rf[g] = job->gop_rf[job->gop_start[g]];
         free(job->gop_rf); job->gop_rf = g_rf;
     }
-    job->gop_data = calloc((size_t)n_gops, sizeof(uint8_t *));
-    job->gop_size = calloc((size_t)n_gops, sizeof(size_t));
-    job->gop_done = calloc((size_t)n_gops, 1);
-    job->gop_fst = job->want_fst ? calloc((size_t)n_gops, sizeof(char *)) : NULL;
+    job->gop_data = xcalloc((size_t)n_gops, sizeof(uint8_t *));
+    job->gop_size = xcalloc((size_t)n_gops, sizeof(size_t));
+    job->gop_done = xcalloc((size_t)n_gops, 1);
+    job->gop_fst = job->want_fst ? xcalloc((size_t)n_gops, sizeof(char *)) : NULL;
     job->gops_cap = n_gops;
     job_rc_alloc(job, n_gops);
     job->n_gops = n_gops;
@@ -5024,8 +5050,8 @@ static void gop_plan(int nthreads, const gop_plan_in_t *in, gop_plan_t *pl)
         if (gstart[i + 1] - gstart[i] != gstart[1] - gstart[0]) { ragged = 1; break; }
     int uneven = !force_k && gstart_known && g > 1 && g == n_gops && ragged;
     if (uneven) {
-        int *len = malloc((size_t)g * sizeof(int));
-        kw = malloc((size_t)g * sizeof(int));
+        int *len = xmalloc((size_t)g * sizeof(int));
+        kw = xmalloc((size_t)g * sizeof(int));
         for (int i = 0; i < g; i++) {
             len[i] = gstart[i + 1] - gstart[i];     /* worker i owns GOP i */
             kw[i] = 1;
@@ -5095,9 +5121,9 @@ static void gop_plan(int nthreads, const gop_plan_in_t *in, gop_plan_t *pl)
  * the flat queue below IS this schedule. */
     int queued = !force_k && gstart_known && g > 1 && g < n_gops;
     if (queued) {
-        gop_len_t *ord = malloc((size_t)n_gops * sizeof(*ord));
-        qk = malloc((size_t)n_gops * sizeof(int));
-        qorder = malloc((size_t)n_gops * sizeof(int));
+        gop_len_t *ord = xmalloc((size_t)n_gops * sizeof(*ord));
+        qk = xmalloc((size_t)n_gops * sizeof(int));
+        qorder = xmalloc((size_t)n_gops * sizeof(int));
         for (int i = 0; i < n_gops; i++) {
             int len = gstart[i + 1] - gstart[i];
             long want = ((long)len * nthreads + n - 1) / n;      /* ceil */
@@ -5376,17 +5402,17 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         n_gops = g_open_gop ? 1 : (n + keyint - 1) / keyint;
         job.gops_cap = n_gops;
         job_rc_alloc(&job, n_gops);
-        job.gop_start = malloc((size_t)(n_gops + 1) * sizeof(int));
-        job.gop_data  = calloc((size_t)n_gops, sizeof(uint8_t *));
-        job.gop_size  = calloc((size_t)n_gops, sizeof(size_t));
-        job.gop_done  = calloc((size_t)n_gops, 1);
-        job.gop_fst   = job.want_fst ? calloc((size_t)n_gops, sizeof(char *)) : NULL;
+        job.gop_start = xmalloc((size_t)(n_gops + 1) * sizeof(int));
+        job.gop_data  = xcalloc((size_t)n_gops, sizeof(uint8_t *));
+        job.gop_size  = xcalloc((size_t)n_gops, sizeof(size_t));
+        job.gop_done  = xcalloc((size_t)n_gops, 1);
+        job.gop_fst   = job.want_fst ? xcalloc((size_t)n_gops, sizeof(char *)) : NULL;
         for (int i = 0; i < n_gops; i++) job.gop_start[i] = i * keyint;
         job.gop_start[n_gops] = n;
         job.n_gops = n_gops;
         job.gops_final = 1;
     } else {
-        job.gop_start = malloc(sizeof(int));
+        job.gop_start = xmalloc(sizeof(int));
         job.gop_start[0] = 0;
     }
 
@@ -5455,9 +5481,9 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         n = job.n_read;
         if (job.rerr) { n = 0; }
         if (n > 0) {
-            const void **luma = malloc((size_t)n * sizeof(*luma));
-            int *lstride = malloc((size_t)n * sizeof(*lstride));
-            unsigned char *idr = calloc((size_t)n, 1);
+            const void **luma = xmalloc((size_t)n * sizeof(*luma));
+            int *lstride = xmalloc((size_t)n * sizeof(*lstride));
+            unsigned char *idr = xcalloc((size_t)n, 1);
             /* the encoder sees the --crop-rect window, so the scan does too */
             size_t yoff = ((size_t)g_crop_t * W + g_crop_l) * (size_t)g_enc_sample_sz;
             for (int i = 0; i < n; i++) {
@@ -5576,7 +5602,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         return 1;
     }
     if (param->rc.method == YAH264_RC_2PASS && param->rc.stats) {
-        gop_stats = calloc((size_t)n_gops, sizeof(char *));
+        gop_stats = xcalloc((size_t)n_gops, sizeof(char *));
         for (int i = 0; i < n_gops; i++)
             gop_stats[i] = tp_gop_path(param->rc.stats,
                                        param->rc.pass == 2 ? "p2gop" :
@@ -5589,7 +5615,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         if (param->rc.pass >= 2) {
             int fn = param->timebase.fps_num > 0 ? param->timebase.fps_num : 25;
             int fd = param->timebase.fps_den > 0 ? param->timebase.fps_den : 1;
-            gop_target = calloc((size_t)n_gops, sizeof(double));
+            gop_target = xcalloc((size_t)n_gops, sizeof(double));
             int sr = tp_split_pass2(param->rc.stats, gop_stats, gop_target, gstart,
                                     n_gops, param->rc.bitrate,
                                     (double)fn / fd * (param->interlaced ? 2 : 1), param);
@@ -5642,8 +5668,8 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
     p.frame_threads = k < wfcap ? k : wfcap;
     yah264_param_t *wp = NULL; int *owner = NULL;
     if (pl.kw) {
-        wp = malloc((size_t)g * sizeof(*wp));
-        owner = malloc((size_t)n_gops * sizeof(int));
+        wp = xmalloc((size_t)g * sizeof(*wp));
+        owner = xmalloc((size_t)n_gops * sizeof(int));
         for (int w = 0; w < g; w++) { wp[w] = *param; wp[w].frame_threads = pl.kw[w]; owner[w] = w; }
         free(pl.kw);
     }
@@ -5744,7 +5770,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
  * pushed a boundary, so they have to exist from the outset. */
     if (job.stream_start) {
         pthread_mutex_lock(&job.lock);
-        if (job.gops_cap == 0 && gop_grow(&job) != 0) job.stream_start = 0;
+        if (job.gops_cap == 0) gop_grow(&job);
         pthread_mutex_unlock(&job.lock);
     }
     /* Narrow the window to what the workers actually hold. Because frames are
@@ -5810,11 +5836,11 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
                 gop_trace_now(), job.n_read, n_gops, gstart_known ? "" : "+",
                 g, k);
     (void)rc_carry_on();    /* warm the lazy static before the workers race on it */
-    pthread_t *tid = malloc((size_t)g * sizeof(pthread_t));
-    gop_arg_t *wa = malloc((size_t)g * sizeof(*wa));
+    pthread_t *tid = xmalloc((size_t)g * sizeof(pthread_t));
+    gop_arg_t *wa = xmalloc((size_t)g * sizeof(*wa));
     for (int t = 0; t < g; t++) {
         wa[t].j = &job; wa[t].wid = t;
-        pthread_create(&tid[t], NULL, gop_worker, &wa[t]);
+        if (pthread_create(&tid[t], NULL, gop_worker, &wa[t]) != 0) die("cannot start the encoder's threads");
     }
 
     /* Write each GOP as it finishes, lowest un-emitted first, instead of holding
