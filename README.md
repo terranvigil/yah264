@@ -48,7 +48,7 @@ The table shows how many times faster yah264 is than x264 on three rented 32-vCP
 
 | goal | AMD EPYC 9R14 (AVX-512) | Intel Xeon 8488C (AVX-512) | AWS Graviton4 (NEON) |
 |---|--:|--:|--:|
-| 3: as shipped, SIMD on 16 vCPUs, 1080p | 1.27x | 1.18x | 1.67x |
+| 3: as shipped, SIMD on 16 vCPUs, 1080p | 1.27x | 1.18x | 1.68x |
 | 1: plain C on one thread | 1.67x | 1.63x | 1.75x |
 | 2: plain C on 16 vCPUs | not measured | not measured | not measured |
 | as shipped, whole machine, auto threads | 1.12x | 1.23x | 1.84x |
