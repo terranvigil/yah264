@@ -1300,6 +1300,14 @@ static const yah264_frame_force_t *force_at(const yah264_encoder_t *e, int disp)
     return NULL;
 }
 
+/* Refuse the forced B on input frame `disp`; the encode then fails. */
+static void force_b_refuse(yah264_encoder_t *e, int disp, const char *why)
+{
+    if (e->force_fail) return;
+    e->force_fail = disp + 1;
+    fprintf(stderr, "yah264: frame %d cannot be coded as a B frame (%s)\n", disp, why);
+}
+
 /* The absolute QP forced on the frame being coded, or -1 for "the rate control
  * decides". */
 static int forced_qp(const yah264_encoder_t *e)
@@ -11902,7 +11910,8 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
     if (en->is_idr) {
         anchor = 1;
     } else if (!e->badapt_on) {
-        anchor = (en->since_val % period) == 0;
+        /* a forced B can take the cadence's P */
+        anchor = (en->since_val % period) == 0 || e->la_brun >= e->bframes;
     } else if (e->la_brun >= e->bframes || !nen) {
         anchor = 1;
     } else {
@@ -11960,14 +11969,10 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
  * caller that asked for a placement and got a different one has no way
  * to tell. */
         if (en->is_idr || !nen || e->la_brun >= e->bframes) {
-            if (!e->force_fail) {
-                e->force_fail = force_disp + 1;
-                fprintf(stderr, "yah264: frame %d cannot be coded as a B frame (%s)\n",
-                        force_disp,
-                        en->is_idr ? "the key-frame interval places a key frame here"
-                                   : !nen ? "no later frame to predict backwards from"
-                                          : "the B run is already at --bframes");
-            }
+            force_b_refuse(e, force_disp,
+                           en->is_idr ? "the key-frame interval places a key frame here"
+                           : !nen ? "no later frame to predict backwards from"
+                                  : "the B run is already at --bframes");
         } else
             anchor = 0;
     }
@@ -13141,6 +13146,13 @@ static void refring_push(yah264_encoder_t *e, int poc)
  * anchor is available: at a GOP boundary or at end of stream). */
 static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
 {
+    for (int i = 0; i < e->nbuf && e->nforces; i++) {
+        const yah264_frame_force_t *ff = force_at(e, e->bdisp[i]);
+        if (ff && ff->type == YAH264_FORCE_B) {
+            force_b_refuse(e, e->bdisp[i], "no later I or P frame in its GOP to predict backwards from");
+            return -1;
+        }
+    }
     int ppf = e->fields ? 2 : 1, lag = e->cur_lag;
     e->cur_lag = e->height_in_mbs + 8;      /* nothing in flight: search to past the bottom edge */
     if (vbv_seg_last(e))            /* no gate runs for these */
@@ -17436,7 +17448,16 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
     /* With window flags the anchor decision was made at push time (b-adapt);
  * the legacy path keeps the fixed cadence. */
     int is_anchor = have_flags ? flag_anchor
-                               : (is_key || force == YAH264_FORCE_P || (since_idr % period) == 0);
+                               : (is_key || force == YAH264_FORCE_P || (since_idr % period) == 0 ||
+                                  e->nbuf >= e->bframes);
+    if (!have_flags && force == YAH264_FORCE_B) {
+        if (is_key || e->nbuf >= e->bframes) {
+            force_b_refuse(e, (int)e->frame_count,
+                           is_key ? "a key frame is placed here" : "the B run is already at --bframes");
+            return -1;
+        }
+        is_anchor = 0;
+    }
     if (rcr_flags >= 0)
         is_anchor = rcr_flags & 1;
     else if (e->rcr)
