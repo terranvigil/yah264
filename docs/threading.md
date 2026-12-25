@@ -239,6 +239,9 @@ times the number of frames from one P to the next, unless its match in the field
 good and costs under half of what intra does. A block that neither match suits doesn't
 ask.
 
+The frames left before a key frame become P frames once every frame they read is
+finished, so they have no limit.
+
 A reference B publishes row by row only if it got its own set of picture
 buffers. Without one, as under a bitrate with a VBV, it takes over the half-pel
 planes of the picture it replaces in the reference window. Its own later rows

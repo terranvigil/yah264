@@ -3255,7 +3255,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     }
     /* MT stage 3 (thread-scaled clamp): the vertical qpel reach every
  * stair_clamp / stair_l0_clamp site applies. Resolved once at open
- * (stair_lag_for), raised per mini-GOP by stair_lag_field. */
+ * (stair_lag_for), raised by stair_lag_field and flush_buffered_p. */
     f.stair_mvy_max = e->stair_capped ? 4 * (16 * fw->lag - STAIR_MARGIN_PX) : INT_MAX;
     f.mv_xlim_q = e->mv_xlim_q; f.mv_ylim_q = e->mv_ylim_q;
     /* a forced-skip re-code under --nal-hrd: the clamp would turn P_Skip and
@@ -13141,7 +13141,8 @@ static void refring_push(yah264_encoder_t *e, int poc)
  * anchor is available: at a GOP boundary or at end of stream). */
 static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
 {
-    int ppf = e->fields ? 2 : 1;
+    int ppf = e->fields ? 2 : 1, lag = e->cur_lag;
+    e->cur_lag = e->height_in_mbs + 8;      /* nothing in flight: search to past the bottom edge */
     if (vbv_seg_last(e))            /* no gate runs for these */
         e->rcp_vbv_tight = 1;
     long to_key = e->vseg.to_key - e->nbuf * ppf;   /* the arriving key codes after these */
@@ -13174,6 +13175,7 @@ static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
         }
         e->vseg.to_key = to_key;
         e->nbuf = 0;
+        e->cur_lag = lag;
         return 0;
     }
     for (int i = 0; i < e->nbuf; i++) {
@@ -13191,6 +13193,7 @@ static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
     }
     e->vseg.to_key = to_key;
     e->nbuf = 0;
+    e->cur_lag = lag;
     return 0;
 }
 

@@ -12,8 +12,8 @@ overlapped rows of a frame pool. A textured pan down is coded on one encoder at
 one reference (veryfast) and three (medium). Two more pans read farther below
 their own row than the threads' usual limit: P rows when the pan goes up, B rows
 when it goes down. A P row that reads too early fails only some runs, so the pan
-up is coded 8 times. Skips (exit 77) without
-ffmpeg.
+up is coded 8 times, with a key every 30 frames: the P frames just before one have
+no limit. Skips (exit 77) without ffmpeg.
 """
 import itertools, os, random, shlex, shutil, subprocess, sys, tempfile
 
@@ -59,7 +59,8 @@ def main():
             for (name, crf, vbv), preset, t in itertools.product(rows, presets, threads):
                 bad_runs = 0
                 for _ in range(runs):
-                    env = {**os.environ, "RECONCMP_PRESET": preset, "RECONCMP_CRF": crf, "RECONCMP_VBV": vbv}
+                    env = {**os.environ, "RECONCMP_PRESET": preset, "RECONCMP_CRF": crf, "RECONCMP_VBV": vbv,
+                           "RECONCMP_KEYINT": "30" if way == "up" else ""}
                     subprocess.run(WRAP + [sys.argv[1], src, out, rec, str(N), t, "700"],
                                    check=True, env=env, stderr=subprocess.DEVNULL)
                     dec = subprocess.run([ff, "-v", "error", "-i", out, "-f", "rawvideo", "-pix_fmt",

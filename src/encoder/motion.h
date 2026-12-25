@@ -72,10 +72,11 @@ void y264_me_set_list(int l);  /* reference list of the next search (the half-pe
  *
  * Y264_STAIR_LAG below is the FLOOR, not the value in force: stair_lag_for
  * (encoder.c) sets the runtime value at open from frame height and pool width,
- * the standard device for bounding an inter-thread MV range, and stair_lag_field
- * raises it for a mini-GOP that moves far. Each picture in flight keeps its own
- * copy (frame_work.lag, stair_burst.lag, stair_gate.lag); cur_lag only feeds it at
- * launch. It is never allowed below this floor. The soundness argument for ANY lag >= this floor is a closed
+ * the standard device for bounding an inter-thread MV range. stair_lag_field raises
+ * it for a mini-GOP that moves far, flush_buffered_p when nothing is in flight. Each
+ * picture in flight keeps its own copy (frame_work.lag, stair_burst.lag,
+ * stair_gate.lag); cur_lag only feeds it at launch. It is never allowed below
+ * this floor. The soundness argument for ANY lag >= this floor is a closed
  * form, not a re-measurement: the row-gate's producer-side publish bound
  * (16(r+LAG)+13 luma / +10 hpel / 8(r+LAG)+6 chroma, stair_trail_rows) and
  * this macro's reader-side touch bound both scale by exactly 16 per unit of

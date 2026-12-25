@@ -1413,7 +1413,7 @@ struct yah264_encoder {
  * Each picture's MV bound follows from its lag (mbcode.h, stair_mvy_max). */
     int              stair_lag;
     int              stair_capped;  /* 0: no frame pool, so no bound */
-    int              cur_lag;       /* stair_lag, or more for a mini-GOP that moves far */
+    int              cur_lag;       /* stair_lag, or more for far motion or with nothing in flight */
     int              mv_xlim_q, mv_ylim_q;   /* Table A-1 MV range for sps.level_idc, qpel */
 
     /* The pool width this open WILL build, resolved before the pool itself

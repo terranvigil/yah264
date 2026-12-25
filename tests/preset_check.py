@@ -12,7 +12,8 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - superfast runs without mb-tree until --mbtree;
 - a fast scroll, up or sideways, costs at most half again as much with B frames
   as without;
-- up or down, it costs about the same on 8 threads as on 1, also in a narrow strip;
+- up or down, it costs about the same on 8 threads as on 1, also in a narrow strip
+  and just before a key frame;
 - one-pass ABR on an expensive noise opening before cheap content comes off
   the opening QP during the noise, and spends its rate after it;
 - ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
@@ -498,9 +499,11 @@ def main():
                 check(t8 < 1.1 * t1, f"{preset}, text moving {what} px a frame: {t8 / t1:.2f}x the bytes on 8 threads")
 
         strip12 = [b"".join(bytes([220]) * (W - 44) + f[W * y + W - 44:W * (y + 1)] for y in range(H)) for f in text(24, 220, 24, step=12)]
-        write(src, strip12)
-        t8, t1 = (len(encode(enc, src, "--preset", "slow", "--crf", "26", "--threads", t)[0]) for t in ("8", "1"))
-        check(t8 < 1.1 * t1, f"slow, a narrow strip of text scrolling: {t8 / t1:.2f}x the bytes on 8 threads")
+        for what, pics, args in (("a narrow strip of text", strip12, ("--preset", "slow")),
+                                 ("a key every 12 frames", text(200, 32, 36, step=24), ("--preset", "veryfast", "--keyint", "12", "--control", os.devnull))):
+            write(src, pics)        # --control: one encoder codes past the key frames
+            t8, t1 = (len(encode(enc, src, *args, "--crf", "26", "--threads", t)[0]) for t in ("8", "1"))
+            check(t8 < 1.1 * t1, f"{what}, scrolling: {t8 / t1:.2f}x the bytes on 8 threads")
 
         src, stats = os.path.join(d, "noise.y4m"), os.path.join(d, "s.json")
         clip(src, 75, 200)
