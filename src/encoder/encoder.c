@@ -11304,6 +11304,7 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
  * price is set the stored d_inter adds yah264's calibrated mvlambda MV rate
  * vs the predictor and clamps to intra (propfrac semantics); otherwise it is
  * the pure best SATD. MVs stored in lowres qpel. */
+#define LR_STILL_SATD 64        /* an 8x8 this close needs no more search */
 struct lr_fme_ctx {
     yah264_encoder_t *e;
     const pixel *cur;
@@ -11319,6 +11320,8 @@ struct lr_fme_ctx {
     int settle, subgate;        /* HD parity stage 3, candidates 1 and 2 */
     int psub;                   /* subpel predictor rival (lr_me_block) */
     int sparse;                 /* search every other block */
+    const y264_lr_blk *prev[Y264_BRUN_MAX + 1]; /* frame-to-frame fields back to the anchor */
+    int nprev;
 };
 static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my);
 /* Flipped-axis wavefront cell: (r, c) -> (my, mx) = (hmb-1-r, wmb-1-c). */
@@ -11335,12 +11338,27 @@ static void lr_fme_cell(void *ctx, int tid, int r, int c)
         lr_fme_block(fc, wmb - 1 - k, my);
 }
 
+/* Collect the frame-to-frame fields from `en` back to the previous anchor: a
+ * fast pan is out of the anchor search's reach, and their sum isn't. A field
+ * pair takes no P seed from the anchor leg, so it doesn't pay for one. */
+static int lr_prev_legs(const yah264_encoder_t *e, const struct la_entry *en,
+                        const y264_lr_blk **prev)
+{
+    int n = 0, eidx = (int)(en - e->la), D = en->since_val - e->la_anchor_poc / 2;
+    for (int j = 0; !e->fields && j < D && j <= Y264_BRUN_MAX; j++) {
+        const y264_lr_blk *p = e->la[(eidx - j + e->la_cap) % e->la_cap].leg[LR_LEG_PREV];
+        if (p[0].mvx != LR_MV_INVALID) prev[n++] = p;
+    }
+    return n;
+}
+
 /* Fill `fc` for one field-ME leg; when the pool path applies, also fill `sp`
  * (the wavefront spec) and return 1 so the caller can run several INDEPENDENT
  * legs as one concurrent batch -- a lone 45x10 chunk grid caps at ~ncols/2
  * parallel, so batching the legs is where the lookahead's parallelism
  * actually comes from. Returns 0 = run it serially (small frame / no pool). */
-static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
+static int lowres_field_me_prep(yah264_encoder_t *e, const struct la_entry *en,
+                                const pixel *cur,
                                 const int32_t *d_intra, const pixel *ref,
                                 pixel *const subpel[16],
                                 const int16_t *colx, const int16_t *coly,
@@ -11350,8 +11368,9 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
 {
     *fc = (struct lr_fme_ctx){ e, cur, d_intra, ref, subpel, colx, coly,
                                colsf256, colsub, mvlambda, price, leg,
-                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1, 0 };
+                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1, 0, { NULL }, 0 };
     fc->sparse = lr_sparse(e);
+    if (en) fc->nprev = lr_prev_legs(e, en, fc->prev);
     /* a B pair field settles early and stays whole-pel */
     if (fc->sparse || (!price && lr_quick(&e->param))) {
         fc->settle = LR_QUICK_SETTLE;
@@ -11378,7 +11397,8 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
  * guarantees. So the flipped grid is bit-identical to the reverse raster
  * walk. Small frames stay serial: below a few hundred blocks the launch
  * costs more than the walk. */
-static void lowres_field_me(yah264_encoder_t *e, const pixel *cur,
+static void lowres_field_me(yah264_encoder_t *e, const struct la_entry *en,
+                            const pixel *cur,
                             const int32_t *d_intra, const pixel *ref,
                             pixel *const subpel[16],
                             const int16_t *colx, const int16_t *coly,
@@ -11388,7 +11408,7 @@ static void lowres_field_me(yah264_encoder_t *e, const pixel *cur,
     NLED_SITE(Y264_LED_SITE_LRFME);
     struct lr_fme_ctx fc;
     ntp_wf_spec_t sp;
-    int pooled = lowres_field_me_prep(e, cur, d_intra, ref, subpel, colx, coly,
+    int pooled = lowres_field_me_prep(e, en, cur, d_intra, ref, subpel, colx, coly,
                                       colsf256, colsub, mvlambda, price, leg,
                                       &fc, &sp);
     if (pooled) {
@@ -11429,7 +11449,7 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
             /* Fast skip: near-zero residual on a zero predictor. */
             if (!predx && !predy) {
                 long z = blk8_satd(sb, lw, ref + (my * 8) * lw + mx * 8, lw);
-                if (z < 64) {
+                if (z < LR_STILL_SATD) {
                     long c = z;
                     if (price && c > d_intra[i]) c = d_intra[i];
                     leg[i] = (y264_lr_blk){ (int32_t)c, 0, 0, 0 };
@@ -11444,11 +11464,25 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
             }
             cand[nc][0] = 0; cand[nc][1] = 0; nc++;
             int mvx, mvy; long satd;
-            lr_me_block(sb, lw, ref, lw, subpel, lw, lh,
-                        mx * 8, my * 8, predx, predy,
-                        (const int (*)[2])cand, nc, stage,
-                        fc->settle, fc->subgate, fc->psub,
-                        &mvx, &mvy, &satd);
+            long tot = lr_me_block(sb, lw, ref, lw, subpel, lw, lh,
+                                   mx * 8, my * 8, predx, predy,
+                                   (const int (*)[2])cand, nc, stage,
+                                   fc->settle, fc->subgate, fc->psub,
+                                   &mvx, &mvy, &satd);
+            if (fc->nprev && satd >= LR_STILL_SATD) { /* try the summed frame-to-frame vectors */
+                int sx = 0, sy = 0;
+                for (int k = 0; k < fc->nprev; k++) {
+                    sx += fc->prev[k][i].mvx * 4;       /* whole pel to quarter pel */
+                    sy += fc->prev[k][i].mvy * 4;
+                }
+                sx = median3(sx, -32 * mx, 4 * (lw - 8 - mx * 8));
+                sy = median3(sy, -32 * my, 4 * (lh - 8 - my * 8));
+                long t = blk8_satd_qp(sb, lw, ref, lw, subpel, mx * 8, my * 8, sx, sy) +
+                         lowres_mvbits(sx - predx) + lowres_mvbits(sy - predy);
+                if (t * 2 < tot)        /* a small win is often a repeat of the texture */
+                    lr_me_block(sb, lw, ref, lw, subpel, lw, lh, mx * 8, my * 8, sx, sy, NULL, 0,
+                                stage, fc->settle, fc->subgate, fc->psub, &mvx, &mvy, &satd);
+            }
             long c = satd;
             if (price) {
                 c += (long)lround(mvlambda * (lowres_mvbits((mvx - predx) >> 2) +
@@ -11620,7 +11654,7 @@ static void lowres_anchor_me(yah264_encoder_t *e, struct la_entry *en)
             }
         }
     } else {
-        lowres_field_me(e, en->lowres, en->d_intra, ref, e->lr_subpel[0],
+        lowres_field_me(e, en, en->lowres, en->d_intra, ref, e->lr_subpel[0],
                         thave ? e->la_anchor_mvx : NULL,
                         thave ? e->la_anchor_mvy : NULL, 256, 0,
                         mvlambda, price, leg);
@@ -11695,20 +11729,20 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
             ns = 0;
         }
         NLED(leg_anchor, 1); NLED(leg_next, 1);
-        if (!lowres_field_me_prep(e, bn->lowres, bn->d_intra, e->la_anchor_lr,
+        if (!lowres_field_me_prep(e, NULL, bn->lowres, bn->d_intra, e->la_anchor_lr,
                                   e->lr_subpel[0], bcx,
                                   bcy, sf0, 0, 0.0, 0,
                                   bn->leg[LR_LEG_ANCHOR], &fcs[ns], &sps[ns]))
-            lowres_field_me(e, bn->lowres, bn->d_intra, e->la_anchor_lr,
+            lowres_field_me(e, NULL, bn->lowres, bn->d_intra, e->la_anchor_lr,
                             e->lr_subpel[0], bcx, bcy,
                             sf0, 0, 0.0, 0, bn->leg[LR_LEG_ANCHOR]);
         else
             ns++;
-        if (!lowres_field_me_prep(e, bn->lowres, bn->d_intra, en->lowres,
+        if (!lowres_field_me_prep(e, NULL, bn->lowres, bn->d_intra, en->lowres,
                                   e->lr_subpel[1], bcx,
                                   bcy, sf0, 1, 0.0, 0,
                                   bn->leg[LR_LEG_NEXT], &fcs[ns], &sps[ns]))
-            lowres_field_me(e, bn->lowres, bn->d_intra, en->lowres,
+            lowres_field_me(e, NULL, bn->lowres, bn->d_intra, en->lowres,
                             e->lr_subpel[1], bcx, bcy,
                             sf0, 1, 0.0, 0, bn->leg[LR_LEG_NEXT]);
         else

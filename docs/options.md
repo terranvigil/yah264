@@ -1282,9 +1282,8 @@ one frame gives the hex search its lowres motion field, which it needs to
 follow a scroll or a pan. mb-tree would have almost no window to propagate
 over. With `--rc-lookahead 10` or more, add `--mbtree` to turn it back on. At
 the same `--crf`, superfast's files are usually within 5% of the size with
-`--mbtree`, and a third smaller on a scrolling page at one thread. The window holds a few
-frames back before the first one is coded, and `--tune zerolatency` turns it
-off.
+`--mbtree`. The window holds a few frames back before the first one is coded,
+and `--tune zerolatency` turns it off.
 
 Medium and faster (subme 7 and below, under rate control) have four more
 defaults that follow the picture's longer side. From 1920, auto partitions drop

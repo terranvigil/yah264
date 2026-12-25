@@ -23,6 +23,12 @@ lookahead's lowres motion field when the lookahead runs. Hex is the search at
 medium and faster, or with `--me hex`. `--rc-lookahead 0` runs no
 lookahead, so hex there starts without that field.
 
+A fast scroll moves farther between two P frames than the lookahead's own search
+reaches. So each block of its field also adds up the frame-to-frame vectors back
+to the last P or I frame, and searches again from the sum when that more than
+halves the cost. Only hex takes this step (the default below `--subme 8`, or
+`--me hex`). Field coding skips it.
+
 Below `--subme 8`, hex iterates to convergence and a terminal 8-point square
 catches minima diagonally off a vertex. The hex-parity features are on exactly
 when hex is the primary search: richer seeds, the lowres field, the square and
