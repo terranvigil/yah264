@@ -47,6 +47,7 @@ def main():
             name = "%d MB" % (lim // MB) if lim else "no limit"
             ok = rc == 0 or (lim and rc != "hang" and rc > 0)
             said += "out of memory" in err
+            ok = ok and "refused" not in err
             bad += not ok
             print("%s %-9s exit %s%s" % ("ok  " if ok else "FAIL", name, rc,
                                          "" if ok else "\n" + err[-600:]))

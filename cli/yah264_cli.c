@@ -5743,7 +5743,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
     }
     if (!prime) {
         if (!stats_clash)
-            fprintf(stderr, "y264: encoder_open failed -- these parameters were refused\n");
+            fprintf(stderr, "y264: encoder_open failed\n");
         tp_free_paths(gop_stats, n_gops, 1);
         free(gop_target);
         pthread_mutex_lock(&job.lock);
@@ -5850,10 +5850,14 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
         if (max_frames > 0 && keyint > 0 && max_frames <= INT_MAX)
             job.early_n = (int)((max_frames + keyint - 1) / keyint);
     }
-    if (g_gop_trace)
+    if (g_gop_trace) {
+        pthread_mutex_lock(&job.lock);
+        int nr = job.n_read;
+        pthread_mutex_unlock(&job.lock);
         fprintf(stderr, "gop-trace dispatch t %.3f read %d gops %d%s workers %d k %d slots 0\n",
-                gop_trace_now(), job.n_read, n_gops, gstart_known ? "" : "+",
+                gop_trace_now(), nr, n_gops, gstart_known ? "" : "+",
                 g, k);
+    }
     (void)rc_carry_on();    /* warm the lazy static before the workers race on it */
     pthread_t *tid = xmalloc((size_t)g * sizeof(pthread_t));
     gop_arg_t *wa = xmalloc((size_t)g * sizeof(*wa));
