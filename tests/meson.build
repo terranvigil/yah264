@@ -192,6 +192,13 @@ if rc_python.found()
     timeout : 300)
 endif
 
+# a forced B frame is coded as a B, or refused by frame number
+if rc_python.found()
+  test('force', rc_python,
+    args : [files('force_check.py'), yah264_cli_exe],
+    timeout : 300)
+endif
+
 # what the fast presets turn off, their ABR and HRD rate control, the subme
 # that --rd-surv-rank starts at, and the no-RDOQ decisions
 if rc_python.found()
