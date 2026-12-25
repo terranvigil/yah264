@@ -400,14 +400,14 @@ static void tprof_dump(void)
 
 /* MT Lever 3: the reference-frame staircase keeps the previous burst in
  * flight across the encode API boundary and starts the next anchor against
- * its per-row publish, adding the fixed P list-0 clamp (+ the wp source-sum
+ * its per-row publish, adding the P list-0 clamp (+ the wp source-sum
  * and P_Skip guard that make its reads bounded). */
 
 /* MT Lever 3 v5: staircase B DEPTH. With it on, a mini-GOP's non-reference
  * leaves staircase against the still-in-flight REFERENCE B (which grows the
  * anchor's trailing consumability pipeline of its own) instead of waiting for
  * it to complete -- the measured binding constraint of the t18 wall, where the
- * burst span is the B chain serial-among-itself. It adds a fixed vertical
+ * burst span is the B chain serial-among-itself. It adds a vertical
  * clamp on every leaf read of that reference B, in whichever list resolves to
  * it. DEFAULT ON; the async chain is what carries it. Resolved in
  * warm_lr_statics (function-local static, warmed there). */
@@ -781,8 +781,8 @@ static int stair_wide_rc_ok(const yah264_encoder_t *e)
  * anchor-vs-anchor case. An anchor's list-0 ME stops blocking until a live
  * burst's reference B has fully landed, and instead claims its rows against
  * that reference B's publish watermark (C->rprog) with its vertical search
- * clamped to the same bound as every other clamp on this arm -- e->stair_mvy_max
- * (a per-open runtime value, see stair_lag_for, not the fixed
+ * clamped to the same bound as every other clamp on this arm -- f->stair_mvy_max
+ * (from the mini-GOP's lag, see stair_lag_field, not the fixed
  * Y264_STAIR_MVY_MAX).
  *
  * THE MARGIN IS THE EXISTING ONE, AND NOT BY ANALOGY. The bound's soundness for
@@ -1999,17 +1999,18 @@ struct frame_work {
     const int32_t   *lr_seed_cost;
     /* v5 (Y264_STAIR_BDEPTH): the POC of this mini-GOP's reference B when the
  * burst shape is one the reference-B staircase covers, else -1. A B slice
- * whose list-1 or list-0 resolves to it takes the fixed vertical clamp.
+ * whose list-1 or list-0 resolves to it takes the vertical clamp.
  * A staircase burst passes its OWN captured shape (arrivals rewrite
  * e->nbuf/e->bpoc while an async chain preps). */
     int              refb_poc;
+    int              lag;           /* this mini-GOP's staircase lag */
 };
-/* refb_poc is a PARAMETER and not read here because of who calls this: an
+/* refb_poc and lag are PARAMETERS and not read here because of who calls this: an
  * async staircase chain builds its frame_work on a pool thread while the
- * arrival side rewrites e->nbuf and e->bpoc for the next mini-GOP. The chain
+ * arrival side rewrites the encoder's copies for the next mini-GOP. The chain
  * has its own captured shape and passes that; a caller on the arrival side
  * passes the encoder's through fw_default below. */
-static void fw_default_shape(const yah264_encoder_t *e, struct frame_work *fw, int refb_poc)
+static void fw_default_shape(const yah264_encoder_t *e, struct frame_work *fw, int refb_poc, int lag)
 {
     for (int c = 0; c < 3; c++) fw->rec[c] = e->rec[c];
     for (int c = 0; c < 3; c++) fw->ref1[c] = e->cur_l1p[c] ? e->cur_l1p[c] : e->ref1[c];
@@ -2029,6 +2030,7 @@ static void fw_default_shape(const yah264_encoder_t *e, struct frame_work *fw, i
     fw->lr_seed_mvy = e->lr_seed_mvy;
     fw->lr_seed_cost = e->lr_seed_cost;
     fw->refb_poc = refb_poc;
+    fw->lag = lag;
     /* Serial path: the walk and the B's emit cannot overlap, so the encoder-wide
  * field is safe to name here. The stair OVERRIDES this with its burst-owned
  * copy, because there they DO overlap. */
@@ -2041,7 +2043,7 @@ static void fw_default_shape(const yah264_encoder_t *e, struct frame_work *fw, i
 }
 static void fw_default(const yah264_encoder_t *e, struct frame_work *fw)
 {
-    fw_default_shape(e, fw, stair_refb_poc(e->nbuf, e->bpoc));
+    fw_default_shape(e, fw, stair_refb_poc(e->nbuf, e->bpoc), e->cur_lag);
 }
 
 static int stair_clamp_on(const yah264_encoder_t *e);
@@ -2391,7 +2393,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
             }
     }
     /* v3 depth clamp eligibility for this slice: a P's list-0 searches against
- * the previous anchor take the fixed vertical clamp (its recon may still
+ * the previous anchor take the vertical clamp (its recon may still
  * be streaming), keyed by POC. Machine-invariant: env gate + parameters
  * only, so bits never depend on threads or engagement. */
     int clamp0_poc = (type == 1 && stair_clamp_on(e))
@@ -3253,8 +3255,8 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     }
     /* MT stage 3 (thread-scaled clamp): the vertical qpel reach every
  * stair_clamp / stair_l0_clamp site applies. Resolved once at open
- * (stair_lag_for), not recomputed per slice -- see encoder.h. */
-    f.stair_mvy_max = e->stair_mvy_max;
+ * (stair_lag_for), raised by stair_lag_field and flush_buffered_p. */
+    f.stair_mvy_max = e->stair_capped ? 4 * (16 * fw->lag - STAIR_MARGIN_PX) : INT_MAX;
     f.mv_xlim_q = e->mv_xlim_q; f.mv_ylim_q = e->mv_ylim_q;
     /* a forced-skip re-code under --nal-hrd: the clamp would turn P_Skip and
      * B_Skip off wherever the derived vector reaches past it, and the
@@ -4354,7 +4356,7 @@ int yah264_frame_thread_cap(int width, int height)
  * Y264_STAIR_LAG constant. The frame height is split evenly among the pool
  * threads: max_range = (height + MARGIN) / pool_threads - MARGIN, and half of
  * that is the wanted reach, converted back into whole LAG rows, floored at
- * Y264_STAIR_LAG and rounded up to a whole unit. MARGIN_PX is 24 px, three macroblock rows, which is
+ * Y264_STAIR_LAG and rounded up to a whole unit. STAIR_MARGIN_PX is 24 px, which is
  * already the same "-24" baked into Y264_STAIR_MVY_MAX's 16*LAG-24 -- not a
  * coincidence, both mark the same producer-side trailing margin
  * (stair_trail_rows's fin_l = 16j+13 vs a consumer touching up to 16j-6:
@@ -4381,14 +4383,13 @@ static int stair_lag_for(int height_in_mbs, int pool_threads)
 {
     if (height_in_mbs < 1) height_in_mbs = 1;
     if (pool_threads < 1) pool_threads = 1;
-    const long MARGIN_PX = 24;                      /* 3 MB rows of trailing */
     long height_px = (long)height_in_mbs * 16;
-    long max_range = (height_px + MARGIN_PX) / pool_threads - MARGIN_PX;
+    long max_range = (height_px + STAIR_MARGIN_PX) / pool_threads - STAIR_MARGIN_PX;
     long want_px = max_range / 2;                   /* half reserved, half free */
     if (want_px < 0) want_px = 0;
     /* Invert Y264_STAIR_MVY_MAX's px = 16*LAG - 24 for the smallest LAG that
  * covers at least want_px of reach (ceil division). */
-    long lag = (want_px + MARGIN_PX + 15) / 16;
+    long lag = (want_px + STAIR_MARGIN_PX + 15) / 16;
     if (lag < Y264_STAIR_LAG) lag = Y264_STAIR_LAG;  /* the proven-sound floor */
     if (lag > height_in_mbs) lag = height_in_mbs;    /* self-limiting: the row gate
  * already clamps need at hmb */
@@ -6721,20 +6722,19 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         if (lt < Y264_MT_POOL_MIN) lt = Y264_MT_POOL_MIN;
         e->stair_lag = (pt >= Y264_MT_POOL_MIN) ? stair_lag_for(e->height_in_mbs, lt)
                                                  : Y264_STAIR_LAG;
-        e->stair_mvy_max = 4 * (16 * e->stair_lag - 24);
+        e->cur_lag = e->stair_lag;
         /* Below the pool floor no staircase can run, so nothing streams and
  * the bound protects no reader. It stayed at the floor value (40 px)
  * until 2026-09-25 only so that the one-thread bits matched the
  * threaded ones; threaded output no longer has to (owner, that day),
- * so the bound goes to INT_MAX here, which every compare against it
+ * so the bound goes to INT_MAX, which every compare against it
  * treats as uncapped. The clamp SET is untouched (stair_clamp_on).
  * "No pool" is not only --threads 1: the CLI's streamed split runs N GOP
  * workers at one frame-thread each, so every such encode sat on the 40 px
  * bound too, and at 4K it binds on ordinary motion: a credit roll
  * at 10 px a frame is 41 px between P anchors, and the P frames coded as
  * near-intra at eight times the bits (Big Buck Bunny 2160p, 2026-09-26). */
-        if (pt < Y264_MT_POOL_MIN)
-            e->stair_mvy_max = INT_MAX;
+        e->stair_capped = pt >= Y264_MT_POOL_MIN;
     }
 
     /* W2 emit-overlap: frame N's entropy emit runs on a background thread while
@@ -10789,10 +10789,9 @@ static void copy_planes(const yah264_encoder_t *e, pixel *dst[3],
  *
  * Default stage: 3 when hex is the active search and a full-res consumer will
  * read the field (y264_me_hex_features: --me hex or the auto medium+fast
- * tiers, or --me hex / the seed env overrides), else 0. The UMH path reads
- * nothing from this field, so it keeps the legacy compute (byte-identical AND
- * wall-clock-identical; the richer field costs ~2.5% single-thread CIF and the
- * lookahead is serial under the wavefront). */
+ * tiers, or --me hex / the seed env overrides), else 0. The UMH search takes no
+ * seed from this field, so it keeps the legacy compute (the richer field costs
+ * ~2.5% single-thread CIF and the lookahead is serial under the wavefront). */
 static int lr_me_stage(const yah264_encoder_t *e)
 {
     return y264_me_hex_features(e->param.subme, e->param.me_method) ? 3 : 0;
@@ -11304,6 +11303,7 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
  * price is set the stored d_inter adds yah264's calibrated mvlambda MV rate
  * vs the predictor and clamps to intra (propfrac semantics); otherwise it is
  * the pure best SATD. MVs stored in lowres qpel. */
+#define LR_STILL_SATD 64        /* an 8x8 this close needs no more search */
 struct lr_fme_ctx {
     yah264_encoder_t *e;
     const pixel *cur;
@@ -11319,6 +11319,8 @@ struct lr_fme_ctx {
     int settle, subgate;        /* HD parity stage 3, candidates 1 and 2 */
     int psub;                   /* subpel predictor rival (lr_me_block) */
     int sparse;                 /* search every other block */
+    const y264_lr_blk *prev[Y264_BRUN_MAX + 1]; /* frame-to-frame fields back to the anchor */
+    int nprev;
 };
 static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my);
 /* Flipped-axis wavefront cell: (r, c) -> (my, mx) = (hmb-1-r, wmb-1-c). */
@@ -11335,12 +11337,27 @@ static void lr_fme_cell(void *ctx, int tid, int r, int c)
         lr_fme_block(fc, wmb - 1 - k, my);
 }
 
+/* Collect the frame-to-frame fields from `en` back to the previous anchor: a
+ * fast pan is out of the anchor search's reach, and their sum isn't. A field
+ * pair takes no P seed from the anchor leg, so it doesn't pay for one. */
+static int lr_prev_legs(const yah264_encoder_t *e, const struct la_entry *en,
+                        const y264_lr_blk **prev)
+{
+    int n = 0, eidx = (int)(en - e->la), D = en->since_val - e->la_anchor_poc / 2;
+    for (int j = 0; !e->fields && j < D && j <= Y264_BRUN_MAX; j++) {
+        const y264_lr_blk *p = e->la[(eidx - j + e->la_cap) % e->la_cap].leg[LR_LEG_PREV];
+        if (p[0].mvx != LR_MV_INVALID) prev[n++] = p;
+    }
+    return n;
+}
+
 /* Fill `fc` for one field-ME leg; when the pool path applies, also fill `sp`
  * (the wavefront spec) and return 1 so the caller can run several INDEPENDENT
  * legs as one concurrent batch -- a lone 45x10 chunk grid caps at ~ncols/2
  * parallel, so batching the legs is where the lookahead's parallelism
  * actually comes from. Returns 0 = run it serially (small frame / no pool). */
-static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
+static int lowres_field_me_prep(yah264_encoder_t *e, const struct la_entry *en,
+                                const pixel *cur,
                                 const int32_t *d_intra, const pixel *ref,
                                 pixel *const subpel[16],
                                 const int16_t *colx, const int16_t *coly,
@@ -11350,8 +11367,9 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
 {
     *fc = (struct lr_fme_ctx){ e, cur, d_intra, ref, subpel, colx, coly,
                                colsf256, colsub, mvlambda, price, leg,
-                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1, 0 };
+                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1, 0, { NULL }, 0 };
     fc->sparse = lr_sparse(e);
+    if (en) fc->nprev = lr_prev_legs(e, en, fc->prev);
     /* a B pair field settles early and stays whole-pel */
     if (fc->sparse || (!price && lr_quick(&e->param))) {
         fc->settle = LR_QUICK_SETTLE;
@@ -11378,7 +11396,8 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const pixel *cur,
  * guarantees. So the flipped grid is bit-identical to the reverse raster
  * walk. Small frames stay serial: below a few hundred blocks the launch
  * costs more than the walk. */
-static void lowres_field_me(yah264_encoder_t *e, const pixel *cur,
+static void lowres_field_me(yah264_encoder_t *e, const struct la_entry *en,
+                            const pixel *cur,
                             const int32_t *d_intra, const pixel *ref,
                             pixel *const subpel[16],
                             const int16_t *colx, const int16_t *coly,
@@ -11388,7 +11407,7 @@ static void lowres_field_me(yah264_encoder_t *e, const pixel *cur,
     NLED_SITE(Y264_LED_SITE_LRFME);
     struct lr_fme_ctx fc;
     ntp_wf_spec_t sp;
-    int pooled = lowres_field_me_prep(e, cur, d_intra, ref, subpel, colx, coly,
+    int pooled = lowres_field_me_prep(e, en, cur, d_intra, ref, subpel, colx, coly,
                                       colsf256, colsub, mvlambda, price, leg,
                                       &fc, &sp);
     if (pooled) {
@@ -11429,7 +11448,7 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
             /* Fast skip: near-zero residual on a zero predictor. */
             if (!predx && !predy) {
                 long z = blk8_satd(sb, lw, ref + (my * 8) * lw + mx * 8, lw);
-                if (z < 64) {
+                if (z < LR_STILL_SATD) {
                     long c = z;
                     if (price && c > d_intra[i]) c = d_intra[i];
                     leg[i] = (y264_lr_blk){ (int32_t)c, 0, 0, 0 };
@@ -11444,11 +11463,25 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
             }
             cand[nc][0] = 0; cand[nc][1] = 0; nc++;
             int mvx, mvy; long satd;
-            lr_me_block(sb, lw, ref, lw, subpel, lw, lh,
-                        mx * 8, my * 8, predx, predy,
-                        (const int (*)[2])cand, nc, stage,
-                        fc->settle, fc->subgate, fc->psub,
-                        &mvx, &mvy, &satd);
+            long tot = lr_me_block(sb, lw, ref, lw, subpel, lw, lh,
+                                   mx * 8, my * 8, predx, predy,
+                                   (const int (*)[2])cand, nc, stage,
+                                   fc->settle, fc->subgate, fc->psub,
+                                   &mvx, &mvy, &satd);
+            if (fc->nprev && satd >= LR_STILL_SATD) { /* try the summed frame-to-frame vectors */
+                int sx = 0, sy = 0;
+                for (int k = 0; k < fc->nprev; k++) {
+                    sx += fc->prev[k][i].mvx * 4;       /* whole pel to quarter pel */
+                    sy += fc->prev[k][i].mvy * 4;
+                }
+                sx = median3(sx, -32 * mx, 4 * (lw - 8 - mx * 8));
+                sy = median3(sy, -32 * my, 4 * (lh - 8 - my * 8));
+                long t = blk8_satd_qp(sb, lw, ref, lw, subpel, mx * 8, my * 8, sx, sy) +
+                         lowres_mvbits(sx - predx) + lowres_mvbits(sy - predy);
+                if (t * 2 < tot)        /* a small win is often a repeat of the texture */
+                    lr_me_block(sb, lw, ref, lw, subpel, lw, lh, mx * 8, my * 8, sx, sy, NULL, 0,
+                                stage, fc->settle, fc->subgate, fc->psub, &mvx, &mvy, &satd);
+            }
             long c = satd;
             if (price) {
                 c += (long)lround(mvlambda * (lowres_mvbits((mvx - predx) >> 2) +
@@ -11620,7 +11653,7 @@ static void lowres_anchor_me(yah264_encoder_t *e, struct la_entry *en)
             }
         }
     } else {
-        lowres_field_me(e, en->lowres, en->d_intra, ref, e->lr_subpel[0],
+        lowres_field_me(e, en, en->lowres, en->d_intra, ref, e->lr_subpel[0],
                         thave ? e->la_anchor_mvx : NULL,
                         thave ? e->la_anchor_mvy : NULL, 256, 0,
                         mvlambda, price, leg);
@@ -11695,20 +11728,20 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
             ns = 0;
         }
         NLED(leg_anchor, 1); NLED(leg_next, 1);
-        if (!lowres_field_me_prep(e, bn->lowres, bn->d_intra, e->la_anchor_lr,
+        if (!lowres_field_me_prep(e, NULL, bn->lowres, bn->d_intra, e->la_anchor_lr,
                                   e->lr_subpel[0], bcx,
                                   bcy, sf0, 0, 0.0, 0,
                                   bn->leg[LR_LEG_ANCHOR], &fcs[ns], &sps[ns]))
-            lowres_field_me(e, bn->lowres, bn->d_intra, e->la_anchor_lr,
+            lowres_field_me(e, NULL, bn->lowres, bn->d_intra, e->la_anchor_lr,
                             e->lr_subpel[0], bcx, bcy,
                             sf0, 0, 0.0, 0, bn->leg[LR_LEG_ANCHOR]);
         else
             ns++;
-        if (!lowres_field_me_prep(e, bn->lowres, bn->d_intra, en->lowres,
+        if (!lowres_field_me_prep(e, NULL, bn->lowres, bn->d_intra, en->lowres,
                                   e->lr_subpel[1], bcx,
                                   bcy, sf0, 1, 0.0, 0,
                                   bn->leg[LR_LEG_NEXT], &fcs[ns], &sps[ns]))
-            lowres_field_me(e, bn->lowres, bn->d_intra, en->lowres,
+            lowres_field_me(e, NULL, bn->lowres, bn->d_intra, en->lowres,
                             e->lr_subpel[1], bcx, bcy,
                             sf0, 1, 0.0, 0, bn->leg[LR_LEG_NEXT]);
         else
@@ -13108,7 +13141,8 @@ static void refring_push(yah264_encoder_t *e, int poc)
  * anchor is available: at a GOP boundary or at end of stream). */
 static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
 {
-    int ppf = e->fields ? 2 : 1;
+    int ppf = e->fields ? 2 : 1, lag = e->cur_lag;
+    e->cur_lag = e->height_in_mbs + 8;      /* nothing in flight: search to past the bottom edge */
     if (vbv_seg_last(e))            /* no gate runs for these */
         e->rcp_vbv_tight = 1;
     long to_key = e->vseg.to_key - e->nbuf * ppf;   /* the arriving key codes after these */
@@ -13141,6 +13175,7 @@ static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
         }
         e->vseg.to_key = to_key;
         e->nbuf = 0;
+        e->cur_lag = lag;
         return 0;
     }
     for (int i = 0; i < e->nbuf; i++) {
@@ -13158,6 +13193,7 @@ static int flush_buffered_p(yah264_encoder_t *e, size_t *off)
     }
     e->vseg.to_key = to_key;
     e->nbuf = 0;
+    e->cur_lag = lag;
     return 0;
 }
 
@@ -13364,7 +13400,7 @@ static void set_b_refs(yah264_encoder_t *e, int poc, size_t mvcount, int *l0, in
  * reference B in the other, so a row must clear BOTH watermarks. (Defined here
  * because a leaf carries one; see the staircase section for stair_prog.) */
 struct stair_prog;
-struct stair_gate { struct stair_prog *p[2]; int n; };
+struct stair_gate { struct stair_prog *p[2]; int n, lag; };  /* lag: the reader's */
 
 struct fpipe_leaf {
     struct w2_gen   g;              /* private decision grids + rbsp (W2 shape) */
@@ -13775,21 +13811,20 @@ static int code_b_hier(yah264_encoder_t *e, int a, int b, int depth, size_t *off
  * hpel band, commit the colmv rows) and publishes the progress. B frames then
  * start row r once anchor rows <= r + LAG are consumable.
  *
- * DETERMINISM (the repo's hard invariant): the bitstream must be identical at
- * every thread count and run-to-run. So the vertical MV clamp on B list-1 reads
- * of the anchor is a FIXED function of the LAG constant, applied purely by the
- * parameters (the clamp applies even at --threads 1); the CONCURRENCY engages
+ * DETERMINISM: the clamp never depends on timing. The vertical MV
+ * clamp on B list-1 reads of the anchor follows from the mini-GOP's lag, applied
+ * purely by the parameters (no frame pool, no clamp); the CONCURRENCY engages
  * opportunistically (pool >= 8, allocation success) and can never change bits.
  * Machine-invariant parameters (ABR/VBV/2-pass, direct=temporal, no pyramid)
  * disable BOTH the clamp and the engagement together.
  *
- * LAG budget (LAG = 4 MB rows): a clamped list-1 read from B row r touches
+ * LAG budget (LAG in MB rows, 4 or more): a clamped list-1 read from B row r touches
  * anchor luma rows <= 16r + 16 (block bottom) + (16*LAG - 24) (max MV, px)
  * + 3 (6-tap) = 16(r+LAG) - 5. The gate releases row r at pub >= r+LAG, when
  * trailing row j = r+LAG is done: luma FINAL rows >= 16j + 13 (rows 13..15 of
  * row j await deblock j+1's top edge), hpel rows >= 16j + 10 (needs source
  * +3), chroma final >= (j+1)*CH - 3, colmv rows >= 4j + 4. Margins: rec 18
- * rows, hpel 17, so the fixed clamp can never read an unwritten row. */
+ * rows, hpel 17, so the clamp can never read an unwritten row. */
 /* One in-flight BURST (a mini-GOP: P anchor + its buffered B's). v3 keeps up to
  * TWO of these alive at once (the previous burst's tail overlapping the next
  * anchor's encode across the API boundary), so everything per-anchor lives here
@@ -13847,6 +13882,7 @@ struct stair_burst {
 
     struct stair_prog P;            /* the anchor's row progress + trailing */
     struct stair_gate gate;         /* what THIS anchor's own rows wait on */
+    int lag;                        /* e->cur_lag at launch */
     /* v6: the fly's REFERENCE-B watermark, when this launch replaced the wait
  * for that reference B's content with a row gate on it. Decided in the wait
  * loop (which knows what is live) and consumed by the gate install below it,
@@ -14336,7 +14372,7 @@ static int stair_alloc(yah264_encoder_t *e)
 /* Clamp eligibility: every term is a machine-invariant parameter, so the
  * staircase's clamp SET (which references are clamped, the P list-0 pin, the
  * source-DC weighted-prediction substitute) is the same at any thread count.
- * The clamp's BOUND is not: see the stair_mvy_max resolution in encoder_open.
+ * The clamp's BOUND is not: see stair_lag_for and stair_lag_field.
  * Temporal direct needs no exclusion here on the shipped default:
  * analyze_b_mb drops direct for a macroblock whose derived mvL1 exceeds the
  * bound (see Y264_STAIR_TDIR). Spatial direct needs no per-mode check: the
@@ -14775,9 +14811,8 @@ static struct dpb_entry *stair_dpb_begin(yah264_encoder_t *e, int poc)
 }
 
 /* B row gate, blocking form: block until the anchor's consumable rows cover
- * this B row's clamped reach (see the LAG budget above -- now
- * P->enc->stair_lag, computed once at open by stair_lag_for, not the fixed
- * Y264_STAIR_LAG constant). Used by the SERIAL fallback analyze (first cell of
+ * this B row's clamped reach (see the LAG budget above, with the reading
+ * picture's own lag). Used by the SERIAL fallback analyze (first cell of
  * each row); trailing always reaches pub == hmb, so no deadlock. On the
  * pool path the non-blocking twin below gates the CLAIM instead, so this
  * check passes instantly there. */
@@ -14786,7 +14821,7 @@ static void stair_row_gate(void *ctx, int mby)
     const struct stair_gate *G = ctx;
     for (int k = 0; k < G->n; k++) {
         struct stair_prog *P = G->p[k];
-        int need = mby + P->enc->stair_lag;
+        int need = mby + G->lag;
         if (need > P->hmb) need = P->hmb;   /* bottom rows: full completion */
         if (atomic_load_explicit(&P->pub, memory_order_acquire) >= need)
             continue;
@@ -14806,7 +14841,7 @@ static int stair_row_ready(void *ctx, int mby)
     const struct stair_gate *G = ctx;
     for (int k = 0; k < G->n; k++) {
         struct stair_prog *P = G->p[k];
-        int need = mby + P->enc->stair_lag;
+        int need = mby + G->lag;
         if (need > P->hmb) need = P->hmb;
         if (atomic_load_explicit(&P->pub, memory_order_acquire) < need)
             return 0;
@@ -15219,7 +15254,7 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     struct frame_work fw;
     /* the BURST's shape: arrivals rewrite e->nbuf and e->bpoc while this
  * chain preps, so the encoder's must not even be read from here */
-    fw_default_shape(e, &fw, stair_refb_poc(B->nbuf, B->bpoc));
+    fw_default_shape(e, &fw, stair_refb_poc(B->nbuf, B->bpoc), B->lag);
     fw.mbtoff_b = (is_ref && m >= 0 && m < 8 && B->bmbtoff_valid[m])
                 ? B->bmbtoff[m] : NULL;                 /* burst-owned */
     for (int c = 0; c < 3; c++) fw.rec[c] = L->rec[c];
@@ -15273,11 +15308,12 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     if (f->mbqp)   f->mbqp = L->mbqp;
     f->pool = L->pool;
     L->gate.n = 0;
+    L->gate.lag = B->lag;
     if (l1_inflight)                        /* gate rows on the anchor's publish */
         L->gate.p[L->gate.n++] = &B->P;
     /* v5: and on the burst reference B's, in whichever list resolves to it --
  * list 1 for the earlier leaf (its nearest future picture), list 0 for the
- * later one (its nearest past). Same LAG budget, same fixed clamp. */
+ * later one (its nearest past). Same LAG budget, same clamp. */
     if (C->refb_slot && (&e->dpb[l1] == C->refb_slot || &e->dpb[l0] == C->refb_slot))
         L->gate.p[L->gate.n++] = &C->rprog;
     if (L->gate.n) {
@@ -16323,6 +16359,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
             memcpy(B->lrs_cost, e->lr_seed_cost, nmb * sizeof(int32_t));
         }
     }
+    B->lag = e->cur_lag;
     struct frame_work fw; fw_default(e, &fw);
     fw.hpel_ctx = B->hpel_ctx;
     fw.refidx = B->g.refidx;
@@ -16401,7 +16438,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
         int col = cb == F && csrc && csrc != F->slot;   /* the colocated redirect */
         /* v6: the wp arm's two reads both have a bounded form now, so for the
  * FLY it does not have to be a wait at all. The ME half becomes a row
- * gate on that reference B's publish watermark plus the fixed vertical
+ * gate on that reference B's publish watermark plus the vertical
  * clamp (installed below, keyed on the same POC); the recon-walk half
  * becomes the cached source-luma DC, exactly as for a clamped anchor.
  *
@@ -16538,13 +16575,14 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
     B->f.row_done_ctx = &B->P;
     if (async && st->fly) {
         /* v3: this anchor's list-0 ME staircases against the still-in-flight
- * previous anchor -- rows claim once its publish covers the fixed
+ * previous anchor -- rows claim once its publish covers the
  * clamp's reach (the same LAG budget as the B list-1 gate). Gating
  * never changes bits (the clamp is applied by the env gate alone). */
         B->f.row_gate = stair_row_gate;
         B->f.row_ready = stair_row_ready;
         B->gate.p[0] = &st->fly->P;
         B->gate.n = 1;
+        B->gate.lag = B->lag;
         /* v6: and the fly's REFERENCE B, when the wait above handed this launch
  * a gate instead. Same row_gate, same LAG budget, same MVY_MAX -- and
  * soundly so by identity rather than by analogy, because a reference B's
@@ -16791,15 +16829,48 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
                              int have_flags, int flag_cut, int flag_anchor,
                              size_t *offp);
 
-/* Stash the popped anchor's per-MB lowres ANCHOR-leg MV as the P-frame ME seed.
- * The leg holds the anchor-vs-previous-anchor lowres motion (integer lowres pel);
- * scale x8 (half-res -> full-res, pel -> quarter-pel). Only meaningful for an
+/* The longest lag enough blocks ask for, with the one below: a scroll piles up on one or
+ * two, noise spreads. Only downward vectors need rows: the P's when content moves up, its
+ * middle B's list-1 when it moves down. */
+static int stair_lag_field(const yah264_encoder_t *e, const struct la_entry *en)
+{
+    int hmb = e->height_in_mbs, nmb = e->width_in_mbs * hmb, n[256] = { 0 };
+    if (!e->stair_capped || !en->aleg_have) return e->stair_lag;
+    int top = hmb < 255 ? hmb : 255, asks = 0;
+    int back = e->nbuf - e->nbuf / 2;       /* frames from the P back to the middle B */
+    const y264_lr_blk *leg = en->leg[LR_LEG_ANCHOR], *prev = en->leg[LR_LEG_PREV];
+    /* without hex the anchor field misses fast scrolls: the last frame's motion votes
+     * unless the anchor match is as cheap and under half of intra */
+    int use_prev = !lr_me_stage(e) && prev[0].mvx != LR_MV_INVALID;
+    for (int i = 0; i < nmb; i++) {
+        int mv = leg[i].mvy;
+        if (use_prev && (prev[i].d_inter < leg[i].d_inter || 2 * leg[i].d_inter > en->d_intra[i])) {
+            if (4 * prev[i].d_inter >= 5 * en->d_intra[i]) continue;    /* no real match */
+            mv = prev[i].mvy * 4 * (e->nbuf + 1);       /* whole pel a frame to quarter pel */
+        }
+        int px = (mv > 0 ? mv : -mv * back / (e->nbuf + 1)) / 2;     /* lowres qpel to full pel */
+        int lag = px <= 0 ? 0 : (px + STAIR_MARGIN_PX + 4 + 15) / 16;        /* 4 px for the refinement */
+        n[lag < top ? lag : top]++;
+        asks += lag > 0;
+    }
+    /* a third of the blocks that need rows, from a hundredth to a twelfth of the picture */
+    int lag = top, need = asks / 3 < nmb / 12 ? asks / 3 : nmb / 12;
+    if (need < nmb / 100) need = nmb / 100;
+    while (lag > e->stair_lag && (!n[lag] || n[lag] + n[lag - 1] <= need)) lag--;
+    return lag > e->stair_lag ? lag : e->stair_lag;
+}
+
+/* Stash the popped anchor's per-MB lowres ANCHOR-leg MV as the P-frame ME seed,
+ * and set the lag its mini-GOP launches with.
+ * The leg holds the anchor-vs-previous-anchor lowres motion (lowres quarter-pel);
+ * scale x2 (half-res -> full-res). Only meaningful for an
  * anchor entry; the P search reads it (ref0 only). Cleared for non-anchors so a
  * stale MV never leaks. Single-threaded / same-call use (see lr_seed_valid). */
 static void stash_lr_seed(yah264_encoder_t *e, const struct la_entry *en)
 {
     e->lr_seed_valid = 0;
     e->bseed_pend_valid = 0;
+    if (en->is_anchor) e->cur_lag = stair_lag_field(e, en);
     if (!e->lr_seed_mvx) return;
     int nmb = e->width_in_mbs * e->height_in_mbs;
     if (en->is_anchor && en->leg[LR_LEG_ANCHOR]) {

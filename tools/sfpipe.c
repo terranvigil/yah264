@@ -439,7 +439,7 @@ static void encode_frame(int i)
     f->stair_clamp = 0;
     f->stair_clamp0_poc[0] = (type == 1 && g_lag > 0) ? f->refs_poc[0] : -1;
     for (int h = 1; h < Y264_STAIR_HOPS; h++) f->stair_clamp0_poc[h] = -1;
-    f->stair_mvy_max = g_lag > 0 ? 4 * (16 * g_lag - 24) : 4 * (16 * 4 - 24);
+    f->stair_mvy_max = g_lag > 0 ? 4 * (16 * g_lag - STAIR_MARGIN_PX) : 4 * (16 * 4 - STAIR_MARGIN_PX);
 
     size_t nmv = (size_t)g_mvs * g_hmb * 4;
     for (size_t k = 0; k < nmv; k++) { s->refidx[k] = -1; s->refidx1[k] = -1; }

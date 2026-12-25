@@ -891,6 +891,7 @@ typedef struct {
  * clamp is the one input to the bits that follows the pool width, so a wider
  * pool can run with the clamp of a narrower one: N > 0 sizes it as if the
  * pool were min(N, its real width) wide, while the pool keeps every thread.
+ * Pictures that move far up or down can get a wider clamp than this sets.
  * 1 acts as 2, the narrowest pool. 0 = the real width, the default, or 16
  * when threads and frame_threads are both 0 (see yah264_threads_auto). */
     int lag_threads;

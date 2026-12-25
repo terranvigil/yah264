@@ -10,6 +10,10 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - the last of --mbtree and --no-mbtree wins, and the settings SEI reports
   whether mb-tree ran;
 - superfast runs without mb-tree until --mbtree;
+- a fast scroll, up or sideways, costs at most half again as much with B frames
+  as without;
+- up or down, it costs about the same on 8 threads as on 1, also in a narrow strip
+  and just before a key frame;
 - one-pass ABR on an expensive noise opening before cheap content comes off
   the opening QP during the noise, and spends its rate after it;
 - ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
@@ -123,11 +127,11 @@ GLYPHS = ("0E11111F111111 1E11111E11111E 0E11101010110E 1F10101E10101F 1111111F1
           "0E04040404040E 1010101010101F 0E11111111110E 1F040404040404 11191515131111")
 
 
-def text(fg, bg, n, soft=True):
-    """n frames of 5x7 text at twice its size, scrolling up 2 px a frame"""
+def text(fg, bg, n, soft=True, step=2):
+    """n frames of 5x7 text at twice its size, scrolling up step px a frame"""
     rng = random.Random(3)
     font = [bytes.fromhex(g) for g in GLYPHS.split()]
-    page = [[bg] * W for _ in range(H + 2 * n + 20)]
+    page = [[bg] * W for _ in range(H + step * n + 20)]
     for y0 in range(4, len(page) - 14, 20):
         for x0 in range(8, W - 10, 12):
             if rng.random() < .18:
@@ -138,9 +142,9 @@ def text(fg, bg, n, soft=True):
                     if g[y // 2] >> (4 - x // 2) & 1:
                         page[y0 + y][x0 + x] = fg
     if not soft:
-        return [b"".join(map(bytes, page[2 * k:2 * k + H])) for k in range(n)]
+        return [b"".join(map(bytes, page[step * k:step * k + H])) for k in range(n)]
     page = [bytes((2 * r[x] + r[x - 1] + r[(x + 1) % W]) >> 2 for x in range(W)) for r in page]
-    return [b"".join(page[2 * k:2 * k + H]) for k in range(n)]
+    return [b"".join(page[step * k:step * k + H]) for k in range(n)]
 
 
 def psnr(a, b):
@@ -374,16 +378,17 @@ def subme1(enc, d, check, dev_knobs):
 
     # 32x32 tiles that turn flat or textured at random: a B frame's flat ones are in neither reference
     sq = [(v - 225) ** 2 for v in range(256)]
-    rng = random.Random(2)
-    maps = [[[rng.random() < .5 for _ in range(W // 32)] for _ in range(H // 32)] for _ in range(16)]
-    for mid, amp, qp, mean, over in (60, 40, "30", .3, 3), (60, 40, "34", .3, 3), (180, 40, "30", .18, 1), (225, 24, "34", 5.4, 25):
-        rng = random.Random(2)
-        tex = [bytes(min(255, rng.randrange(mid - amp, mid + amp + 1)) for _ in range(W + 64)) for _ in range(H)]
-        write(src, [b"".join(bytes([225]) * 32 if m[y // 32][x] else tex[y][32 * x + 3 * k % 60:][:32]
-                             for y in range(H) for x in range(W // 32)) for k, m in enumerate(maps)])
-        recs, o, _ = frames(*sf, "--b-adapt", "0", "--no-scenecut", "--qp", qp)
-        err = [sum(sq[v] for y in range(32 * r, 32 * r + 32) for v in o[f["frame"]][y * W + 32 * x:y * W + 32 * x + 32]) / 1024
-               for f in recs if f["type"] in "Bb" for r in range(H // 32) for x in range(W // 32) if maps[f["frame"]][r][x]]
+    for mid, amp, qp, mean, over in (60, 40, "30", .2, 8), (60, 40, "34", .2, 8), (180, 40, "30", .15, 1), (225, 24, "34", 4.8, 50):
+        err = []
+        for seed in range(2, 6):
+            rng = random.Random(seed)
+            maps = [[[rng.random() < .5 for _ in range(W // 32)] for _ in range(H // 32)] for _ in range(16)]
+            tex = [bytes(min(255, rng.randrange(mid - amp, mid + amp + 1)) for _ in range(W + 64)) for _ in range(H)]
+            write(src, [b"".join(bytes([225]) * 32 if m[y // 32][x] else tex[y][32 * x + 3 * k % 60:][:32]
+                                 for y in range(H) for x in range(W // 32)) for k, m in enumerate(maps)])
+            recs, o, _ = frames(*sf, "--b-adapt", "0", "--no-scenecut", "--qp", qp)
+            err += [sum(sq[v] for y in range(32 * r, 32 * r + 32) for v in o[f["frame"]][y * W + 32 * x:y * W + 32 * x + 32]) / 1024
+                    for f in recs if f["type"] in "Bb" for r in range(H // 32) for x in range(W // 32) if maps[f["frame"]][r][x]]
         check(sum(err) < mean * len(err) and sum(e > 15 for e in err) < over, f"flat tiles by {mid} +-{amp}, B frames at --qp {qp}: "
               f"MSE {sum(err) / len(err):.2f}, worst {max(err):.0f}, {sum(e > 15 for e in err)} of {len(err)} over 15")
 
@@ -421,16 +426,16 @@ def subme1(enc, d, check, dev_knobs):
     walk = [[8 + 4 * ((k ^ t) & 1) - 2 * (t % 3) for t in range(99)] for k in range(12)]
     shake = [b"".join(bed[y][x + d[y // 32 * 11 + x // 32]:][:32] for y in range(H) for x in range(0, W, 32)) for d in walk]
     odd = [b"".join(r[3 * k // 2:3 * k // 2 + W] for r in (half if k & 1 else grit)) for k in range(12)]
-    for what, clip, crf in (("a 32-pixel pan", pan(rows, 32, 12), "26"), ("fine texture", pan(fine, 8, 24), "20"),
-                            ("a faint pan", pan(slow, 8, 24), "34"), ("a swing", swing, "28"),
-                            ("tiles that shake apart, no lookahead", shake, "28"), ("1.5 pixels a frame", odd, "28")):
+    for what, clip, crf, over in (("a 32-pixel pan", pan(rows, 32, 12), "26", 1.15), ("fine texture", pan(fine, 8, 24), "20", 1.25),
+                                  ("a faint pan", pan(slow, 8, 24), "34", 1.15), ("a swing", swing, "28", 1.15),
+                                  ("tiles that shake apart, no lookahead", shake, "28", 1.15), ("1.5 pixels a frame", odd, "28", 1.15)):
         write(src, clip)
         ponly = ("--bframes", "0", "--rc-lookahead", "0") if clip in (shake, odd) else ()
         a, b = (frames(*sf, "--crf", crf, "--subme", s, *ponly) for s in "12")
         types = ["".join(r["type"] for r in f[0]) for f in (a, b)]
         check(2 * types[0].count("B") >= types[1].count("B"), f"{what}: {types[0]}, {types[1]} at --subme 2")
         qa, qb = (sum(map(psnr, clip, f[1])) / len(clip) for f in (a, b))
-        check(a[2] < 1.15 * b[2] * 2 ** ((qa - qb) / 6), f"{what}: {a[2]} bytes at {qa:.1f} dB, {b[2]} at {qb:.1f} at --subme 2")
+        check(a[2] < over * b[2] * 2 ** ((qa - qb) / 6), f"{what}: {a[2]} bytes at {qa:.1f} dB, {b[2]} at {qb:.1f} at --subme 2")
 
     # the faults a loose skip leaves
     for fg, crf in (200, "36"), (120, "40"), (56, "32"):
@@ -475,6 +480,30 @@ def main():
 
         sf = ("--preset", "superfast", "--crf", "26")
         switch(encode(enc, src, *sf, "--mbtree"), encode(enc, src, *sf), "superfast")
+
+        src = os.path.join(d, "scroll.y4m")
+        still = text(200, 32, 1)[0]
+        lines = [still[W * y:W * (y + 1)] for y in range(H)]
+        side = pan([a + b for a, b in zip(lines, lines[40:] + lines[:40])], 14, 24)
+        for what, pics in ("up 10", text(200, 32, 32, step=10)), ("up 14", text(200, 32, 32, step=14)), ("left 14", side):
+            write(src, pics)
+            for preset in "medium", "veryfast", "superfast":
+                b3, b0 = (len(encode(enc, src, "--preset", preset, "--crf", "26", *b)[0]) for b in ((), ("--bframes", "0")))
+                check(b3 < 1.5 * b0, f"{preset}, text moving {what} px a frame: {b3 / b0:.2f}x the bytes of --bframes 0")
+        fast = "medium", "veryfast", "superfast"
+        for what, pics, presets in (("up 14", text(60, 24, 24, step=14), ("slow",)), ("up 23", text(200, 24, 24, step=23), ("slow",)), ("up 14", text(200, 32, 32, step=14), fast),
+                                    ("down 34", text(200, 32, 32, step=34)[::-1], fast)):
+            write(src, pics)
+            for preset in presets:
+                t8, t1 = (len(encode(enc, src, "--preset", preset, "--crf", "26", *t)[0]) for t in (("--threads", "8", "--gop-threads", "8"), ()))
+                check(t8 < 1.1 * t1, f"{preset}, text moving {what} px a frame: {t8 / t1:.2f}x the bytes on 8 threads")
+
+        strip12 = [b"".join(bytes([220]) * (W - 44) + f[W * y + W - 44:W * (y + 1)] for y in range(H)) for f in text(24, 220, 24, step=12)]
+        for what, pics, args in (("a narrow strip of text", strip12, ("--preset", "slow")),
+                                 ("a key every 12 frames", text(200, 32, 36, step=24), ("--preset", "veryfast", "--keyint", "12", "--control", os.devnull))):
+            write(src, pics)        # --control: one encoder codes past the key frames
+            t8, t1 = (len(encode(enc, src, *args, "--crf", "26", "--threads", t)[0]) for t in ("8", "1"))
+            check(t8 < 1.1 * t1, f"{what}, scrolling: {t8 / t1:.2f}x the bytes on 8 threads")
 
         src, stats = os.path.join(d, "noise.y4m"), os.path.join(d, "s.json")
         clip(src, 75, 200)

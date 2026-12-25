@@ -225,13 +225,30 @@ vectors into that reference are clamped
 to published rows, +40 pixels at the floor lag. Taller frames at narrower
 pools widen the lag and the clamp with it (`stair_lag_for`).
 
+Fast scrolls need more. A P frame has to look below the clamp when the page moves
+up. When it moves down, the middle B frame, which reads the P, does. Each block of
+the lookahead's motion field asks for the lag its vector needs. The P frame and its B
+frames get the longest lag that, counted with the one below it, more than a twelfth of
+the blocks ask for (`stair_lag_field`). A third of the blocks that need rows below them
+is enough too, when that's at least a hundredth of the picture. These frames wait
+longer for the frame they read, while the rest of the stream keeps its overlap.
+
+Where hex isn't the search (`--preset slow` and above, or `--me umh`), that field
+misses fast scrolls. There a block asks with its motion since the previous frame,
+times the number of frames from one P to the next, unless its match in the field is as
+good and costs under half of what intra does. A block that neither match suits doesn't
+ask.
+
+The frames left before a key frame become P frames once every frame they read is
+finished, so they have no limit.
+
 A reference B publishes row by row only if it got its own set of picture
 buffers. Without one, as under a bitrate with a VBV, it takes over the half-pel
 planes of the picture it replaces in the reference window. Its own later rows
 may still be searching that picture. Those B frames publish all their rows once
 their analysis is done.
 
-The lag is the one input to the bits that follows the pool width. The
+The open-time lag is the one input to the bits that follows the pool width. The
 `lag_threads` parameter (`--lag-threads N`) sizes it for a pool of at most N
 threads while the pool still runs at full width, so a wider pool can write
 the bytes of a narrower one. 0, the default, uses the real width. The cap

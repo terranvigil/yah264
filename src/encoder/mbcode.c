@@ -6670,7 +6670,7 @@ static void mru_dump(void)
 static void mru_reg(void){ static int d = 0; if (!d) { d = 1; atexit(mru_dump); } }
 
 /* v3 staircase: does this slice's list-0 reference r need
- * the fixed vertical clamp? True for any (possibly in-flight) recent anchor in
+ * the vertical clamp? True for any (possibly in-flight) recent anchor in
  * the clamp SET, keyed by POC -- a machine-invariant function, never of thread
  * count. The set is packed, so the loop exits on the first empty slot and the
  * common unclamped case is the same single compare it always was.
@@ -6678,7 +6678,7 @@ static void mru_reg(void){ static int d = 0; if (!d) { d = 1; atexit(mru_dump); 
  * quarter-pel, well inside the LAG budget's 18-row margin, and closure over
  * medians/skip holds at clamp+1 the same way. Every hop shares one bound: a
  * hop-h reference is protected by h chained row gates, so its true budget is
- * h * LAG and hop 1's bound is conservative for all of them. */
+ * their lags' sum and hop 1's bound is conservative for all of them. */
 static inline int stair_l0_clamp(const y264_frame_t *f, int r)
 {
     for (int h = 0; h < Y264_STAIR_HOPS && f->stair_clamp0_poc[h] >= 0; h++)
@@ -8938,7 +8938,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
         spatial_direct(f, mbx, mby, &dmv);
     /* v5 staircase (Y264_STAIR_BDEPTH): the derived direct list-0 MV is a
  * median that can include neighbours coded against OTHER (unclamped)
- * references, so it may exceed the fixed bound of a still-streaming
+ * references, so it may exceed the bound of a still-streaming
  * reference. Such a direct candidate is simply never evaluated -- no MC
  * read past the published rows, and B_Skip/B_Direct lose by construction
  * (the P_Skip guard's shape). Deterministic: a pure function of coded
@@ -12607,7 +12607,7 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
 
     /* v3 staircase: P_Skip predicts from ref 0. When ref 0
  * is the (possibly in-flight) previous anchor, its reads must respect the
- * fixed clamp -- but the derived skip MV is a median that can include
+ * clamp -- but the derived skip MV is a median that can include
  * neighbours coded against OTHER (unclamped) references, so it may exceed
  * the bound. Such a skip candidate is simply never evaluated: no MC read,
  * j_skip loses by construction. Deterministic (a pure function of coded
