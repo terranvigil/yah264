@@ -12,6 +12,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - superfast runs without mb-tree until --mbtree;
 - a fast scroll, up or sideways, costs at most half again as much with B frames
   as without;
+- up or down, it costs about the same on 8 threads as on 1, also in a narrow strip;
 - one-pass ABR on an expensive noise opening before cheap content comes off
   the opening QP during the noise, and spends its rate after it;
 - ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
@@ -488,6 +489,18 @@ def main():
             for preset in "medium", "veryfast", "superfast":
                 b3, b0 = (len(encode(enc, src, "--preset", preset, "--crf", "26", *b)[0]) for b in ((), ("--bframes", "0")))
                 check(b3 < 1.5 * b0, f"{preset}, text moving {what} px a frame: {b3 / b0:.2f}x the bytes of --bframes 0")
+        fast = "medium", "veryfast", "superfast"
+        for what, pics, presets in (("up 14", text(60, 24, 24, step=14), ("slow",)), ("up 23", text(200, 24, 24, step=23), ("slow",)), ("up 14", text(200, 32, 32, step=14), fast),
+                                    ("down 34", text(200, 32, 32, step=34)[::-1], fast)):
+            write(src, pics)
+            for preset in presets:
+                t8, t1 = (len(encode(enc, src, "--preset", preset, "--crf", "26", *t)[0]) for t in (("--threads", "8", "--gop-threads", "8"), ()))
+                check(t8 < 1.1 * t1, f"{preset}, text moving {what} px a frame: {t8 / t1:.2f}x the bytes on 8 threads")
+
+        strip12 = [b"".join(bytes([220]) * (W - 44) + f[W * y + W - 44:W * (y + 1)] for y in range(H)) for f in text(24, 220, 24, step=12)]
+        write(src, strip12)
+        t8, t1 = (len(encode(enc, src, "--preset", "slow", "--crf", "26", "--threads", t)[0]) for t in ("8", "1"))
+        check(t8 < 1.1 * t1, f"slow, a narrow strip of text scrolling: {t8 / t1:.2f}x the bytes on 8 threads")
 
         src, stats = os.path.join(d, "noise.y4m"), os.path.join(d, "s.json")
         clip(src, 75, 200)

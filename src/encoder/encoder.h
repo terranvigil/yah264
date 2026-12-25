@@ -1400,8 +1400,8 @@ struct yah264_encoder {
  * NULL when off. */
     struct y264_mcstf *mcstf;
 
-    /* Thread-scaled clamp: the staircase's row-gate margin and vertical MV
- * clamp, computed once at open from height_in_mbs and the pool width by
+    /* Thread-scaled clamp: the floor of every mini-GOP's lag (row-gate margin and
+ * vertical MV clamp), computed once at open from height_in_mbs and the pool width by
  * stair_lag_for (encoder.c) -- the standard device for bounding an
  * inter-thread MV range. Never
  * below Y264_STAIR_LAG (motion.h), the tested-sound floor -- see the soundness
@@ -1410,10 +1410,10 @@ struct yah264_encoder {
  * determinism); a DIFFERENT --threads may legitimately choose a different
  * value and therefore different bits, which is permitted by policy
  * (docs/plan.md).
- * stair_mvy_max = 4*(16*stair_lag-24), the runtime twin of motion.h's
- * Y264_STAIR_MVY_MAX macro (which holds the floor's own value). */
+ * Each picture's MV bound follows from its lag (mbcode.h, stair_mvy_max). */
     int              stair_lag;
-    int              stair_mvy_max;
+    int              stair_capped;  /* 0: no frame pool, so no bound */
+    int              cur_lag;       /* stair_lag, or more for a mini-GOP that moves far */
     int              mv_xlim_q, mv_ylim_q;   /* Table A-1 MV range for sps.level_idc, qpel */
 
     /* The pool width this open WILL build, resolved before the pool itself

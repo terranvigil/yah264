@@ -70,11 +70,12 @@ void y264_me_set_list(int l);  /* reference list of the next search (the half-pe
  * 3), which the row gate guarantees are consumable (final rows >= 16(r+LAG)+13
  * when it releases).
  *
- * Y264_STAIR_LAG below is the FLOOR, not the value in force: the value used at
- * runtime is yah264_encoder_t.stair_lag, computed once per encoder_open by
- * stair_lag_for (encoder.c) as a function of frame height and pool width --
- * the standard device for bounding an inter-thread MV range -- and never allowed below
- * this floor. The soundness argument for ANY lag >= this floor is a closed
+ * Y264_STAIR_LAG below is the FLOOR, not the value in force: stair_lag_for
+ * (encoder.c) sets the runtime value at open from frame height and pool width,
+ * the standard device for bounding an inter-thread MV range, and stair_lag_field
+ * raises it for a mini-GOP that moves far. Each picture in flight keeps its own
+ * copy (frame_work.lag, stair_burst.lag, stair_gate.lag); cur_lag only feeds it at
+ * launch. It is never allowed below this floor. The soundness argument for ANY lag >= this floor is a closed
  * form, not a re-measurement: the row-gate's producer-side publish bound
  * (16(r+LAG)+13 luma / +10 hpel / 8(r+LAG)+6 chroma, stair_trail_rows) and
  * this macro's reader-side touch bound both scale by exactly 16 per unit of
@@ -92,7 +93,8 @@ void y264_me_set_list(int l);  /* reference list of the next search (the half-pe
 #ifndef Y264_STAIR_LAG
 #define Y264_STAIR_LAG      4
 #endif
-#define Y264_STAIR_MVY_MAX  (4 * (16 * Y264_STAIR_LAG - 24))   /* +40 px, qpel;
+#define STAIR_MARGIN_PX     24  /* px of the lag a vector can't use: block height, filter taps, slack */
+#define Y264_STAIR_MVY_MAX  (4 * (16 * Y264_STAIR_LAG - STAIR_MARGIN_PX))   /* +40 px, qpel;
  * the FLOOR value */
 
 /* Set/clear the vertical qpel MV cap for the NEXT y264_me_search calls on this

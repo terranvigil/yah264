@@ -404,9 +404,8 @@ typedef struct {
  * Consumer side: row_gate(ctx, mby) fires before the FIRST cell of each MB
  * row, so a B frame can block until the in-flight anchor has published
  * enough consumable rows. Both NULL by default (no cost beyond one branch).
- * stair_clamp: clamp this slice's list-1 vertical MVs to the fixed
- * staircase bound (a pure function of the env gate + frame structure, never
- * of thread count -- the repo's determinism invariant). */
+ * stair_clamp: clamp this slice's list-1 vertical MVs to stair_mvy_max. Set
+ * from the env gate + frame structure, never from the thread count. */
     void (*row_done)(void *ctx, int mby);
     void (*row_tail)(void *ctx);
     void  *row_done_ctx;
@@ -436,11 +435,10 @@ typedef struct {
     int    stair_clamp0_poc[Y264_STAIR_HOPS];
     /* Thread-scaled clamp: the vertical qpel reach every site above
  * applies once stair_clamp / a stair_clamp0_poc hit fires. Mirrors
- * the encoder's e->stair_mvy_max, resolved once at open by
- * stair_lag_for as a function of frame height and pool width, never
- * below Y264_STAIR_MVY_MAX (motion.h). A pure function of encoder config
- * + thread count, so fixed for one open -- same config and thread
- * count reproduce the same clamp and the same bitstream. */
+ * the lag this picture's row gate waits (frame_work.lag), never below
+ * Y264_STAIR_MVY_MAX (motion.h). A pure function of the config, the thread
+ * count and the lookahead's motion field, so the same encode reproduces
+ * the same clamp and the same bitstream. */
     int    stair_mvy_max;
     int    mv_xlim_q, mv_ylim_q; /* the level's MV range in qpel (|mv| < lim), from the SPS level */
     /* --intra-refresh, P slices inside a sweep only (ir_on 0 everywhere else).
