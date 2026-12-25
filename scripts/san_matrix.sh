@@ -123,9 +123,10 @@ run "hrd tff vbr"     $Y --input-y4m $S/a6wd/tff.y4m --crf 26 --tff --cabac --vb
 # instance with every index rebased, and searched per frame. The keyint-1 cell
 # opens one encoder per GOP, so every instance re-copies and re-searches it.
 printf '0 I -1\n4 P 33\n9 - 22\n16 I 29\n17 B 38\n' > $S/a6wd/qpfile.txt
+printf '0 I -1\n4 I 33\n9 - 22\n16 I 29\n17 K 38\n' > $S/a6wd/qpfile-idr.txt
 run "qpfile t4"       $Y --input-y4m $C/foreman_cif.y4m --frames 40 --crf 26 --bframes 3 --qpfile $S/a6wd/qpfile.txt --threads 4 -o /dev/null
 run "qpfile t1 recon" $Y --input-y4m $C/foreman_cif.y4m --frames 40 --crf 26 --bframes 3 --qpfile $S/a6wd/qpfile.txt --threads 1 -o /dev/null
-run "qpfile keyint1"  $Y --input-y4m $C/foreman_cif.y4m --frames 20 --qp 26 --keyint 1 --qpfile $S/a6wd/qpfile.txt --threads 8 -o /dev/null
+run "qpfile keyint1"  $Y --input-y4m $C/foreman_cif.y4m --frames 20 --qp 26 --keyint 1 --qpfile $S/a6wd/qpfile-idr.txt --threads 8 -o /dev/null
 run "crf-max t4"      $Y --input-y4m $C/foreman_cif.y4m --frames 40 --crf 20 --vbv-maxrate 200 --vbv-bufsize 100 --crf-max 32 --threads 4 -o /dev/null
 run "crf-max b3 t8"   $Y --input-y4m $C/bus_cif.y4m --frames 40 --crf 20 --cabac --bframes 3 --vbv-maxrate 300 --vbv-bufsize 150 --crf-max 30 --threads 8 -o /dev/null
 # The CLI's frame store under address sanitizer: every frame is freed when it
