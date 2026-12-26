@@ -15,6 +15,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - up or down, it costs about the same on 8 threads as on 1, also in a narrow strip
   and just before a key frame;
 - with open GOPs it costs less than with closed ones;
+- at --threads 1 every run writes the same file, with --gop-threads too;
 - one-pass ABR on an expensive noise opening before cheap content comes off
   the opening QP during the noise, and spends its rate after it;
 - ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
@@ -481,6 +482,11 @@ def main():
 
         sf = ("--preset", "superfast", "--crf", "26")
         switch(encode(enc, src, *sf, "--mbtree"), encode(enc, src, *sf), "superfast")
+
+        src = os.path.join(d, "grain.y4m")
+        grain(src, [8, 48, 88] * 20)
+        runs = {encode(enc, src, *sf, "--keyint", "12", "--gop-threads", "4")[0] for _ in range(16)}
+        check(len(runs) == 1, f"--threads 1 --gop-threads 4: {len(runs)} different files in 16 runs")
 
         src = os.path.join(d, "scroll.y4m")
         still = text(200, 32, 1)[0]
