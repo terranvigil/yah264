@@ -158,7 +158,7 @@ static _Thread_local int s_la_chain_tls;    /* set for the la thread only */
  * lowres_bleg_me) -- is a pure function of (the padded input frames, its own
  * prior chain state). Its inputs are the ring entries' plane/lowres/d_intra/
  * leg fields plus the chain-owned e->la_{lr_prev, have_prev, fin_prev_lr,
- * have_prev_fin, since_idr, brun (the B-run length), anchor_lr/have/poc, anchor_mvx/mvy/
+ * have_prev_fin, since_idr, poc, brun (the B-run length), anchor_lr/have/poc, anchor_mvx/mvy/
  * mv_have} and e->lr_subpel scratch, plus read-only config and warmed env
  * statics. Nothing in it reads encode-side state: code_panchor_lr (written
  * at mbtree time from the encode side) and the entries' mb-tree memos are
@@ -1298,6 +1298,13 @@ static const yah264_frame_force_t *force_at(const yah264_encoder_t *e, int disp)
         else return f;
     }
     return NULL;
+}
+
+/* the caller asked for a key frame on input frame `disp`: an IDR in an open GOP too */
+static int idr_forced_at(const yah264_encoder_t *e, int disp)
+{
+    const yah264_frame_force_t *ff = e->nforces ? force_at(e, disp) : NULL;
+    return (ff && ff->type == YAH264_FORCE_IDR) || ctl_key_at(e, disp) || zone_idr_at(e, disp);
 }
 
 /* Refuse the forced B on input frame `disp`; the encode then fails. */
@@ -4537,8 +4544,7 @@ static int la_lead_for(const yah264_param_t *param, int la_depth)
     return lead > 1 ? lead : 1;
 }
 
-/* The next anchor's mb-tree can run ahead: its window lies inside the lead, and
- * the window's POCs are the coded ones (not across an open key). */
+/* The next anchor's mb-tree can run ahead: its window lies inside the lead. */
 static int mbt_ahead_on(const yah264_encoder_t *e)
 {
     return e->la_buf > e->bframes && e->la_depth >= e->bframes + 3 && !e->open_gop &&
@@ -9351,7 +9357,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
         struct la_entry *en = &e->la[(rq->head + i) % e->la_cap];
         if (!en->typed || en->is_idr) break;         /* never cross the IDR */
         if (en->is_anchor) {
-            anc[na].poc = en->since_val * 2; anc[na].lr = en->lowres;
+            anc[na].poc = en->poc; anc[na].lr = en->lowres;
             anc[na].dintra = en->d_intra; anc[na].full = en->plane;
             anc[na].push = en->push_idx; na++;
         }
@@ -9430,7 +9436,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     for (int i = 0; i < rq->navail && i < wcap && ns < MAXS; i++) {
         struct la_entry *en = &e->la[(rq->head + i) % e->la_cap];
         if (!en->typed || en->is_idr) break;
-        src[ns].poc = en->since_val * 2; src[ns].is_anchor = en->is_anchor;
+        src[ns].poc = en->poc; src[ns].is_anchor = en->is_anchor;
         src[ns].lr = en->lowres; src[ns].dintra = en->d_intra;
         src[ns].full = en->plane; src[ns].bbuf = -1; src[ns].push = en->push_idx;
         src[ns].laidx = (rq->head + i) % e->la_cap; src[ns].laoff = i;
@@ -10148,14 +10154,14 @@ static int compute_mbtree(yah264_encoder_t *e, const struct mbt_req *rq)
             int s = (e->la_head + i) % e->la_cap;
             struct la_entry *en = &e->la[s];
             if (!en->typed || en->is_idr) break;
-            if (en->is_anchor) { next_apoc = en->since_val * 2; break; }
+            if (en->is_anchor) { next_apoc = en->poc; break; }
             fb[nfb++] = s;
         }
         int tdf = next_apoc - cur_poc;
         if (tdf > 0) {
             for (int k = 0; k < nfb; k++) {
                 struct la_entry *en = &e->la[fb[k]];
-                int tbf = en->since_val * 2 - cur_poc;
+                int tbf = en->poc - cur_poc;
                 double w0 = (double)(tdf - tbf) / (double)tdf;  /* toward this (past) anchor */
                 if (w0 <= 0) continue;
                 mbtree_invqscale_k(e, en->push_idx, en->plane, e->pstride[0], wmb, hmb,
@@ -10494,7 +10500,7 @@ static void mbt_ahead_launch(yah264_encoder_t *e)
         return;                     /* the stream ends inside the window */
     ma->rq = (struct mbt_req){
         .anchor_planes = fp->plane, .anchor_lr = fp->lowres, .anchor_intra = fp->d_intra,
-        .anchor_poc = fp->since_val * 2, .anchor_push = fp->push_idx,
+        .anchor_poc = fp->poc, .anchor_push = fp->push_idx,
         .head = (e->la_head + d + 1) % e->la_cap, .navail = e->la_n - d - 1, .nb = d,
         .past_have = e->code_panchor_have, .past_poc = e->code_panchor_poc,
         .past_push = e->code_panchor_push,
@@ -10507,7 +10513,7 @@ static void mbt_ahead_launch(yah264_encoder_t *e)
         if (!mbt_memo_alloc(&en->memo, nmb))
             return;
         ma->memo[k] = en->memo;     /* by value: the pop moves the entry's */
-        int poc = en->since_val * 2;
+        int poc = en->poc;
         *b = (struct mbt_bsrc){
             .poc = poc, .push = en->push_idx,
             .plane = { en->plane[0], en->plane[1], en->plane[2] },
@@ -11351,7 +11357,7 @@ static void lr_fme_cell(void *ctx, int tid, int r, int c)
 static int lr_prev_legs(const yah264_encoder_t *e, const struct la_entry *en,
                         const y264_lr_blk **prev)
 {
-    int n = 0, eidx = (int)(en - e->la), D = en->since_val - e->la_anchor_poc / 2;
+    int n = 0, eidx = (int)(en - e->la), D = (en->poc - e->la_anchor_poc) / 2;
     for (int j = 0; !e->fields && j < D && j <= Y264_BRUN_MAX; j++) {
         const y264_lr_blk *p = e->la[(eidx - j + e->la_cap) % e->la_cap].leg[LR_LEG_PREV];
         if (p[0].mvx != LR_MV_INVALID) prev[n++] = p;
@@ -11694,7 +11700,7 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
     if (nb <= 0 || stage < 2 || !e->la_anchor_mv_have) return;
     int lw = e->lr_w, lh = e->lr_h;
     int eidx = (int)(en - e->la);
-    int en_poc = en->since_val * 2;
+    int en_poc = en->poc;
     int D = (en_poc - prev_poc) / 2;        /* frames between the anchors */
     if (D <= 1) return;                     /* no B in between */
     if (stage >= 3 && !lr_sparse(e)) {
@@ -11726,7 +11732,7 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
         int bi = (eidx - j + 2 * e->la_cap) % e->la_cap;
         struct la_entry *bn = &e->la[bi];
         if (!bn->typed || bn->is_anchor || bn->is_idr) break;
-        int b_poc = bn->since_val * 2;
+        int b_poc = bn->poc;
         int d0 = (b_poc - prev_poc) / 2, d1 = (en_poc - b_poc) / 2;
         if (d0 <= 0 || d1 <= 0 || d0 + d1 != D) break;   /* stale-slot guard */
         int sf0 = (d0 * 256 + D / 2) / D;
@@ -11896,7 +11902,10 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
     int since = e->la_since_idr;
     e->la_since_idr = (e->la_since_idr + 1) % keyint;
     en->is_idr = (since == 0);
-    en->since_val = since;
+    /* the encoder's own numbering: POC runs on across an open key */
+    int restart = en->is_idr && (!e->open_gop || force_disp == 0 || idr_forced_at(e, force_disp));
+    en->poc = restart ? 0 : e->la_poc;
+    e->la_poc = en->poc + 2;
     e->sc_prev_ic = e->la_have_prev_fin ? en->sum_icost : -1;
     if (e->la_have_prev_fin && en->sum_icost > 0) {
         e->sc_rhist[2] = e->sc_rhist[1]; e->sc_rhist[1] = e->sc_rhist[0];
@@ -11911,7 +11920,7 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
         anchor = 1;
     } else if (!e->badapt_on) {
         /* a forced B can take the cadence's P */
-        anchor = (en->since_val % period) == 0 || e->la_brun >= e->bframes;
+        anchor = (since % period) == 0 || e->la_brun >= e->bframes;
     } else if (e->la_brun >= e->bframes || !nen) {
         anchor = 1;
     } else {
@@ -11986,10 +11995,11 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
     e->la_brun = 0;
     /* Anchor analysis vs the previous anchor. An IDR starts a new chain (its
  * link back is never used: la_chain_prop stops at IDRs), so skip the ME
- * and drop the retained temporal MV field (motion propagation restarts). */
+ * and drop the retained temporal MV field (motion propagation restarts).
+ * An open key keeps the link: the B frames before it predict from it. */
     en->aleg_have = 0;
     en->wp_vote = -1;
-    if (en->is_idr || !e->la_anchor_have) {
+    if (restart || !e->la_anchor_have) {
         for (int i = 0; i < wmb * hmb; i++)
             en->leg[LR_LEG_ANCHOR][i] = (y264_lr_blk){ en->d_intra[i], 0, 0, 0 };
         e->la_anchor_mv_have = 0;
@@ -12001,14 +12011,14 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
         });
         en->aleg_poc0 = e->la_anchor_poc;    /* the walk's past anchor for this source */
         en->aleg_have = 1;
-        en->wp_vote = e->pps.weighted_pred_flag
+        en->wp_vote = e->pps.weighted_pred_flag && !en->is_idr
                     ? lr_wp_vote(e, en, e->la_anchor_lr) : -1;
     }
     memcpy(e->la_anchor_lr, en->lowres, lrsz * sizeof(pixel));
     if (e->la_anchor_hp[0] && en->lr_hp[0] && !lr_sparse(e))
         for (int k = 0; k < 3; k++) memcpy(e->la_anchor_hp[k], en->lr_hp[k], lrsz * sizeof(pixel));
     e->la_anchor_have = 1;
-    e->la_anchor_poc = en->since_val * 2;
+    e->la_anchor_poc = en->poc;
 }
 
 /* One macroblock row of la_push's lowres pass (see the call site). */
@@ -12234,7 +12244,7 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
     en->is_cut = 0;
     en->det_cut = 0;
     en->is_idr = 0;
-    en->since_val = 0;
+    en->poc = 0;
     en->is_anchor = 0;                   /* provisional until typed */
     en->typed = 0;
     en->bleg_have = 0;                   /* B pair legs not filled yet */
@@ -17413,7 +17423,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
     const yah264_frame_force_t *ff = e->nforces ? force_at(e, (int)e->frame_count) : NULL;
     int force = ff ? ff->type : YAH264_FORCE_NONE;
     int ctl_key = ctl_key_at(e, (int)e->frame_count);
-    int forced_idr = force == YAH264_FORCE_IDR || ctl_key || zone_idr_at(e, (int)e->frame_count);
+    int forced_idr = idr_forced_at(e, (int)e->frame_count);
     int is_cut = rcr_flags >= 0 ? (rcr_flags >> 1) & 1
                : have_flags ? flag_cut
                : !sc.off && force == YAH264_FORCE_NONE && e->since_idr >= sc.keyint_min
