@@ -14,6 +14,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
   as without;
 - up or down, it costs about the same on 8 threads as on 1, also in a narrow strip
   and just before a key frame;
+- with open GOPs it costs less than with closed ones;
 - one-pass ABR on an expensive noise opening before cheap content comes off
   the opening QP during the noise, and spends its rate after it;
 - ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
@@ -504,6 +505,12 @@ def main():
             write(src, pics)        # --control: one encoder codes past the key frames
             t8, t1 = (len(encode(enc, src, *args, "--crf", "26", "--threads", t)[0]) for t in ("8", "1"))
             check(t8 < 1.1 * t1, f"{what}, scrolling: {t8 / t1:.2f}x the bytes on 8 threads")
+        for what, pics in ("up 16", text(200, 32, 48, step=16)), ("down 34", text(200, 32, 48, step=34)[::-1]):
+            write(src, pics)
+            for t in "1", "8":
+                shut, opened = (len(encode(enc, src, "--preset", "veryfast", "--crf", "26", "--keyint", "12",
+                                           "--no-scenecut", "--threads", t, *o)[0]) for o in ((), ("--open-gop",)))
+                check(opened < shut, f"text moving {what} px a frame, {t} threads: {opened / shut:.2f}x the bytes with --open-gop")
 
         src, stats = os.path.join(d, "noise.y4m"), os.path.join(d, "s.json")
         clip(src, 75, 200)

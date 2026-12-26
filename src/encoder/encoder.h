@@ -675,11 +675,11 @@ struct yah264_encoder {
                                  * planes taken from the source (h, v, centre) */
         int      is_cut;        /* scene cut here (the core obeys this flag) */
         int      det_cut;       /* ...and it is the content's cut, not a forced key */
-        int      is_idr;
+        int      is_idr;        /* a key, open or IDR */
         int      is_anchor;
         int      typed;         /* is_anchor finalized (lags one push: b-adapt
  * needs the next frame's backward cost) */
-        int      since_val;     /* finalize-side since_idr at this frame */
+        int      poc;           /* display position since the last IDR, x2 */
         int      flat;          /* its flat luma macroblocks (PSY_FLAT_VAR), -1 = not counted */
         long     sum_icost;     /* frame-vs-prev intra sum, for the deferred
  * scene-cut decision (finalize, not push) */
@@ -727,6 +727,7 @@ struct yah264_encoder {
     int      la_n, la_head;     /* buffered count, ring index of the oldest */
     long     la_push_seq;       /* pushes so far (assigns la_entry.push_idx) */
     int      la_since_idr;      /* finalize-side replica of since_idr */
+    int      la_poc;            /* POC of the next frame to finalize, unless an IDR */
     pixel   *la_lr_prev;        /* lowres of the previously pushed frame */
     uint32_t *la_var;           /* var16x16's two sums per macroblock of the frame just pushed */
     /* the fade test's state, and its answer per push index for the dark-cut
@@ -755,7 +756,7 @@ struct yah264_encoder {
  * cannot reach). Cleared at IDR anchors (chain restart). */
     int16_t *la_anchor_mvx, *la_anchor_mvy;
     int      la_anchor_mv_have;
-    int      la_anchor_poc;     /* POC (since_val*2) of the previously typed anchor */
+    int      la_anchor_poc;     /* POC of the previously typed anchor */
 
     /* B-frame lowres pair seeds: each
  * typed B gets a lowres MV field vs the previous anchor (leg[LR_LEG_ANCHOR])

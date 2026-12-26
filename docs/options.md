@@ -322,16 +322,19 @@ is still an IDR, and so is a keyframe a `--plan` zone or a `--qpfile` I or K
 forces, because the [engine interface](engine-interface.md) promises a forced
 keyframe is addressable as its own segment.
 
-Scene-cut keys become open too, and that's where the gain shows. At the default
-`--keyint 250` the cadence rarely fires, so on most short encodes a cut is the
-only key. Of the twelve band clips at 120 frames, nine are byte-identical with
-and without the flag. The three with cuts move this much at the same CRF:
+Scene-cut keys become open too. At the default `--keyint 250` a short clip has
+no other keys and hardly changes unless it has a cut. With more keys,
+progressive files are usually smaller at equal quality, because the B frames
+before each key predict from both sides. Interlaced files can be larger,
+because an open key codes both of its fields without prediction from other
+pictures. This is the mean saving over closed GOPs on 11 progressive clips from
+CIF to 1080p, at equal luma PSNR and one thread:
 
-| Clip | Bytes moved |
-| --- | --- |
-| sintel_720p | 0.4% |
-| coastguard_cif | 6-7% |
-| samsung_720p | 11% |
+| Preset | `--keyint 24` | `--keyint 48` |
+| --- | --- | --- |
+| medium | 4.5% | 2.3% |
+| veryfast | 5.0% | 2.8% |
+| superfast | 9.9% | 5.9% |
 
 To keep a cut as a hard boundary a packager can address as its own segment, use
 `--cut-split`, which gives each shot its own encoder instance and keeps the cut

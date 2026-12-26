@@ -84,11 +84,11 @@ double frame_complexity_me(const yah264_encoder_t *e)
 }
 
 /* The arriving anchor's lowres min(intra, inter) cost against the previous
- * anchor, from the lookahead's anchor leg; 0 when there is none. */
+ * anchor, from the lookahead's anchor leg; 0 for a key or when there is none. */
 double anchor_leg_cost(const yah264_encoder_t *e)
 {
     const struct la_entry *ae = e->cur_la_en;
-    if (!ae || !ae->is_anchor || !ae->aleg_have || !ae->leg[LR_LEG_ANCHOR] || !ae->d_intra)
+    if (!ae || !ae->is_anchor || ae->is_idr || !ae->aleg_have || !ae->leg[LR_LEG_ANCHOR] || !ae->d_intra)
         return 0.0;
     long ca = 0;
     int n = e->width_in_mbs * e->height_in_mbs;
