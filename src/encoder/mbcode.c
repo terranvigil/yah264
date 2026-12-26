@@ -7295,7 +7295,6 @@ static int temporal_direct(y264_frame_t *f, int mbx, int mby, struct direct_mv *
         int ci = (mby * 4 + cy[b]) * f->mv_stride + (mbx * 4 + cx[b]);
         int cp = f->colpoc[ci];
         int from1 = cp >= 0 && (cp & Y264_COLPOC_L1);
-        if (cp >= 0) cp &= Y264_COLPOC_MASK;
         if (why) atomic_fetch_add_explicit(cp < 0 ? &g_tdir_c_intra : from1 ? &g_tdir_c_l1 : &g_tdir_c_l0, 1, memory_order_relaxed);
         int mvx = f->colmvx[ci], mvy = f->colmvy[ci];
         int r = 0;
@@ -7304,7 +7303,7 @@ static int temporal_direct(y264_frame_t *f, int mbx, int mby, struct direct_mv *
         } else {
             int found = 0;
             for (int k = 0; k < f->nref; k++)
-                if (f->refs_poc[k] == cp) { r = k; found = 1; break; }
+                if (y264_colpoc_is(cp, f->refs_poc[k])) { r = k; found = 1; break; }
             if (!found) return 0;
         }
         d->refL0[b] = r;
@@ -7348,8 +7347,7 @@ static int scale_col_mv(y264_frame_t *f, int ci, int td, int *sx, int *sy)
 {
     int cp = f->colpoc[ci];
     if (cp < 0) return 0;
-    cp &= Y264_COLPOC_MASK;
-    int cd = f->colframepoc - cp;            /* collocated block's ref distance */
+    int cd = y264_colpoc_dist(f->colframepoc, cp);   /* collocated block's ref distance */
     if (cd == 0) return 0;
     int mx = (f->colmvx[ci] * td) / cd;
     int my = (f->colmvy[ci] * td) / cd;
