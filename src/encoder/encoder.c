@@ -3176,8 +3176,8 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.psy_trellis = e->param.psy_trellis;
     f.mbvar = NULL;
     /* a frame picture's blocks are the AQ pass's blocks: keep the sums
-     * (one encoding thread, so no other prep can overwrite them mid-read) */
-    uint32_t *keep = (e->mbvar && !e->fld_pic && e->param.threads == 1)
+     * (with a pool, another picture's prep could overwrite them mid-read) */
+    uint32_t *keep = (e->mbvar && !e->fld_pic && e->param.threads == 1 && !e->pool)
                    ? e->mbvar : NULL;
     if (keep || e->param.trellis || psy_flat_log()) {     /* the flat share sets psy-trellis */
         int wmb = e->width_in_mbs, hmb = e->height_in_mbs, flat = 0, tex = 0;
