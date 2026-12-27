@@ -4684,6 +4684,14 @@ static int vbv_window_extra(const yah264_param_t *p, int ref, int bf, int pyrami
         && !p->open_gop && !p->interlaced && pyramid && ref == 1 && bf <= 3;
 }
 
+/* The DPB slots the wide staircase keeps for a run's B frames. With fewer, a B at
+ * --ref 1 reaches the reference B's of the run before, which nothing waits for. */
+static int stair_wide_slots(int bf)
+{
+    int n = stair_plan_nrefb(bf) + 2;
+    return n < bf ? n : bf;
+}
+
 /* The DPB an encode with these settings declares, in frames: what the SPS
  * sizing in open computes for max_dec_frame_buffering, from the parameters
  * alone (keep the two in step). `narrow` is the tight window. */
@@ -4696,7 +4704,7 @@ static int dpb_need(const yah264_encoder_t *e, int ref, int bf, int pyr, int nar
     int rc_decide = (pp->rc.method == YAH264_RC_ABR && pp->rc.bitrate > 0) || pp->rc.pass > 0 || vbv;
     int wide_rc = !rc_decide || (rcp_lag_for(e) > 0 && !vbv);
     int wide = stair_wide_on() && !narrow;
-    int nrefb = pyramid ? (wide && wide_rc ? bf : stair_plan_nrefb(bf)) : 0;
+    int nrefb = pyramid ? (wide && wide_rc ? stair_wide_slots(bf) : stair_plan_nrefb(bf)) : 0;
     if (wide)
         nrefb += vbv_window_extra(pp, ref, bf, pyramid);
     /* `clamp` mirrors the SPS, which writes at most 15 references; a forced
@@ -4714,7 +4722,7 @@ static int dpb_need(const yah264_encoder_t *e, int ref, int bf, int pyr, int nar
 
 /* A forced --level promises a decoder that the DPB fits it, so the encode
  * shrinks to fit instead of declaring a level it breaks. In order: the tight
- * window, which drops the slot per B frame the threaded staircase holds
+ * window, which drops the spare slots the threaded staircase holds
  * (measured within 0.1% BD on VMAF v1 at one and four threads; it turns the
  * overlap off for this encoder, a speed cost not yet measured); list-0
  * references, down to one; B frames under the pyramid, down to two; the
@@ -5465,32 +5473,15 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * 5-7 -- stair_plan_nrefb reads it off the coding plan itself, the same way
  * dpbp_open sizes its bag pool), and the sliding window never holds more
  * marked ref-Bs than one mini-GOP emits. The over-charge costs two whole DPB
- * frames at medium, enough to push a 720p stream from level 3.1 (what the
+ * frames at 3 B frames, enough to push a 720p stream from level 3.1 (what the
  * reference encoder's output declares) to 4.0. The window's SIZE times decoder-side eviction, so the tight
  * window changes which references the pyramid's lists can offer (bits moved
  * when it shipped). */
     {
-        int nrefb = e->b_pyramid ? brun(e->param.bframes) : 0;
-        /* The tight window is NOT applied where the wide staircase can engage
-         * (ref <= 1 shapes): its slot recycling depends on the wide window's
-         * slack -- determ_repeat under load reads 4/16 nondeterministic
-         * configs with the tight window there (all ref1) and 16/16 with the
-         * wide one. The serial path is proven either way (recon_sweep 300/300
-         * tight).
-         *
-         * THIS IS A CORRECTNESS GUARD, NOT A DETERMINISM ONE, so the
-         * 2026-09-25 rule (threaded output need not repeat) does not lift it.
-         * Re-checked that day by forcing the tight window into this branch:
-         * at --bframes 7 --ref 1 --threads 3 the encoder's --dump-recon
-         * disagrees with ffmpeg's decode of the same stream on foreman, bus,
-         * stefan and fourpeople (8 of 8 runs, a different stream each run),
-         * while --threads 1 with the same forced window matches and the wide
-         * window matches at 3 threads. The likely mechanism: a threaded chain
-         * still predicts from a reference the tight window has evicted on the
-         * decoder's side, so the stream it writes is not the one it
-         * reconstructs. Not bisected further. bframes 3 and
-         * --direct temporal read clean (56 runs), and TSan reports nothing new
-         * at 3 threads, so the only detector is recon-match on bframes 7. */
+        int nrefb = e->b_pyramid ? stair_wide_slots(brun(e->param.bframes)) : 0;
+        /* The tight window is NOT applied where the wide staircase can engage:
+         * the threaded encode would read pictures it has evicted (see
+         * stair_wide_slots). */
         /* Plus the rc half: under ABR/2-pass the zero-lag decide keeps width
          * disengaged, so the tight window is still safe there and the SPS
          * (hence the auto level) must not move. stair_wide_rc_ok CANNOT be

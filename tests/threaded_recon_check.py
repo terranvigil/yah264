@@ -16,8 +16,9 @@ moves that fast, too little of the picture to raise the limit, so B rows have to
 stay inside it when they read a reference B. In the last one 16 references under a
 tight VBV make each P evict a picture it still reads. A row that reads too early, or
 a picture that has left the window, fails only some runs, more of them on busy CPUs,
-so these are coded several times, four at once. The two CRF pans up have a key every 30
-frames: the P frames just before one have no limit. Skips (exit 77) without ffmpeg.
+so these are coded several times, four at once. The two CRF pans up have a key every
+30 frames: the P frames just before one have no limit. Skips (exit 77) without
+ffmpeg.
 """
 import itertools, os, random, shlex, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -63,7 +64,7 @@ def main():
         full = ("bitrate, VBV, 16 references", "", "900:900"),
         for way, step, rest, bs, rows, presets, threads, runs, key, ref in (
                 ("down", 18, 18, "37", rates, ("veryfast", "medium"), "248", 1, "", ""),
-                ("down", 34, 34, "37", rates[2:3], ("superfast", "veryfast"), "48", 1, "", ""),
+                ("down", 34, 34, "37", rates[2:3], ("superfast", "veryfast"), "48", 12, "", ""),
                 ("up", 18, 18, "37", rates[2:3], ("superfast", "veryfast"), "48", 8, "30", ""),
                 ("up", 34, 4, "7", rates[2:3], ("superfast", "veryfast", "medium"), "48", 8, "30", ""),
                 ("up", 18, 18, "37", full, ("medium",), "248", 2, "", "16")):
