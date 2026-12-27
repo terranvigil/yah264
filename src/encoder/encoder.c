@@ -3136,6 +3136,8 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.psy_lattice = 0;
     f.psy_trellis = e->param.psy_trellis;
     f.mbvar = NULL;
+    f.sums = e->fld_pic ? NULL : mbsums_at(e, (long)e->cur_disp + 1);
+    f.sums_key = (long)e->cur_disp + 1;
     /* a frame picture's blocks are the AQ pass's blocks: keep the sums
      * (with a pool, another picture's prep could overwrite them mid-read) */
     uint32_t *keep = (e->mbvar && !e->fld_pic && e->param.threads == 1 && !e->pool)
@@ -3149,11 +3151,13 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
         /* the lookahead counted the frame's flat blocks already */
         int counted = e->cur_flat >= 0 && !keep && !e->fields && !psy_flat_log();
         if (counted) flat = e->cur_flat;
+        const uint32_t *held = counted ? NULL : y264_mbsums_hold(f.sums, f.sums_key);
         for (int mby = 0; mby < hmb && !counted; mby++)
             for (int mbx = 0; mbx < wmb; mbx++) {
                 const pixel *s = src[0] + (mby * 16) * e->pstride[0] + mbx * 16;
                 uint32_t v2[2];
-                y264_dsp.var16x16(s, e->pstride[0], v2);
+                if (held) memcpy(v2, held + 2 * (mby * wmb + mbx), sizeof v2);
+                else      y264_dsp.var16x16(s, e->pstride[0], v2);
                 if (keep) {
                     keep[2 * (mby * wmb + mbx)] = v2[0];
                     keep[2 * (mby * wmb + mbx) + 1] = v2[1];
@@ -3161,6 +3165,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
                 if (mb_var256(v2) < t) flat++;
                 if (mb_var256(v2) >= tv) tex++;
             }
+        if (held) pthread_mutex_unlock(&f.sums->mx);
         int share = flat * 100 / (wmb * hmb);
         int texshare = tex * 100 / (wmb * hmb);
         if (share >= PSY_FLAT_SHARE) {
@@ -6639,6 +6644,15 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             e->rcp_lag = e->vbv_lag = 0;
     }
 
+    /* the ring and the B runs still coding; a picture whose slot was reused measures again */
+    if (e->la_depth > 0 && (e->aq_strength > 0.f || !e->mbtree_skip || e->aq_abs)) {
+        const char *v = y264_env("Y264_MBSUMS");
+        int n = v ? atoi(v) : e->la_cap + (e->bframes + 1) * (e->pool ? 3 : 1);
+        e->mbsums = n > 0 ? calloc((size_t)n, sizeof *e->mbsums) : NULL;
+        e->mbsums_n = e->mbsums ? n : 0;
+        for (int k = 0; k < e->mbsums_n; k++) pthread_mutex_init(&e->mbsums[k].mx, NULL);
+    }
+
     /* MT stage 3 (thread-scaled clamp): resolve the staircase's row-gate
  * margin now that the pool's real width is known.
  *
@@ -7558,7 +7572,7 @@ static void splat_prop(double *grid, int wmb, int hmb, int tx, int ty, double am
  * magnitude is unchanged (the ratio in the finish step is scale-invariant).
  * When aq_off is non-NULL the raw AQ offset (unclamped, float) is returned
  * there for folding into the combined offset. */
-static void mbtree_invqscale(const yah264_encoder_t *e, pixel *const *pl,
+static void mbtree_invqscale(yah264_encoder_t *e, long key, pixel *const *pl,
                              int stride, int wmb, int hmb, int fade, int vfade,
                              const int *gbars, float strength, double *invq, float *aq_off)
 {
@@ -7570,11 +7584,14 @@ static void mbtree_invqscale(const yah264_encoder_t *e, pixel *const *pl,
     float *dk = y264_aq_dark(0.0, 0.0) < 0.0 ? malloc((size_t)n * 3 * sizeof(float)) : NULL;
     float *means = dk ? dk + n : NULL, *vars = dk ? dk + 2 * n : NULL;
     int nbright = 0;
+    y264_mbsums_t *ms = mbsums_at(e, key);
+    const uint32_t *held = y264_mbsums_hold(ms, key);
     for (int mby = 0; mby < hmb; mby++)
         for (int mbx = 0; mbx < wmb; mbx++) {
             const pixel *s = pl[0] + (mby * 16) * stride + mbx * 16;
             uint32_t v2[2];
-            y264_dsp.var16x16(s, stride, v2);
+            if (held) memcpy(v2, held + 2 * (mby * wmb + mbx), sizeof v2);
+            else      y264_dsp.var16x16(s, stride, v2);
             uint32_t s1 = v2[0], s2 = v2[1];
             double mean = s1 / 256.0, var = s2 / 256.0 - mean * mean;
             if (var < 0) var = 0;
@@ -7588,6 +7605,7 @@ static void mbtree_invqscale(const yah264_encoder_t *e, pixel *const *pl,
             }
             sum += l; sum2 += l * l;
         }
+    if (held) pthread_mutex_unlock(&ms->mx);
     /* the bar walk only when brightness alone doesn't already open the gate */
     double bs = (double)nbright / n, dg = y264_aq_dark_gate(bs, 0.0, fade);
     if (means && dg < 1.0 && !fade) {
@@ -7637,7 +7655,7 @@ static void mbtree_invqscale_k(yah264_encoder_t *e, long key, pixel *const *pl,
     int fade = la_fade_at(e, key), vfade = la_vfade_at(e, key), gb[4];
     const int *gbars = la_matte_at(e, key, gb) ? gb : NULL;
     if (key <= 0 || strength != e->aq_strength || !e->invq_cache_init) {
-        mbtree_invqscale(e, pl, stride, wmb, hmb, fade, vfade, gbars, strength, invq, aq_off);
+        mbtree_invqscale(e, key, pl, stride, wmb, hmb, fade, vfade, gbars, strength, invq, aq_off);
         return;
     }
     size_t n = (size_t)wmb * hmb;
@@ -7648,10 +7666,10 @@ static void mbtree_invqscale_k(yah264_encoder_t *e, long key, pixel *const *pl,
         if (!sl->aqoff) sl->aqoff = malloc(n * sizeof(float));
         if (!sl->invq || !sl->aqoff) {
             pthread_mutex_unlock(&sl->mx);
-            mbtree_invqscale(e, pl, stride, wmb, hmb, fade, vfade, gbars, strength, invq, aq_off);
+            mbtree_invqscale(e, key, pl, stride, wmb, hmb, fade, vfade, gbars, strength, invq, aq_off);
             return;
         }
-        mbtree_invqscale(e, pl, stride, wmb, hmb, fade, vfade, gbars, strength, sl->invq, sl->aqoff);
+        mbtree_invqscale(e, key, pl, stride, wmb, hmb, fade, vfade, gbars, strength, sl->invq, sl->aqoff);
         sl->key = key; sl->psw_ok = 0;
     }
     memcpy(invq, sl->invq, n * sizeof(double));
@@ -11961,9 +11979,6 @@ static void la_lr_row(struct la_lr_ctx *c, int my, long *ic_out, long *pc_out)
     long ic = 0, pc = 0;
     for (int mx = 0; mx < c->wmb; mx++) {
         int i = my * c->wmb + mx;
-        if (e->la_var)
-            y264_dsp.var16x16(en->plane[0] + (size_t)(my * 16) * e->pstride[0] + mx * 16,
-                              e->pstride[0], e->la_var + 2 * i);
         if (sparse && lr_prev_skip(sparse, mx, my)) {
             en->d_intra[i] = en->d_intra[i - 1];
             en->leg[LR_LEG_PREV][i] = en->leg[LR_LEG_PREV][i - 1];
@@ -12094,7 +12109,7 @@ static int la_matte_at(const yah264_encoder_t *e, long push, int bars[4])
     return 1;
 }
 
-/* The planes la_lr_row reads, four macroblock rows of them. */
+/* four macroblock rows of the planes la_lr_row reads and of la_var */
 enum { LA_DOWN_ROWS = 32 };
 static void la_down_band(void *ctx, int tid, int k)
 {
@@ -12108,6 +12123,10 @@ static void la_down_band(void *ctx, int tid, int k)
                   en->plane[0] + (size_t)(2 * y0) * e->pstride[0], e->pstride[0]);
     if (en->lr_hp[0] && !lr_sparse(e))
         lr_hp_rows(en->lr_hp, en->plane[0], e->pstride[0], e->padded_w, e->padded_h, e->lr_w, y0, y1);
+    for (int my = y0 / 8; e->la_var && my < y1 / 8; my++)
+        for (int mx = 0; mx < c->wmb; mx++)
+            y264_dsp.var16x16(en->plane[0] + (size_t)(my * 16) * e->pstride[0] + mx * 16,
+                              e->pstride[0], e->la_var + 2 * (my * c->wmb + mx));
 }
 
 /* One step of the lookahead chain for a just-claimed entry: downscale, the
@@ -12156,6 +12175,16 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
         }
     }
     });
+
+    y264_mbsums_t *ms = mbsums_at(e, en->push_idx);
+    if (ms) {
+        size_t sz = (size_t)wmb * hmb * 2 * sizeof *ms->v;
+        pthread_mutex_lock(&ms->mx);
+        if (!ms->v) ms->v = malloc(sz);
+        if (ms->v) memcpy(ms->v, e->la_var, sz);
+        ms->key = en->push_idx;
+        pthread_mutex_unlock(&ms->mx);
+    }
 
     /* The scene-cut decision is deferred to la_finalize (one push later), so the
  * successor frame is visible and a one-frame flash can be suppressed (the
@@ -18133,6 +18162,11 @@ void yah264_encoder_close(yah264_encoder_t *e)
             free(e->invq_cache[k].psw);
             pthread_mutex_destroy(&e->invq_cache[k].mx);
         }
+    for (int k = 0; k < e->mbsums_n; k++) {
+        free(e->mbsums[k].v);
+        pthread_mutex_destroy(&e->mbsums[k].mx);
+    }
+    free(e->mbsums);
     for (int i = 0; i < e->dpb_size; i++) {
         for (int c = 0; c < 3; c++) plane_free(e->dpb[i].plane[c], pw[c], pb[c], e->pvmul);
         for (int c = 0; c < 3; c++) if (e->dpb[i].hpel[c]) plane_free(e->dpb[i].hpel[c], e->padded_w, Y264_LUMA_BORDER, e->pvmul);
