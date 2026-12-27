@@ -14,6 +14,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
   as without;
 - up or down, it costs about the same on 8 threads as on 1, also in a narrow strip
   and just before a key frame;
+- the last B run of a stream costs about what the one before it does;
 - with open GOPs it costs less than with closed ones;
 - at --threads 1 every run writes the same file, with --gop-threads too;
 - one-pass ABR on an expensive noise opening before cheap content comes off
@@ -522,7 +523,13 @@ def main():
                                            "--no-scenecut", "--threads", t, *o)[0]) for o in ((), ("--open-gop",)))
                 check(opened < shut, f"text moving {what} px a frame, {t} threads: {opened / shut:.2f}x the bytes with --open-gop")
 
-        src, stats = os.path.join(d, "noise.y4m"), os.path.join(d, "s.json")
+        write(src, text(200, 32, 48, step=34)[::-1])
+        stats = os.path.join(d, "s.json")
+        encode(enc, src, "--crf", "26", "--frame-stats", stats)
+        by = [r["bytes"] for r in sorted(map(json.loads, open(stats)), key=lambda r: r["frame"])]
+        check(sum(by[40:]) < 1.4 * sum(by[32:40]), f"text moving down 34 px a frame: {sum(by[40:]) / sum(by[32:40]):.2f}x the bytes in the last 8 frames")
+
+        src = os.path.join(d, "noise.y4m")
         clip(src, 75, 200)
         rate = 1000
         for window in "1", "2":      # both too short for the lowres opening fit

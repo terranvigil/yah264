@@ -17074,14 +17074,17 @@ static int yah264_encoder_encode_inner(yah264_encoder_t *e, int *count, const ya
  * chain drains FIRST, so the tail finalizes below run consumer-side
  * with the la thread idle -- identical order to the serial path. */
         la_th_wait_all(e);
+        if (e->la_n > 0 && !RCR_PLAY(e)) {  /* the last anchor fills its B run's legs */
+            struct la_entry *en = &e->la[(e->la_head + e->la_n - 1) % e->la_cap];
+            if (!en->typed)
+                la_finalize(e, en, NULL);
+        }
         while (e->la_n > 0 && off == 0 && !RCR_PLAY(e)) {
             struct la_entry *en = &e->la[e->la_head];
             e->la_head = (e->la_head + 1) % e->la_cap;
             e->la_n--;
             if (e->la_th)
                 e->la_th->pop_seq++;        /* keep pop k == push k accounting */
-            if (!en->typed)                 /* the pending tail: no future frame */
-                la_finalize(e, en, NULL);
             hrd_note_ic(e, en);
             stash_lr_seed(e, en);
             e->cur_la_en = en;
