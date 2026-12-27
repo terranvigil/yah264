@@ -11494,7 +11494,7 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
 #define PLAIN_SKIP_S8       (8 * 5 / 6.0)
 /* [0] round-to-nearest, [1] the plain inter quantiser */
 static long bss_ly[2][BSS_QPS], bss_lc[2][BSS_QPS], bss_ac[2][BSS_QPS];
-static int32_t bss_thr[2][BSS_QPS];
+static int32_t bss_dc[2][BSS_QPS];         /* the largest |S| whose DC level is zero */
 static long bss_ldc420[BSS_QPS], bss_ldc422[BSS_QPS];
 static long bss_e8[2][BSS_QPS], bss_e4[BSS_QPS], bss_s8[BSS_QPS];   /* the PLAIN_SKIP limits; e8[1] in a reference */
 static pthread_once_t bss_once = PTHREAD_ONCE_INIT;
@@ -11568,7 +11568,7 @@ static void bss_build(void)
             bss_ly[plain][qp] = bss_plane_bound(q, 0, plain);
             bss_ac[plain][qp] = bss_ac_bound(q, plain);
             bss_lc[plain][qp] = bss_plane_bound(q, 1, plain);
-            bss_thr[plain][qp] = (int32_t)bss_level1(q, plain);
+            bss_dc[plain][qp] = (int32_t)((bss_level1(q, plain) - 1) / y264_mf4_row(q)[0]);
         }
         double step = 0.625 * pow(2.0, q / 6.0);
         bss_e8[0][qp] = (long)(PLAIN_SKIP_E8 * plain_skip_share(q, PLAIN_SKIP_QP) * step * step);
@@ -11684,9 +11684,12 @@ static int probe_first_block(const uint32_t *e4, unsigned lskip)
 static int chroma420_zero(const uint32_t ec[4], const int32_t sb[4], int cqp, int plain)
 {
     pthread_once(&bss_once, bss_build);
-    long cac = bss_ac[plain][cqp];
-    for (int b = 0; b < 4; b++)
-        if (16L * ec[b] - (long)sb[b] * sb[b] > cac) return 0;
+    int32_t ac = INT32_MIN;
+    for (int b = 0; b < 4; b++) {
+        int32_t d = 16 * (int32_t)ec[b] - sb[b] * sb[b];
+        ac = d > ac ? d : ac;
+    }
+    if (ac > bss_ac[plain][cqp]) return 0;
     /* the 2x2 Hadamard of the block sums, each level zero iff
      * (|h| mf + 2f) >> (qbits + 1) is: the inter DC quantiser at the flat
      * weight (a level cap never makes a zero nonzero) */
@@ -11713,19 +11716,25 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st, int plain,
     int cskip = 0;
     if (qp >= 0 && qp < BSS_QPS) {
         long ly = bss_ly[plain][qp];
-        /* int32 throughout (16E and S^2 stay under 2^25, |S|*mf under 2^26),
-         * branch-free so the loop vectorises */
+        /* int32 throughout (E stays under 2^24, 16E and S^2 under 2^29),
+         * with no branch and no shift by k so the loops vectorise */
+        static const int32_t bit[16] = {
+            1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7,
+            1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 13, 1 << 14, 1 << 15
+        };
         int32_t lac = (int32_t)(bss_ac[plain][qp] < INT32_MAX ? bss_ac[plain][qp] : INT32_MAX);
-        int32_t thr = bss_thr[plain][qp], mf0 = y264_mf4_row(qp)[0];
-        uint32_t lyu = (uint32_t)(ly < (long)UINT32_MAX ? ly : (long)UINT32_MAX);
+        int32_t ldc = bss_dc[plain][qp];
+        int32_t lyi = (int32_t)(ly < INT32_MAX ? ly : INT32_MAX);
+        int32_t m = 0;
         for (int k = 0; k < 16; k++)
-            lskip |= (unsigned)(e4[k] <= lyu) << k;
-        if (lskip != 0xffffu)       /* the mean-removed proof for the rest */
+            m |= (int32_t)e4[k] <= lyi ? bit[k] : 0;
+        if (m != 0xffff)            /* the mean-removed proof for the rest */
             for (int k = 0; k < 16; k++) {
                 int32_t sk = st->s4[k], ak = sk < 0 ? -sk : sk;
                 int32_t dk = 16 * (int32_t)e4[k] - sk * sk;
-                lskip |= (unsigned)((ak * mf0 < thr) & (dk <= lac)) << k;
+                m |= ((ak <= ldc) & (dk <= lac)) ? bit[k] : 0;
             }
+        lskip = (unsigned)m;
         if (f->cf_idc == 3) {
             /* luma's proof at the chroma qp, round-to-nearest as every probe
              * tests this chroma */
