@@ -7,6 +7,7 @@
 #define YAH264_ME_H
 
 #include <stdint.h>
+#include <string.h>
 #include "../common/bitdepth.h"
 
 /* Search for the best quarter-pel motion vector for a `w`x`h` luma block at
@@ -157,5 +158,76 @@ void y264_me_mc_luma_s(pixel *dst, int dstride, const pixel *ref, int rs,
                        int w, int h);
 void y264_me_mc_luma(pixel *pred, const pixel *ref, int rs, int pw, int ph,
                      int bx, int by, int mvx, int mvy, int w, int h);
+
+/* 1 + the index of the first smallest cost under `best`, or 0. No branch reads
+ * a cost. n <= 15 */
+static inline int first_below(const int *cost, int n, int best)
+{
+    int64_t m = (int64_t)best * 16;
+    for (int i = 0; i < n; i++) {
+        int64_t k = (int64_t)cost[i] * 16 + i + 1;
+        m = k < m ? k : m;
+    }
+    return (int)(m & 15);
+}
+
+/* The 8x8 block of one on-the-fly phase at integer position (x,y), into a
+ * stride-8 scratch block: the same bilinear the plane builder writes. The
+ * builder's edge replication never enters -- every caller keeps the vector
+ * inside [0, lw-8] x [0, lh-8] in quarter-pel, so a fractional read stops one
+ * column and one row short of the last. */
+static inline void lr_qp_block8(pixel *restrict out, const pixel *restrict ref, int rs,
+                                int x, int y, int fx, int fy)
+{
+    /* the row is widened into a small array first: read straight off the
+     * source the compiler kept the eight taps scalar */
+#if Y264_BIT_DEPTH > 8
+    typedef uint32_t qacc_t;
+#else
+    typedef uint16_t qacc_t;                  /* 16 * 255 + 8 fits */
+#endif
+    qacc_t w00 = (qacc_t)((4 - fx) * (4 - fy)), w10 = (qacc_t)(fx * (4 - fy));
+    qacc_t w01 = (qacc_t)((4 - fx) * fy),       w11 = (qacc_t)(fx * fy);
+    const pixel *r0 = ref + y * rs + x;
+    /* a whole-pel axis may end at the plane's edge: don't read past it */
+    int right = fx != 0, below = fy ? rs : 0;
+#if Y264_BIT_DEPTH == 8 && (defined(__clang__) || __GNUC__ >= 9)   /* gcc 8 has no __builtin_convertvector */
+    /* 8-bit input in explicit 16-bit lanes: the sum is at most 16 * 255 + 8,
+ * so the arithmetic is exact, and the plain loop below was widened to 32-bit
+ * lanes by the vectoriser (twice the multiplies for the same bytes). */
+    {
+        typedef uint8_t  u8x8  __attribute__((vector_size(8)));
+        typedef uint16_t u16x8 __attribute__((vector_size(16)));
+        for (int r = 0; r < 8; r++, r0 += rs, out += 8) {
+            const pixel *r1 = r0 + below;
+            u8x8 a0, a1, b0, b1;
+            memcpy(&a0, r0, 8); memcpy(&a1, r0 + right, 8);
+            memcpy(&b0, r1, 8); memcpy(&b1, r1 + right, 8);
+            u16x8 t = w00 * __builtin_convertvector(a0, u16x8)
+                    + w10 * __builtin_convertvector(a1, u16x8)
+                    + w01 * __builtin_convertvector(b0, u16x8)
+                    + w11 * __builtin_convertvector(b1, u16x8) + 8;
+            u8x8 o = __builtin_convertvector(t >> 4, u8x8);
+            memcpy(out, &o, 8);
+        }
+        return;
+    }
+#endif
+    for (int r = 0; r < 8; r++, r0 += rs, out += 8) {
+        const pixel *r1 = r0 + below;
+        qacc_t a[9], b[9];
+        for (int c = 0; c < 8; c++) { a[c] = r0[c]; b[c] = r1[c]; }
+        a[8] = r0[7 + right]; b[8] = r1[7 + right];
+        /* Truncating the sum to qacc_t BEFORE the shift is what lets the
+ * vectoriser keep 8-bit input in 16-bit lanes (the sum is at most
+ * 16 * 255 + 8, so the truncation is exact); with the shift applied to the
+ * promoted int it widened every product to 32 bits. */
+        for (int c = 0; c < 8; c++) {
+            qacc_t t = (qacc_t)(w00 * a[c] + w10 * a[c + 1]
+                              + w01 * b[c] + w11 * b[c + 1] + 8);
+            out[c] = (pixel)(t >> 4);
+        }
+    }
+}
 
 #endif /* YAH264_ME_H */

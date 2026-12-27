@@ -7387,8 +7387,8 @@ static long blk8_inter(const pixel *sb, int ss, const pixel *ref, int rs,
                 const pixel *p0 = ref + y0 * rs + x0;
                 y264_dsp.sad_quad[Y264_PU_8x8](sb, ss, p0 + step, p0 - step,
                                              p0 + step * rs, p0 - step * rs, rs, sc);
-                for (int k = 0; k < 4; k++)
-                    if (sc[k] < best) { best = sc[k]; cx = cand[k][0]; cy = cand[k][1]; moved = 1; }
+                int k = first_below(sc, 4, (int)best);
+                if (k) { best = sc[k - 1]; cx = cand[k - 1][0]; cy = cand[k - 1][1]; moved = 1; }
             } else {
                 for (int k = 0; k < 4; k++) {
                     int rx = bx + cand[k][0], ry = by + cand[k][1];
@@ -7413,10 +7413,8 @@ static long blk8_inter(const pixel *sb, int ss, const pixel *ref, int rs,
  * propagation fraction (never into scene-cut / b-adapt / CRF costs). */
 static int lowres_mvbits(int d)
 {
-    unsigned k = d > 0 ? (unsigned)(2 * d - 1) : (unsigned)(-2 * d);
-    /* floor(log2(k+1)) via clz -- identical to the old shift loop, minus the
- * per-probe loop (this sits under every lowres ME probe's rate term). */
-    return 2 * (31 - __builtin_clz(k + 1)) + 1;
+    /* floor(log2(codeNum + 1)) is floor(log2(2|d|)), and 0 at d == 0 */
+    return 2 * (31 - __builtin_clz(2 * (unsigned)abs(d) | 1)) + 1;
 }
 /* Exact memo for the COH_COST rate term: lround(mvlambda * bits) with bits a
  * small integer sum, so a per-thread 97-entry table keyed on mvlambda replaces
@@ -8018,65 +8016,6 @@ static void build_lr_subpel_1(pixel *const plane[16], const pixel *ref, int lw, 
  * every probe of the seven-level diamond with SATD against the phase planes
  * cost 9.5G SATD pixels on sunflower_1080p. Priced with the pair-leg search's
  * and the previous-frame search's SAD probes as one change; see blk8_inter. */
-/* The 8x8 block of one on-the-fly phase at integer position (x,y), into a
- * stride-8 scratch block: the same bilinear the plane builder writes. The
- * builder's edge replication never enters -- every caller keeps the vector
- * inside [0, lw-8] x [0, lh-8] in quarter-pel, so a fractional read stops one
- * column and one row short of the last. */
-static inline void lr_qp_block8(pixel *restrict out, const pixel *restrict ref, int rs,
-                                int x, int y, int fx, int fy)
-{
-    /* the row is widened into a small array first: read straight off the
-     * source the compiler kept the eight taps scalar */
-#if Y264_BIT_DEPTH > 8
-    typedef uint32_t qacc_t;
-#else
-    typedef uint16_t qacc_t;                  /* 16 * 255 + 8 fits */
-#endif
-    qacc_t w00 = (qacc_t)((4 - fx) * (4 - fy)), w10 = (qacc_t)(fx * (4 - fy));
-    qacc_t w01 = (qacc_t)((4 - fx) * fy),       w11 = (qacc_t)(fx * fy);
-    const pixel *r0 = ref + y * rs + x;
-    /* a whole-pel axis may end at the plane's edge: don't read past it */
-    int right = fx != 0, below = fy ? rs : 0;
-#if Y264_BIT_DEPTH == 8 && defined(__clang__)
-    /* 8-bit input in explicit 16-bit lanes: the sum is at most 16 * 255 + 8,
- * so the arithmetic is exact, and the plain loop below was widened to 32-bit
- * lanes by the vectoriser (twice the multiplies for the same bytes). */
-    {
-        typedef uint8_t  u8x8  __attribute__((ext_vector_type(8)));
-        typedef uint16_t u16x8 __attribute__((ext_vector_type(8)));
-        u16x8 v00 = (u16x8)w00, v10 = (u16x8)w10, v01 = (u16x8)w01, v11 = (u16x8)w11;
-        for (int r = 0; r < 8; r++, r0 += rs, out += 8) {
-            const pixel *r1 = r0 + below;
-            u8x8 a0, a1, b0, b1;
-            memcpy(&a0, r0, 8); memcpy(&a1, r0 + right, 8);
-            memcpy(&b0, r1, 8); memcpy(&b1, r1 + right, 8);
-            u16x8 t = v00 * __builtin_convertvector(a0, u16x8)
-                    + v10 * __builtin_convertvector(a1, u16x8)
-                    + v01 * __builtin_convertvector(b0, u16x8)
-                    + v11 * __builtin_convertvector(b1, u16x8) + (u16x8)8;
-            u8x8 o = __builtin_convertvector(t >> 4, u8x8);
-            memcpy(out, &o, 8);
-        }
-        return;
-    }
-#endif
-    for (int r = 0; r < 8; r++, r0 += rs, out += 8) {
-        const pixel *r1 = r0 + below;
-        qacc_t a[9], b[9];
-        for (int c = 0; c < 8; c++) { a[c] = r0[c]; b[c] = r1[c]; }
-        a[8] = r0[7 + right]; b[8] = r1[7 + right];
-        /* Truncating the sum to qacc_t BEFORE the shift is what lets the
- * vectoriser keep 8-bit input in 16-bit lanes (the sum is at most
- * 16 * 255 + 8, so the truncation is exact); with the shift applied to the
- * promoted int it widened every product to 32 bits. */
-        for (int c = 0; c < 8; c++) {
-            qacc_t t = (qacc_t)(w00 * a[c] + w10 * a[c + 1]
-                              + w01 * b[c] + w11 * b[c + 1] + 8);
-            out[c] = (pixel)(t >> 4);
-        }
-    }
-}
 /* Out of line so the plane path of the reader below stays small
  * enough to inline into the searches. */
 static __attribute__((noinline)) long blk8_qp_onfly(const pixel *sb, int ss,
@@ -10955,7 +10894,7 @@ static long blk8_sad_fpel(const pixel *sb, int ss, const pixel *ref, int rs,
  * bounds), four at a time through sad_quad. Exactly blk8_sad_fpel per point. */
 static inline __attribute__((always_inline))
 void lr_sad_fpel_n(const pixel *sb, int ss, const pixel *ref, int rs,
-                   int bx, int by, const int (*pt)[2], int n, long *out)
+                   int bx, int by, const int (*pt)[2], int n, int *out)
 {
     ref += (size_t)by * rs + bx;            /* the block's origin, once */
     bx = by = 0;
@@ -10964,32 +10903,27 @@ void lr_sad_fpel_n(const pixel *sb, int ss, const pixel *ref, int rs,
         const pixel *r[4];
         for (int j = 0; j < 4; j++)
             r[j] = ref + (by + (pt[k + j][1] >> 2)) * rs + bx + (pt[k + j][0] >> 2);
-        int sc[4];
-        y264_dsp.sad_quad[Y264_PU_8x8](sb, ss, r[0], r[1], r[2], r[3], rs, sc);
-        for (int j = 0; j < 4; j++) out[k + j] = sc[j];
+        y264_dsp.sad_quad[Y264_PU_8x8](sb, ss, r[0], r[1], r[2], r[3], rs, out + k);
     }
     const pixel *r[3];
     for (int j = 0; k + j < n && j < 3; j++)
         r[j] = ref + (by + (pt[k + j][1] >> 2)) * rs + bx + (pt[k + j][0] >> 2);
-    int sc[3];
     switch (n - k) {                /* the hexagon's 3-point steps land here */
     case 3:
         if (y264_dsp.sad_trio[Y264_PU_8x8]) {
-            y264_dsp.sad_trio[Y264_PU_8x8](sb, ss, r[0], r[1], r[2], rs, sc);
-            out[k] = sc[0]; out[k + 1] = sc[1]; out[k + 2] = sc[2];
+            y264_dsp.sad_trio[Y264_PU_8x8](sb, ss, r[0], r[1], r[2], rs, out + k);
             return;
         }
         break;
     case 2:
         if (y264_dsp.sad_pair[Y264_PU_8x8]) {
-            y264_dsp.sad_pair[Y264_PU_8x8](sb, ss, r[0], r[1], rs, sc);
-            out[k] = sc[0]; out[k + 1] = sc[1];
+            y264_dsp.sad_pair[Y264_PU_8x8](sb, ss, r[0], r[1], rs, out + k);
             return;
         }
         break;
     }
     for (; k < n; k++)
-        out[k] = blk8_sad_fpel(sb, ss, ref, rs, bx, by, pt[k][0], pt[k][1]);
+        out[k] = (int)blk8_sad_fpel(sb, ss, ref, rs, bx, by, pt[k][0], pt[k][1]);
 }
 
 static inline __attribute__((always_inline))
@@ -11050,24 +10984,21 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
             int ty = LRCL(LRFPEL(cand[k][1]), ymin, ymax);
             int dup = 0;
             for (int q = 0; q < npts; q++)
-                if (pts[q][0] == tx && pts[q][1] == ty) { dup = 1; break; }
-            if (dup) continue;
-            if (npts < 10) { pts[npts][0] = tx; pts[npts][1] = ty; npts++; }
+                dup |= !((pts[q][0] ^ tx) | (pts[q][1] ^ ty));
+            pts[npts][0] = tx; pts[npts][1] = ty;
+            npts += !dup;
         }
-        long sv[10];
+        int sv[10], c[10], q;
         if (ctr_in_batch) {
             lr_sad_fpel_n(sb, ss, ref, rs, bx, by, (const int (*)[2])pts, npts, sv);
-            bsatd = sv[0]; best = bsatd + LRCOST(cx, cy);
-            for (int q = 1; q < npts; q++) {
-                long c = sv[q] + LRCOST(pts[q][0], pts[q][1]);
-                if (c < best) { best = c; bsatd = sv[q]; cx = pts[q][0]; cy = pts[q][1]; }
-            }
+            for (q = 0; q < npts; q++) c[q] = sv[q] + LRCOST(pts[q][0], pts[q][1]);
+            q = first_below(c + 1, npts - 1, c[0]);
+            best = c[q]; bsatd = sv[q]; cx = pts[q][0]; cy = pts[q][1];
         } else {
             lr_sad_fpel_n(sb, ss, ref, rs, bx, by, (const int (*)[2])&pts[1], npts - 1, sv);
-            for (int q = 1; q < npts; q++) {
-                long c = sv[q - 1] + LRCOST(pts[q][0], pts[q][1]);
-                if (c < best) { best = c; bsatd = sv[q - 1]; cx = pts[q][0]; cy = pts[q][1]; }
-            }
+            for (q = 1; q < npts; q++) c[q - 1] = sv[q - 1] + LRCOST(pts[q][0], pts[q][1]);
+            q = first_below(c, npts - 1, (int)best);
+            if (q) { best = c[q - 1]; bsatd = sv[q - 1]; cx = pts[q][0]; cy = pts[q][1]; }
         }
     }
     /* hexagon walk: six whole-pel points two pels out, re-centred on the best
@@ -11107,14 +11038,13 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
                 y264_dsp.sad_pair[Y264_PU_8x8](sb, ss, rp[4], rp[5], rs, sc + 4);
             } else
                 y264_dsp.sad_trio[Y264_PU_8x8](sb, ss, rp[0], rp[1], rp[2], rs, sc);
-            for (int q = 0; q < nv; q++) {
-                int k = hv[q];
-                int tx = cx + hexp[k][0], ty = cy + hexp[k][1];
-                long c = sc[q] + LRCOST(tx, ty);
-                if (c < nb) { nb = c; ns = sc[q]; nx = tx; ny = ty; nd = k; }
-            }
-            if (nx == cx && ny == cy) break;
-            cx = nx; cy = ny; best = nb; bsatd = ns; hdir = nd;
+            int c[6], q;
+            for (q = 0; q < nv; q++)
+                c[q] = sc[q] + LRCOST(cx + hexp[hv[q]][0], cy + hexp[hv[q]][1]);
+            q = first_below(c, nv, (int)best);
+            if (!q) break;
+            hdir = hv[q - 1]; best = c[q - 1]; bsatd = sc[q - 1];
+            cx += hexp[hdir][0]; cy += hexp[hdir][1];
             continue;
         }
         int hp[6][2], hk[6], nh = 0;
@@ -11127,7 +11057,7 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
             if (tx < xmin || tx > xmax || ty < ymin || ty > ymax) continue;
             hp[nh][0] = tx; hp[nh][1] = ty; hk[nh] = k; nh++;
         }
-        long hs[6];
+        int hs[6];
         lr_sad_fpel_n(sb, ss, ref, rs, bx, by, (const int (*)[2])hp, nh, hs);
         for (int q = 0; q < nh; q++) {
             int tx = hp[q][0], ty = hp[q][1];
@@ -11149,11 +11079,10 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
           int sc[8];
           y264_dsp.sad_quad[Y264_PU_8x8](sb, ss, c0 - rs - 1, c0 - rs, c0 - rs + 1, c0 - 1, rs, sc);
           y264_dsp.sad_quad[Y264_PU_8x8](sb, ss, c0 + 1, c0 + rs - 1, c0 + rs, c0 + rs + 1, rs, sc + 4);
-          for (int k = 0; k < 8; k++) {
-              int tx = cx + sqp[k][0], ty = cy + sqp[k][1];
-              long c = sc[k] + LRCOST(tx, ty);
-              if (c < nb) { nb = c; ns = sc[k]; nx = tx; ny = ty; }
-          }
+          int c[8], k;
+          for (k = 0; k < 8; k++) c[k] = sc[k] + LRCOST(cx + sqp[k][0], cy + sqp[k][1]);
+          k = first_below(c, 8, (int)best);
+          if (k) { nb = c[k - 1]; ns = sc[k - 1]; nx += sqp[k - 1][0]; ny += sqp[k - 1][1]; }
           nsq = -1;
       }
       for (int k = 0; nsq >= 0 && k < 8; k++) {
@@ -11161,7 +11090,7 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
           if (tx < xmin || tx > xmax || ty < ymin || ty > ymax) continue;
           sp[nsq][0] = tx; sp[nsq][1] = ty; nsq++;
       }
-      long ss8[8];
+      int ss8[8];
       if (nsq < 0) nsq = 0;
       else lr_sad_fpel_n(sb, ss, ref, rs, bx, by, (const int (*)[2])sp, nsq, ss8);
       for (int q = 0; q < nsq; q++) {
@@ -11217,7 +11146,7 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
             /* All four diamond points in bounds and on built planes: one
  * satd_quad call instead of four dispatched singles. The scores are
  * satd8x8's exactly, compared below in the same order. */
-            long sv[4]; int have = 0;
+            int sv[4], c[4], have = 0;
             if (g_lrs_census <= 0 && y264_dsp.satd_quad_8x8) {
                 const pixel *rp[4];
                 for (have = 0; have < 4; have++) {
@@ -11229,15 +11158,18 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
                     rp[have] = base + (by + (ty >> 2)) * rs + bx + (tx >> 2);
                 }
                 if (have == 4) {
-                    int sc[4];
-                    y264_dsp.satd_quad_8x8(sb, ss, rp[0], rp[1], rp[2], rp[3], rs, sc);
-                    for (int k = 0; k < 4; k++) sv[k] = sc[k];
+                    y264_dsp.satd_quad_8x8(sb, ss, rp[0], rp[1], rp[2], rp[3], rs, sv);
+                    int k;
+                    for (k = 0; k < 4; k++) c[k] = sv[k] + LRMVCOST(cx + dia[k][0], cy + dia[k][1]);
+                    k = first_below(c, 4, (int)best);
+                    if (k) { best = c[k - 1]; bsatd = sv[k - 1]; cx += dia[k - 1][0]; cy += dia[k - 1][1]; }
+                    continue;
                 }
             }
             for (int k = 0; k < 4; k++) {
                 int tx = cx + dia[k][0], ty = cy + dia[k][1];
                 if (tx < xmin || tx > xmax || ty < ymin || ty > ymax) continue;
-                long s = have == 4 ? sv[k] : blk8_satd_qp(sb, ss, ref, rs, subpel, bx, by, tx, ty);
+                long s = blk8_satd_qp(sb, ss, ref, rs, subpel, bx, by, tx, ty);
                 long c = s + LRMVCOST(tx, ty);
                 if (c < nb) { nb = c; ns = s; nx = tx; ny = ty; }
             }
