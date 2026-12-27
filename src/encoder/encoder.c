@@ -1278,8 +1278,8 @@ static int idr_forced_at(const yah264_encoder_t *e, int disp)
 /* Refuse the forced B on input frame `disp`; the encode then fails. */
 static void force_b_refuse(yah264_encoder_t *e, int disp, const char *why)
 {
-    if (e->force_fail) return;
-    e->force_fail = disp + 1;
+    if (atomic_load_explicit(&e->force_fail, memory_order_relaxed)) return;
+    atomic_store_explicit(&e->force_fail, disp + 1, memory_order_relaxed);
     fprintf(stderr, "yah264: frame %d cannot be coded as a B frame (%s)\n", disp, why);
 }
 
@@ -17026,7 +17026,9 @@ int yah264_encoder_encode(yah264_encoder_t *e, yah264_nal_t **nal, int *count,
     if (g_tprof_on > 0) { g_enc_calls++; if (!pic) g_enc_null_calls++; }
     double t0 = g_tprof_on > 0 ? tprof_ms() : 0;  /* time inside the call vs the open-to-close wall */
     int bad = !e || !nal || !count ||
-              (pic && (pic->csp != e->param.csp || pic->width != e->width || pic->height != e->height));
+              (pic && (pic->csp != e->param.csp || pic->width != e->width || pic->height != e->height ||
+                       /* a forced type the lookahead could not place: a flush still codes what it holds */
+                       atomic_load_explicit(&e->force_fail, memory_order_relaxed)));
     int r = bad ? -1 : yah264_encoder_encode_inner(e, count, pic);
     if (e && nal) *nal = e->nal;                    /* the list can move as it grows */
     if (g_tprof_on > 0) g_enc_inside_ms += tprof_ms() - t0;
@@ -17047,12 +17049,7 @@ int yah264_encoder_encode(yah264_encoder_t *e, yah264_nal_t **nal, int *count,
 }
 static int yah264_encoder_encode_inner(yah264_encoder_t *e, int *count, const yah264_picture_t *pic)
 {
-    if (e->failed)
-        return -1;
-    /* A forced type the lookahead could not place. It is found one frame at a
- * time, inside the lookahead, which has no return value to fail with; this
- * is the first call after it that has one. */
-    if (e->force_fail || atomic_load_explicit(&e->oom, memory_order_relaxed))
+    if (e->failed || atomic_load_explicit(&e->oom, memory_order_relaxed))
         return -1;
     e->nal_count = 0;
     size_t off = 0;
@@ -17124,7 +17121,8 @@ static int yah264_encoder_encode_inner(yah264_encoder_t *e, int *count, const ya
                         "record\n", e->param.rc.stats);
                 return -1;
             }
-            if (!e->tp_ended) {             /* what a reader checks it was cut at */
+            /* what a reader checks it was cut at; a refused picture has no record */
+            if (!e->tp_ended && !atomic_load_explicit(&e->force_fail, memory_order_relaxed)) {
                 fprintf(e->tp_fp, "#end %ld\n", e->tp_nrec);
                 e->tp_ended = 1;
             }
@@ -17137,6 +17135,8 @@ static int yah264_encoder_encode_inner(yah264_encoder_t *e, int *count, const ya
         }
         if (off == 0)                   /* the stream has ended: what never landed */
             ctl_flush_end(e);
+        if (off == 0 && atomic_load_explicit(&e->force_fail, memory_order_relaxed))
+            return -1;
         *count = e->nal_count;
         return (int)off;
     }

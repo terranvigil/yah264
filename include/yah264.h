@@ -1120,8 +1120,11 @@ YAH264_EXPORT int yah264_encoder_headers(yah264_encoder_t *enc,
  * NAL units first.
  *
  * Returns -1 on failure. A picture of the wrong size or chroma format is
- * refused and the encode can go on. After any other failure the software
- * encoder's stream is incomplete and every later call fails too: close it. */
+ * refused and the encode can go on. After a forced type that can't be placed,
+ * pictures are refused, and a flush returns the frames still held, then fails.
+ * Some of those are lost with rc.lookahead under 2 or badapt 0. After any other
+ * failure the software encoder's stream is incomplete and every later call fails
+ * too: close it. */
 YAH264_EXPORT int yah264_encoder_encode(yah264_encoder_t *enc,
                            yah264_nal_t **nal, int *count,
                            const yah264_picture_t *pic);

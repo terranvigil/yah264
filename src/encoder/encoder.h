@@ -835,7 +835,7 @@ struct yah264_encoder {
     _Atomic int oom;                        /* a frame lost its records: every encode call fails */
     int failed;                             /* an encode call failed: every later one does */
     int short_mem;                          /* an allocation failed: the reason, if a call then fails */
-    int      force_fail;                    /* a forced type the lookahead could not place:
+    _Atomic int force_fail;                 /* a forced type the lookahead could not place:
  * frame number + 1, checked by the next encode call */
     double   crf_max;                       /* param.crf_max, 0 = unset (resolved at open) */
     int      crf_pre_qp;                    /* base QP the rate factor chose, before the VBV raised it */
