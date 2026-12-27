@@ -1490,6 +1490,17 @@ static void sub_mvp(y264_frame_t *f, int bx0, int by0, int w4, int mbx, int mby,
  * (255 at 8-bit, 1023 at 10-bit). Name kept for churn; range is bit-depth aware. */
 static inline int clip8(int v) { return v < 0 ? 0 : (v > PIXEL_MAX ? PIXEL_MAX : v); }
 
+/* a DC-only block. The local row makes each row one 4-sample store */
+static inline void add_dc_4x4(pixel *rec, int rs, const pixel *pred, int ps, int dc)
+{
+    for (int y = 0; y < 4; y++) {
+        pixel t[4];
+        for (int x = 0; x < 4; x++)
+            t[x] = (pixel)clip8(pred[y * ps + x] + dc);
+        memcpy(rec + y * rs, t, 4 * sizeof(pixel));
+    }
+}
+
 /* Implicit weighted-biprediction weights (8.4.2.3.2), derived from POC distances
  * of the used list-0 reference `l0ref` and list-1 reference 0. w0 + w1 == 64;
  * falls back to (32,32) (= the plain (a+b+1)/2 average) when the geometry is
@@ -2873,12 +2884,8 @@ static int encode_luma16(y264_frame_t *f, int mbx, int mby,
         for (int bx = 0; bx < 4; bx++) {
             int b = by * 4 + bx;
             if (!loc16[by][bx]) {
-                int flat = (rdc[b] + 32) >> 6;
-                for (int y = 0; y < 4; y++)
-                    for (int x = 0; x < 4; x++) {
-                        int v = best_pred[(by*4+y)*16 + bx*4+x] + flat;
-                        rec[(by*4+y)*stride_r + bx*4+x] = (pixel)clip8(v);
-                    }
+                add_dc_4x4(rec + by * 4 * stride_r + bx * 4, stride_r,
+                           best_pred + by * 4 * 16 + bx * 4, 16, (rdc[b] + 32) >> 6);
                 continue;
             }
             dctcoef coef[16];
@@ -3439,12 +3446,8 @@ static void encode_chroma(y264_frame_t *f, int mbx, int mby,
         for (int blk = 0; blk < nblk; blk++) {
             int bx = blk % cbw, by = blk / cbw;
             if (!loc[by][bx]) {
-                int flat = (rdc[by * cbw + bx] + 32) >> 6;
-                for (int y = 0; y < 4; y++)
-                    for (int x = 0; x < 4; x++) {
-                        int v = best_pred[c][(by*4+y)*cw + bx*4+x] + flat;
-                        rec[(by*4+y)*rs + bx*4+x] = (pixel)clip8(v);
-                    }
+                add_dc_4x4(rec + by * 4 * rs + bx * 4, rs, best_pred[c] + by * 4 * cw + bx * 4, cw,
+                           (rdc[by * cbw + bx] + 32) >> 6);
                 continue;
             }
             dctcoef coef[16];
@@ -4356,23 +4359,6 @@ static void write_intra_syntax(y264_bs_t *bs, y264_frame_t *f, int mbx, int mby,
     emit_intra_syntax(bs, f, mbx, mby, mbt_off, o);
 }
 
-/* Chroma residual coding for an inter macroblock: motion-compensated
- * prediction is supplied in pred[2][64]; quantisation uses the inter bias. */
-/* rec = Clip1(pred + dc) over a 4x4 block: the DC-only chroma reconstruction,
- * and at these rates it is the COMMON case -- no AC coefficient survives the
- * quantiser, so the whole block is its prediction plus a constant. Written a
- * row at a time through a local so the four samples are one fixed-length
- * store instead of four strided ones. */
-static inline void add_dc_4x4(pixel *rec, int rs, const pixel *pred, int ps, int dc)
-{
-    for (int y = 0; y < 4; y++) {
-        pixel t[4];
-        for (int x = 0; x < 4; x++)
-            t[x] = (pixel)clip8(pred[y * ps + x] + dc);
-        memcpy(rec + y * rs, t, 4 * sizeof(pixel));
-    }
-}
-
 static int dc_nb(y264_frame_t *f, int mbx, int mby, int bit, int intra);
 
 /* Inter 4:2:0 chroma DC levels at commit (Y264_CDC_RD, default 1): chosen by
@@ -4451,6 +4437,8 @@ static int chroma_dc420_rd(const y264_frame_t *f, int c, const dctcoef dc[4],
 }
 #define BSS_QPS 80              /* the zero screen's tables (bss_*) */
 static int chroma420_zero(const uint32_t ec[4], const int32_t sb[4], int cqp, int plain);
+/* Chroma residual coding for an inter macroblock: motion-compensated
+ * prediction is supplied in pred; quantisation uses the inter bias. */
 static void encode_chroma_inter(y264_frame_t *f, int mbx, int mby,
                                 pixel pred[2][256], struct chroma_result *cr)
 {
