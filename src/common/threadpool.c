@@ -264,12 +264,11 @@ static _Atomic long     st_bg_syncs;
 /* Per-submitting-thread scratch lanes (see ntp_pool_slot). One lane per thread
  * that carves per-frame scratch, and lanes are claimed for the pool's lifetime.
  * The count is three fixed threads (encoder main, lookahead, fpipe bg) plus ONE
- * PER BURST SLOT (runner) plus THREE PER CHAIN (driver, bemit, and BDEPTH's
- * brunner) -- the last group is what the per-chain decomposition multiplies:
+ * PER BURST SLOT (runner) plus, PER CHAIN, the driver, bemit and one per B
+ * frame -- the last group is what the per-chain decomposition multiplies:
  *
- * K=3, BDEPTH off 3 + 3 + 6 = 12
- * K=3, BDEPTH on 3 + 3 + 9 = 15
- * K=4, BDEPTH on 3 + 4 + 12 = 19
+ * 3 B frames, 3 bursts: 3 + 3 + 15 = 21
+ * 7 B frames, 2 bursts: 3 + 2 + 18 = 23
  *
  * That ceiling is not what a run claims in practice: a thread takes a lane only
  * when it actually carves scratch, and while the chains are serialized only
@@ -279,8 +278,7 @@ static _Atomic long     st_bg_syncs;
  *
  * Running out returns NULL and drops a caller onto its serial path SILENTLY --
  * a scheduling cliff, not a wrong bitstream -- so this leads the decomposition
- * rather than following it, and it covers the K=4 rebuild the ring is re-gated
- * at, not just the shipped K. A lane is an owner id plus eight grow-only
+ * rather than following it. A lane is an owner id plus eight grow-only
  * pointers; the headroom costs nothing worth counting. */
 #define NTP_LANES 32
 

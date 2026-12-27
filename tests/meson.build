@@ -122,6 +122,9 @@ if rc_python.found()
     args : [files('gop_drop_check.py'), yah264_cli_exe,
             meson.project_source_root() / 'tests' / 'corpus'],
     timeout : 300)
+  test('flash', rc_python,
+    args : [files('flash_check.py'), yah264_cli_exe],
+    timeout : 120)
 endif
 
 # narrow and short pictures (one or two macroblocks wide, one row tall): the
