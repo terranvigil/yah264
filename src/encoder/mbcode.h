@@ -10,6 +10,7 @@
 #include "../common/bitstream.h"
 #include "cabac.h"
 #include "../dsp/transform.h"
+#include <pthread.h>
 #include <stdint.h>
 
 /* The picture-size class every size-gated default keys on, by the LONG side of
@@ -66,6 +67,19 @@ static inline int y264_colpoc_dist(int poc, int colpoc)
 {
     int half = (Y264_COLPOC_MASK + 1) / 2;
     return ((poc - colpoc + half) & Y264_COLPOC_MASK) - half;
+}
+
+/* var16x16's two sums per macroblock of lookahead push `key`'s luma */
+typedef struct { pthread_mutex_t mx; long key; uint32_t *v; } y264_mbsums_t;
+
+/* the sums of push `key`, or NULL; a hit keeps the slot locked for the caller to unlock */
+static inline const uint32_t *y264_mbsums_hold(y264_mbsums_t *s, long key)
+{
+    if (!s) return NULL;
+    pthread_mutex_lock(&s->mx);
+    if (s->v && s->key == key) return s->v;
+    pthread_mutex_unlock(&s->mx);
+    return NULL;
 }
 
 /* Row-band summary of the lookahead fields, built once per frame in
@@ -316,6 +330,8 @@ typedef struct {
      * plane is still this frame's (another prep may have run since) */
     const uint32_t *mbvar;
     const pixel *const *mbvar_src;
+    y264_mbsums_t *sums;        /* the slot that may hold this picture's sums, as push sums_key (NULL = none) */
+    long sums_key;
     int8_t *mbtree_off;         /* per-MB luma QP offset from mb-tree (NULL = none) */
     /* Per-MB lookahead (lowres, vs this frame's ref0/anchor) MV, quarter-pel, as
  * an integer-search seed. NULL when no lookahead ran. Indexed mby*wmb+mbx.

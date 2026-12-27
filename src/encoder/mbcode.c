@@ -972,6 +972,8 @@ static void aq_mb_stats(const y264_frame_t *f, float *means, float *vars,
                         double *dmeans, double *dvars)
 {
     const uint32_t *mbv = f->mbvar && *f->mbvar_src == f->src[0] ? f->mbvar : NULL;
+    const uint32_t *held = mbv ? NULL : y264_mbsums_hold(f->sums, f->sums_key);
+    if (held) mbv = held;
     int ss = f->src_stride[0];
     for (int mby = 0; mby < f->hmb; mby++)
         for (int mbx = 0; mbx < f->wmb; mbx++) {
@@ -990,6 +992,7 @@ static void aq_mb_stats(const y264_frame_t *f, float *means, float *vars,
             vars[i] = (float)var;
             dmeans[i] = mean; dvars[i] = var;
         }
+    if (held) pthread_mutex_unlock(&f->sums->mx);
 }
 
 /* Variance adaptive quantization: lower QP on flat macroblocks (where blocking

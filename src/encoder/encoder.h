@@ -661,6 +661,8 @@ struct yah264_encoder {
     struct invq_slot { long key; double *invq; float *aqoff; double *psw; int psw_ok;
                       pthread_mutex_t mx; } invq_cache[64];
     int invq_cache_init;
+    y264_mbsums_t *mbsums;      /* by lookahead push index */
+    int mbsums_n;
     float   *mbt_aqoff[64];
 
     /* Lookahead window: input is delayed la_depth frames so mb-tree can
@@ -1529,5 +1531,10 @@ struct yah264_encoder {
  * control.h */
     struct y264_ctl   *ctl;
 };
+
+static inline y264_mbsums_t *mbsums_at(yah264_encoder_t *e, long push)
+{
+    return push > 0 && e->mbsums_n ? &e->mbsums[push % e->mbsums_n] : NULL;
+}
 
 #endif /* YAH264_ENCODER_INT_H */

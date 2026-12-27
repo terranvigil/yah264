@@ -782,7 +782,7 @@ void rc_knobs_resolve(yah264_encoder_t *e)
  * 2160p and BBB 2160p windows neutral at matched size. w 0.5 overshoots
  * (multi-shot +1.15 / -1.85 / +1.73%). */
 #define AQ_DC_RQW 0.25
-static double crf_frame_dc(const yah264_encoder_t *e, pixel *const src[3])
+static double crf_frame_dc(yah264_encoder_t *e, pixel *const src[3])
 {
     if (!e->aq_abs || !src || !src[0]) return 0.0;
     int wmb = e->width_in_mbs, hmb = e->height_in_mbs, n = wmb * hmb;
@@ -803,11 +803,15 @@ static double crf_frame_dc(const yah264_encoder_t *e, pixel *const src[3])
  * cap already bounds the black-frame overshoot the low floor was for */
     double dfl = e->aq_rabr ? e->aq_dcfloor : y264_aq_afloor();
     double sum = 0, sum2 = 0;
+    long key = (long)e->cur_disp + 1;
+    y264_mbsums_t *ms = mbsums_at(e, key);
+    const uint32_t *held = y264_mbsums_hold(ms, key);
     for (int mby = 0; mby < hmb; mby++)
         for (int mbx = 0; mbx < wmb; mbx++) {
             const pixel *s = src[0] + (mby * 16) * stride + mbx * 16;
             uint32_t v2[2];
-            y264_dsp.var16x16(s, stride, v2);
+            if (held) memcpy(v2, held + 2 * (mby * wmb + mbx), sizeof v2);
+            else      y264_dsp.var16x16(s, stride, v2);
             double mean = v2[0] / 256.0, var = v2[1] / 256.0 - mean * mean;
             if (var < 0) var = 0;
             double l = y264_aq_l(var, dfl);
@@ -815,6 +819,7 @@ static double crf_frame_dc(const yah264_encoder_t *e, pixel *const src[3])
             double lg = y264_aq_l(var, y264_aq_afloor());
             sum += lg; sum2 += lg * lg;
         }
+    if (held) pthread_mutex_unlock(&ms->mx);
     double fmean = sum / n, fsd2 = sum2 / n - fmean * fmean;
     double astr = (double)e->aq_strength * y264_aq_gain(fmean, fsd2 > 0 ? sqrt(fsd2) : 0, 0, e->aq_rabr);
     double rqw = AQ_DC_RQW, num = 0, den = 0, lsum = 0;

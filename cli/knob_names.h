@@ -74,6 +74,7 @@ static const char *const y264_knob_names[] = {
     "Y264_LRSUB_CENSUS",
     "Y264_LRSUB_PROBE",
     "Y264_MAX_INPUT_MB",
+    "Y264_MBSUMS",
     "Y264_MBTREE_OFF",
     "Y264_MBTREE_STRENGTH",
     "Y264_MBT_BLEG_REUSE",
