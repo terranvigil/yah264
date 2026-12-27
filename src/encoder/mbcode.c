@@ -11692,15 +11692,10 @@ static int chroma420_zero(const uint32_t ec[4], const int32_t sb[4], int cqp, in
      * weight (a level cap never makes a zero nonzero) */
     int32_t a0 = sb[0] + sb[1], a1 = sb[2] + sb[3];
     int32_t d0 = sb[0] - sb[1], d1 = sb[2] - sb[3];
-    int32_t h[4] = { a0 + a1, d0 + d1, a0 - a1, d0 - d1 };
-    int qb = 15 + cqp / 6, ok = 1;
+    int32_t ha = abs(a0) + abs(a1), hd = abs(d0) + abs(d1);     /* max |a0 +- a1|, |d0 +- d1| */
+    int qb = 15 + cqp / 6;
     int64_t mfc = y264_mf4_row(cqp)[0], f2 = 2 * ((1 << qb) / 6);
-    int64_t lim = (int64_t)1 << (qb + 1);
-    for (int i = 0; i < 4; i++) {
-        int64_t ah = h[i] < 0 ? -h[i] : h[i];
-        ok &= ah * mfc + f2 < lim;
-    }
-    return ok;
+    return (ha > hd ? ha : hd) * mfc + f2 < (int64_t)1 << (qb + 1);
 }
 
 /* The screen's verdict on a candidate: luma 4x4 blocks (bit by4*4+bx4) and
@@ -12093,7 +12088,8 @@ static int probe_pskip(y264_frame_t *f, int mbx, int mby, int smvx, int smvy,
 static inline void est_ctx_snap(uint8_t *dst, const uint8_t *src, int cf_idc)
 {
     if (cf_idc == 3) memcpy(dst, src, Y264_CABAC_CTX);
-    else             memcpy(dst, src, Y264_CABAC_CTX_BASE);
+    else             /* one large copy is a slow `rep movs` from gcc */
+        for (int i = 0; i < Y264_CABAC_CTX_BASE; i += 64) memcpy(dst + i, src + i, 64);
 }
 
 /* The snapshot half of a P-inter est trial (ctx copy + every grid the walk
