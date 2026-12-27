@@ -21,7 +21,7 @@ against x264. This doc covers how the tiers are built and tested.
 | SVE | aarch64 Linux | some pixel metrics and the forward quant, listed below | the CPU reports SVE at 256 bits or wider, as Graviton3 does |
 | SSE4.2 | x86-64 | every kernel family | the x86 floor |
 | AVX2 with FMA3 and BMI2 | x86-64 | every kernel family | the main x86 tier |
-| AVX-512 F, BW and VL | x86-64 | pixel metrics and the 8x8 scan | the CPU reports all three |
+| AVX-512 F, BW and VL | x86-64 | pixel metrics and the 8x8 scan, forward transform and quant | the CPU reports all three |
 
 These tiers work on 8-bit lanes. The 10-bit library has its own NEON, SSE4.2
 and AVX2 tiers on 16-bit lanes, covered in [The 10-bit
@@ -53,7 +53,8 @@ The partial tiers have these kernels:
 | SA8D | 16x16 | 16x16 |
 | texture/AC | 16x16 | 16x16 |
 | SATD x4 | 8x8 | |
-| forward quant | yes | |
+| forward quant | yes | 8x8 |
+| four 8x8 forward transforms | | yes |
 | zigzag abs scan | | 8x8 |
 
 On every x86 tier the 8-bit Hadamard runs its first horizontal stage on bytes
@@ -276,7 +277,7 @@ manual.
 | Intrinsics, no assembly | Reviewable as C. One source compiles for SSE4.2 and AVX2 with different flags. Hand assembly may still win on a few kernels once timings point at them. |
 | SSE4.2 as the x86 floor, AVX2 as the main tier | AVX2 pays only where the data is at least 16 lanes wide. Short rows leave half the register idle, so those kernels match SSE4.2. |
 | AVX-512 built by default | On one binary with identical output, with the tier capped at run time, it takes 0.966x AVX2's one-thread CPU time on an AMD EPYC 9R14 and 0.964x on an Intel Xeon 8488C, measured while the tier still had its own SAD batches. The 4% to 9% under What didn't work compares a separate build by wall time. |
-| AVX-512 limited to pixel metrics and the 8x8 scan | The pixel kernels win on both vendors. MC has no AVX-512 kernel yet. |
+| AVX-512 limited to pixel metrics and the 8x8 scan, forward transform and quant | The pixel kernels win on both vendors. The 8x8 forward transform and quant take 0.1% to 0.8% off the CPU time on a Xeon 8488C and make no measurable difference on an EPYC 9R14. |
 | SVE only at 256 bits or wider | At 128 bits it did no better than NEON. On Graviton3 it takes 0.976x NEON's CPU time on one binary. |
 | Unaligned loads everywhere | A frame plane starts at a border offset inside its buffer. Nothing promises alignment. |
 | On Linux, large planes, macroblock records, the CLI's input frames, the lookahead ring and quarter-pel sets use mappings that ask for huge pages | About 30% to 60% fewer page faults and a third or less of the L2 dTLB misses on EPYC 9R14, with the same output. At medium on 16 vCPUs, two 4K clips take 6% to 11% less wall time on EPYC 9R14 and Xeon 8488C with AVX-512 and on Graviton4, with the CLI also reusing its input frames. Peak memory in those runs ranges from 43% lower to 10% higher. With only SSE4.2 on EPYC 9R14, the input frames, lookahead ring and quarter-pel sets alone raise it on one of the clips, by 7% to 26% over three runs. With 2 and 8 threads on EPYC 9R14 and Graviton4, a 1080p60 superfast encode of a four-clip mosaic takes about 5% less CPU and wall time, and a game clip at veryfast about 3% less. Peak memory drops 11% to 35% when the CLI opens an encoder per GOP, because closed encoders give their memory back. The kernel's transparent huge pages must be set to `madvise` or `always` for the speed. |
