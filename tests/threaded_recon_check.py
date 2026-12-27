@@ -13,7 +13,8 @@ one reference (veryfast) and three (medium). Two more pans read farther below
 their own row than the threads' usual limit: P rows when the pan goes up, B rows
 when it goes down. A P row that reads too early fails only some runs, so the pan
 up is coded 8 times, with a key every 30 frames: the P frames just before one have
-no limit. Skips (exit 77) without ffmpeg.
+no limit. The last pan up has 16 references under a tight VBV, so each P evicts a
+picture it still reads. Skips (exit 77) without ffmpeg.
 """
 import itertools, os, random, shlex, shutil, subprocess, sys, tempfile
 
@@ -52,15 +53,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="yah264-trecon-") as d:
         src, out, rec = (os.path.join(d, n) for n in ("s.y4m", "o.264", "r.yuv"))
         rates = ("bitrate", "", ""), ("bitrate, VBV", "", "2000:4000"), ("CRF", "26", ""), ("capped CRF", "26", "2000:4000")
-        for way, step, rows, presets, threads, runs in (("down", 18, rates, ("veryfast", "medium"), "248", 1),
-                                                        ("down", 34, rates[2:3], ("superfast", "veryfast"), "48", 1),
-                                                        ("up", 18, rates[2:3], ("superfast", "veryfast"), "48", 8)):
+        full = ("bitrate, VBV, 16 references", "", "900:900"),
+        for way, step, rows, presets, threads, runs, key, ref in (
+                ("down", 18, rates, ("veryfast", "medium"), "248", 1, "", ""),
+                ("down", 34, rates[2:3], ("superfast", "veryfast"), "48", 1, "", ""),
+                ("up", 18, rates[2:3], ("superfast", "veryfast"), "48", 8, "30", ""),
+                ("up", 18, full, ("medium",), "248", 2, "", "16")):
             clip(src, step, way == "up")
             for (name, crf, vbv), preset, t in itertools.product(rows, presets, threads):
                 bad_runs = 0
                 for _ in range(runs):
                     env = {**os.environ, "RECONCMP_PRESET": preset, "RECONCMP_CRF": crf, "RECONCMP_VBV": vbv,
-                           "RECONCMP_KEYINT": "30" if way == "up" else ""}
+                           "RECONCMP_KEYINT": key, "RECONCMP_REF": ref}
                     subprocess.run(WRAP + [sys.argv[1], src, out, rec, str(N), t, "700"],
                                    check=True, env=env, stderr=subprocess.DEVNULL)
                     dec = subprocess.run([ff, "-v", "error", "-i", out, "-f", "rawvideo", "-pix_fmt",
