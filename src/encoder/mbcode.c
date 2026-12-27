@@ -1146,6 +1146,49 @@ static void mb_qp_pre(y264_frame_t *f, int mbx, int mby)
     f->cur_chroma_qp_scaled = f->cur_chroma_qp + Y264_QP_BD_OFFSET;
     f->qpd_coded = 0;
 }
+
+/* gcc drops calls to a function that only prefetches, so these are always inline */
+#define PF_INLINE __attribute__((always_inline)) static inline
+PF_INLINE void prefetch_rows(const pixel *p, ptrdiff_t stride, int h)
+{
+    for (int y = 0; y < h; y++) __builtin_prefetch(p + y * stride, 0, 2);
+}
+
+PF_INLINE void prefetch_chroma(const y264_frame_t *f, const pixel *const pl[3], const int stride[3], int x, int y)
+{
+    for (int c = 1; c < 3 && f->cf_idc == 1; c++)
+        prefetch_rows(pl[c] + (ptrdiff_t)(y >> 1) * stride[c] + (x >> 1), stride[c], 8);
+}
+
+PF_INLINE void prefetch_ref(const y264_frame_t *f, const pixel *const ref[3], const int stride[3],
+                            int mvx, int mvy, int x, int y)
+{
+    x += mvx >> 2; y += mvy >> 2;
+    ptrdiff_t d = (ptrdiff_t)y * stride[0] + x;
+    prefetch_rows(ref[0] + d, stride[0], 16);
+    prefetch_chroma(f, ref, stride, x, y);
+    const y264_hpel_ref_t *hp = f->hpel_ctx;
+    for (int i = 0; i < f->hpel_n; i++)
+        if (hp[i].ref == ref[0]) {
+            prefetch_rows(hp[i].h + d, stride[0], 16);
+            prefetch_rows(hp[i].v + d, stride[0], 16);
+            break;
+        }
+}
+
+/* one line of each source and reference row four macroblocks ahead, along the left neighbour's motion */
+PF_INLINE void mb_prefetch(const y264_frame_t *f, int mbx, int mby)
+{
+    if (mbx & 3) return;
+    int x = mbx * 16 + 64, y = mby * 16, k = mby * 4 * f->mv_stride + mbx * 4 - 1;
+    prefetch_rows(f->src[0] + (ptrdiff_t)y * f->src_stride[0] + x, f->src_stride[0], 16);
+    prefetch_chroma(f, f->src, f->src_stride, x, y);
+    int in0 = mbx && f->refidx[k] >= 0, in1 = mbx && f->slice_type == 2 && f->refidx1[k] >= 0;
+    prefetch_ref(f, f->refs[in0 ? f->refidx[k] : 0], f->ref_stride, in0 ? f->mvx[k] : 0, in0 ? f->mvy[k] : 0, x, y);
+    if (f->slice_type == 2)
+        prefetch_ref(f, f->ref1, f->ref1_stride, in1 ? f->mvx1[k] : 0, in1 ? f->mvy1[k] : 0, x, y);
+}
+
 static void mb_qp_post(y264_frame_t *f, int mbx, int mby)
 {
     (void)mbx; (void)mby;
@@ -8888,6 +8931,7 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
     int ss = f->src_stride[0];
     int refs0 = f->ref_stride[0], refs1 = f->ref1_stride[0];
     int pw = f->padded_w, ph = f->padded_h;
+    mb_prefetch(f, mbx, mby);
     mb_qp_pre(f, mbx, mby);
     int lq = mb_lambda_qp(f, mbx, mby);
     if (lq != MB_LQ_NONE) { mlam = lambda_me(lq); lam = lambda_mode16(lq); }
@@ -12593,6 +12637,7 @@ static void analyze_p_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
                      pp_stage = (n); } while (0)
     NLED_SITE(Y264_LED_SITE_PME); NLED(mb_p, 1);
     int rs = f->rec_stride[0], refs = f->ref_stride[0];
+    mb_prefetch(f, mbx, mby);
     mb_qp_pre(f, mbx, mby);
     int lq = mb_lambda_qp(f, mbx, mby);
     if (lq != MB_LQ_NONE) { mlam = lambda_me(lq); lam = lambda_mode16(lq); }
