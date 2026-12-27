@@ -96,13 +96,14 @@ the ABI version, currently 6.
 
 ```
 FFB=$(cd .. && pwd)/build/ffboard
-meson setup build -Dbuildtype=release -Dprefix="$FFB/y264inst"
+meson setup build -Dbuildtype=release -Dprefix="$FFB/y264inst" -Dlibdir=lib
 ninja -C build install
 
 git clone -b yah264 git@github.com:terranvigil/FFmpeg.git "$FFB/ffmpeg-yah264"
 cd "$FFB/ffmpeg-yah264"
 PKG_CONFIG_PATH="$FFB/y264inst/lib/pkgconfig" \
-  ./configure --enable-gpl --enable-libyah264
+  ./configure --enable-gpl --enable-libyah264 \
+  --extra-ldflags="-Wl,-rpath,$FFB/y264inst/lib"
 rm -f libavcodec/libyah264.o libavcodec/libyah264.d ffmpeg ffmpeg_g
 make -j6
 git -C /path/to/yah264 hash-object include/yah264.h > yah264-header.sha
@@ -116,6 +117,42 @@ also configure `--enable-libx264` against the reference builds
 **Rebuild the fork whenever `include/yah264.h` changes**, and rewrite
 `yah264-header.sha`. The wrapper reads the parameter struct by offset. A
 moved field means wrong settings.
+
+### A faster build on Linux
+
+Ubuntu's gcc builds position-independent executables with stack protection
+and control-flow checks by default, and ffmpeg's decode and filter code pays
+for them. clang without PIE, with yah264 built from a profile and with LTO,
+gives a faster build. Two clips like your own are enough for the profile. Run
+this from the yah264 checkout, with the fork cloned as above:
+
+```
+FFB=$(cd .. && pwd)/build/ffboard
+export CC=clang CC_LD=lld AR=llvm-ar
+meson setup pgo --buildtype=release --prefix="$FFB/y264inst" -Dlibdir=lib \
+  -Db_pgo=generate -Db_lto=true
+ninja -C pgo cli/y264
+for clip in a.y4m b.y4m; do for t in 1 4; do for p in superfast veryfast; do
+  LLVM_PROFILE_FILE=pgo/p-%p.profraw pgo/cli/y264 --input-y4m $clip \
+    --preset $p --crf 22 --bframes 3 --vbv-maxrate 8000 --vbv-bufsize 16000 \
+    --threads $t -o pgo/out.264
+done; done; done
+llvm-profdata merge -o pgo/default.profdata pgo/p-*.profraw
+meson configure pgo -Db_pgo=use
+ninja -C pgo install
+
+cd "$FFB/ffmpeg-yah264"
+PKG_CONFIG_PATH="$FFB/y264inst/lib/pkgconfig" ./configure --cc=clang \
+  --enable-gpl --enable-libyah264 --extra-cflags=-fno-pie \
+  --extra-ldflags="-no-pie -Wl,-rpath,$FFB/y264inst/lib"
+make -j$(nproc)
+```
+
+The video is byte-identical to a gcc build's at one thread.
+
+This build has none of those three protections, and ffmpeg's decoders parse
+whatever file they're given. If you decode files you don't trust, such as
+uploads, build with the protections on or run ffmpeg in a sandbox.
 
 ## What we chose and why
 
