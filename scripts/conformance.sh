@@ -917,6 +917,17 @@ check_fnwrap_paff() {   # check_fnwrap_paff <src>
     echo "SUMMARY $RM_T $RM_F"
 }
 
+# Picture positions past 16 bits: 17,500 frames with no IDR after the first.
+check_longgop() {   # check_longgop <name> <src> <opts>
+    local name="$1" src="$2" opts="$3" p="$work/$1"
+    # shellcheck disable=SC2086
+    "$enc" --input-y4m "$src" --no-scenecut --crf 38 --threads 1 $opts \
+        -o "$p.264" --dump-recon "$p.rec.y4m" 2>/dev/null || true
+    recon_match "$name" "$p.rec.y4m" "$p.264" "$p"
+    [ "$RM_F" -eq 0 ] && echo "  ok   recon-match over 17,500 frames after one IDR ($opts)"
+    echo "SUMMARY $RM_T $RM_F"
+}
+
 # --pass 3 reads the stats AND writes them back, so the gate is two things at
 # once: the pass-3 stream must recon-match, and the file it leaves behind must
 # still feed a pass 2. Both halves run serially, because --dump-recon does.
@@ -1496,6 +1507,7 @@ if ! "$enc" --input-y4m "$fixdir/syn_16x16.y4m" --threads 1 -o "$work/preflight.
 fi
 genlavfi syn_motion "testsrc2=size=320x240:rate=30" 12
 genlavfi syn_long   "testsrc2=size=64x48:rate=25" 560
+genlavfi syn_hours  "testsrc2=size=48x48:rate=25" 17500
 # geq's random() state is per slice job, and a lavfi input graph slices by core
 # count, so the filter runs in the output graph on one thread
 genlavfi syn_noise  "nullsrc=size=192x160:rate=25" 3 \
@@ -1720,6 +1732,9 @@ add "synthetic clips" check_clip syn_motion "$S/syn_motion.y4m"
 add "synthetic clips" check_clip syn_noise  "$S/syn_noise.y4m"
 add "frame_num wrap (b-pyramid, 560 frames)" check_fnwrap "$S/syn_long.y4m"
 add "frame_num wrap (b-pyramid, 560 frames)" check_fnwrap_paff "$S/syn_long.y4m"
+
+add "long streams after one IDR" check_longgop long_closed "$S/syn_hours.y4m" "--keyint 20000 --direct temporal"
+add "long streams after one IDR" check_longgop long_open   "$S/syn_hours.y4m" "--open-gop --keyint 24 --direct temporal"
 
 add "multiple references (CAVLC IPPP)" check_clip mref3_motion    "$S/syn_motion.y4m"  "--ref 3"
 add "multiple references (CAVLC IPPP)" check_clip mref5_motion    "$S/syn_motion.y4m"  "--ref 5"

@@ -45,11 +45,28 @@ static inline int y264_size_class(int w, int h)
 
 /* Per-frame coding context. The encoder fills this, then calls y264_frame_encode
  * which writes the slice data and leaves the reconstructed frame in rec[]. */
-/* colpoc flag: the colocated block predicted from list 1 only, so the stored
- * POC is its list-1 reference. Readers mask with Y264_COLPOC_MASK; POCs stay
- * under 16384 (keyint-bounded). */
+/* colpoc: the low 14 bits of the colocated block's reference POC, -1 for none.
+ * A reference is always near, so 14 bits name it in a stream of any length.
+ * The flag marks a block that predicted from list 1 only. */
 #define Y264_COLPOC_L1   0x4000
 #define Y264_COLPOC_MASK 0x3fff
+
+static inline int16_t y264_colpoc(int poc, int flag)
+{
+    return (int16_t)(poc < 0 ? -1 : (poc & Y264_COLPOC_MASK) | flag);
+}
+
+static inline int y264_colpoc_is(int colpoc, int poc)
+{
+    return ((colpoc ^ poc) & Y264_COLPOC_MASK) == 0;
+}
+
+/* signed distance from the stored POC to `poc` */
+static inline int y264_colpoc_dist(int poc, int colpoc)
+{
+    int half = (Y264_COLPOC_MASK + 1) / 2;
+    return ((poc - colpoc + half) & Y264_COLPOC_MASK) - half;
+}
 
 /* Row-band summary of the lookahead fields, built once per frame in
  * y264_frame_analyze and read-only for the whole macroblock loop.

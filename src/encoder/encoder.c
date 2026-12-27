@@ -2724,10 +2724,9 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
         for (size_t i = fld_mv0; i < fld_mv0 + fld_mvn && temporal_legal; i++) {
             int cp = fw->colpoc[i];     /* the slice's own col field (fw_default: e->) */
             if (cp < 0) continue;
-            cp &= Y264_COLPOC_MASK;
             int found = 0;
             for (int k = 0; k < active_ref; k++)
-                if (l0poc[k] == cp) { found = 1; break; }
+                if (y264_colpoc_is(cp, l0poc[k])) { found = 1; break; }
             if (!found) temporal_legal = 0;
         }
         if (e->param.direct == YAH264_DIRECT_TEMPORAL) direct_temporal = temporal_legal;
@@ -2748,7 +2747,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
             if (j < 64) {
                 cnt[j]++;
                 for (int k = 0; k < active_ref; k++)
-                    if (l0poc[k] == cp) { ok[j] = 1; break; }
+                    if (y264_colpoc_is(cp, l0poc[k])) { ok[j] = 1; break; }
             }
         }
         fprintf(stderr, "dwhy: poc=%d l1poc0=%d col_l0poc0=%d legal=%d intra=%ld list0=[",
@@ -13301,8 +13300,8 @@ static void dpb_store(yah264_encoder_t *e, int poc, size_t mvcount)
         int16_t c0[128];
         int l0n = e->cur_l0n;
         for (int r = 0; r < 128; r++)
-            c0[r] = (int16_t)(r < l0n ? e->cur_l0poc[r] : -1);
-        int16_t c1 = (int16_t)(e->cur_l1poc0 >= 0 ? (e->cur_l1poc0 | Y264_COLPOC_L1) : -1);
+            c0[r] = y264_colpoc(r < l0n ? e->cur_l0poc[r] : -1, 0);
+        int16_t c1 = y264_colpoc(e->cur_l1poc0, Y264_COLPOC_L1);
         const int8_t *r0 = e->refidx, *r1 = e->refidx1;
         for (size_t i = 0; i < mvcount; i++) {
             if (r0[i] >= 0) {
@@ -13325,10 +13324,10 @@ static void dpb_store(yah264_encoder_t *e, int poc, size_t mvcount)
         int l1poc0 = e->fields ? e->fld_l1poc0[fp] : e->cur_l1poc0;
         if (e->refidx[i] >= 0) {
             d->mvx[i] = e->mvx[i]; d->mvy[i] = e->mvy[i]; d->refidx[i] = e->refidx[i];
-            d->colpoc[i] = (int16_t)(e->refidx[i] < l0n ? l0poc[e->refidx[i]] : -1);
+            d->colpoc[i] = y264_colpoc(e->refidx[i] < l0n ? l0poc[e->refidx[i]] : -1, 0);
         } else if (e->refidx1[i] >= 0) {
             d->mvx[i] = e->mvx1[i]; d->mvy[i] = e->mvy1[i]; d->refidx[i] = e->refidx1[i];
-            d->colpoc[i] = (int16_t)(l1poc0 >= 0 ? (l1poc0 | Y264_COLPOC_L1) : -1);
+            d->colpoc[i] = y264_colpoc(l1poc0, Y264_COLPOC_L1);
         } else {
             /* Intra colocated block: no motion. Write MV 0 (8.4.1.2.1 treats an
  * intra colocated block as refIdx 0 / zero MV) rather than leaving the
@@ -14597,11 +14596,10 @@ static void stair_trail_rows(struct stair_prog *P)
         for (size_t i = (size_t)j * mrow; i < (size_t)(j + 1) * mrow; i++) {
             if (f->refidx[i] >= 0) {
                 g->mvx[i] = f->mvx[i]; g->mvy[i] = f->mvy[i]; g->refidx[i] = f->refidx[i];
-                g->colpoc[i] = (int16_t)(f->refidx[i] < P->l0n
-                                         ? P->l0poc[f->refidx[i]] : -1);
+                g->colpoc[i] = y264_colpoc(f->refidx[i] < P->l0n ? P->l0poc[f->refidx[i]] : -1, 0);
             } else if (f->refidx1[i] >= 0) {
                 g->mvx[i] = f->mvx1[i]; g->mvy[i] = f->mvy1[i]; g->refidx[i] = f->refidx1[i];
-                g->colpoc[i] = (int16_t)(P->l1poc0 >= 0 ? (P->l1poc0 | Y264_COLPOC_L1) : -1);
+                g->colpoc[i] = y264_colpoc(P->l1poc0, Y264_COLPOC_L1);
             } else {
                 g->mvx[i] = 0; g->mvy[i] = 0;
                 g->refidx[i] = -1;
@@ -15192,11 +15190,10 @@ static void stair_dpb_commit_content(yah264_encoder_t *e, struct fpipe_leaf *L,
     for (size_t i = 0; i < mvcount; i++) {
         if (G->refidx[i] >= 0) {
             d->mvx[i] = G->mvx[i]; d->mvy[i] = G->mvy[i]; d->refidx[i] = G->refidx[i];
-            d->colpoc[i] = (int16_t)(G->refidx[i] < L->l0n
-                                     ? L->l0poc[G->refidx[i]] : -1);
+            d->colpoc[i] = y264_colpoc(G->refidx[i] < L->l0n ? L->l0poc[G->refidx[i]] : -1, 0);
         } else if (G->refidx1[i] >= 0) {
             d->mvx[i] = G->mvx1[i]; d->mvy[i] = G->mvy1[i]; d->refidx[i] = G->refidx1[i];
-            d->colpoc[i] = (int16_t)(L->l1poc0 >= 0 ? (L->l1poc0 | Y264_COLPOC_L1) : -1);
+            d->colpoc[i] = y264_colpoc(L->l1poc0, Y264_COLPOC_L1);
         } else {
             d->mvx[i] = 0; d->mvy[i] = 0;
             d->refidx[i] = -1;
@@ -17815,8 +17812,8 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
             int fp = e->fields ? (i >= chalf) : 0;
             const int *l0poc = e->fields ? e->fld_l0poc[fp] : e->cur_l0poc;
             int l0n = e->fields ? e->fld_l0n[fp] : e->cur_l0n;
-            e->colpoc[i] = (int16_t)(e->refidx[i] >= 0 && e->refidx[i] < l0n
-                                     ? l0poc[e->refidx[i]] : -1);
+            e->colpoc[i] = y264_colpoc(e->refidx[i] >= 0 && e->refidx[i] < l0n
+                                       ? l0poc[e->refidx[i]] : -1, 0);
             if (e->refidx[i] < 0)                   /* intra: no motion was written */
                 e->colmvx[i] = e->colmvy[i] = 0;
         }
