@@ -253,4 +253,13 @@ void y264_quant_dc_chroma422(const dctcoef f[8], dctcoef lev[8], int qp, int int
                              int w0, int lev_max);
 void y264_dequant_dc_chroma422(const dctcoef f[8], dctcoef out[8], int qp, int w0);
 
+/* negate v[i] where s[i] is negative */
+static inline void take_signs(dctcoef *v, const dctcoef *s, int n)
+{
+    for (int i = 0; i < n; i++) {
+        dctcoef neg = (dctcoef)-(s[i] < 0);
+        v[i] = (dctcoef)((v[i] ^ neg) - neg);
+    }
+}
+
 #endif /* YAH264_TRANSFORM_H */

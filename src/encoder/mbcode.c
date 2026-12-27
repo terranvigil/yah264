@@ -1916,10 +1916,8 @@ static void rdoq_4x4_ctx(const y264_cabac_t *cb, const pixel *src, int ss,
             static const pixel Z16[16];
             dctcoef P[16];
             y264_sub4x4_dct(P, pred, ps, Z16, 4);
-            for (int i = 0; i < n; i++) {
-                int r = ZIGZAG[i + base];
-                psyp[i] = (coef[r] < 0 ? -P[r] : P[r]);
-            }
+            take_signs(P, coef, 16);
+            for (int i = 0; i < n; i++) psyp[i] = P[ZIGZAG[i + base]];
             psyp_p = psyp;
             psy_lo = base ? 0 : 1;
         }
@@ -1955,7 +1953,8 @@ static void rdoq_4x4_ctx(const y264_cabac_t *cb, const pixel *src, int ss,
         for (int i = 0; i < n; i++) {
             if (!qn_p[i]) continue;
             int r = ZIGZAG[i + base];
-            lev[r] = (dctcoef)(coef[r] < 0 ? -out[i] : out[i]);
+            int neg = -(coef[r] < 0);
+            lev[r] = (dctcoef)((out[i] ^ neg) - neg);
         }
         return;
     }
@@ -2125,10 +2124,8 @@ static void rdoq_8x8(const y264_cabac_t *cb, const pixel *src, int ss,
             static const pixel Z64[64];
             dctcoef P[64];
             y264_sub8x8_dct8(P, pred, ps, Z64, 8);
-            for (int i = 0; i < 64; i++) {
-                int r = ZIGZAG8[i];
-                psyp[i] = (coef[r] < 0 ? -P[r] : P[r]);
-            }
+            take_signs(P, coef, 64);
+            for (int i = 0; i < 64; i++) psyp[i] = P[ZIGZAG8[i]];
             psyp_p = psyp;
         }
         if (!w) {                               /* flat CQM: see rdoq_4x4_ctx */
@@ -2156,7 +2153,8 @@ static void rdoq_8x8(const y264_cabac_t *cb, const pixel *src, int ss,
         for (uint64_t m = smsk; m; m &= m - 1) {    /* out[i] >= 0: msk/big fold in free */
             int i = __builtin_ctzll(m);
             int r = ZIGZAG8[i];
-            lev[r] = (dctcoef)(coef[r] < 0 ? -out[i] : out[i]);
+            int neg = -(coef[r] < 0);
+            lev[r] = (dctcoef)((out[i] ^ neg) - neg);
             msk |= (uint64_t)(out[i] != 0) << i;
             big |= out[i] >= 2;
         }
@@ -11673,11 +11671,13 @@ static int probe_strict_rest(y264_frame_t *f, int mbx, int mby, unsigned lskip, 
 static int probe_first_block(const uint32_t *e4, unsigned lskip)
 {
     if (!e4) return -1;
-    int k0 = -1;
+    /* energy over block order, so the first of equals wins and no branch reads the energies */
     uint32_t m = 0;
-    for (int k = 0; k < 16; k++)
-        if (!(lskip >> k & 1) && (k0 < 0 || e4[k] > m)) { m = e4[k]; k0 = k; }
-    return k0;
+    for (int k = 0; k < 16; k++) {
+        uint32_t key = ((e4[k] << 4 | (uint32_t)(15 - k)) + 1) & ((lskip >> k & 1) - 1u);
+        m = key > m ? key : m;
+    }
+    return m ? 15 - (int)((m - 1) & 15) : -1;
 }
 
 /* one 4:2:0 plane, from its four blocks' energies and sums */

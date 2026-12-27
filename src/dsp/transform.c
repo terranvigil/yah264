@@ -1494,10 +1494,10 @@ int y264_chroma_dc420_rt(const dctcoef dc[4], dctcoef lev[4], dctcoef rdc[4], in
     int h[4] = { a + b, c + d, a - b, c - d };
     int any = 0;
     for (int i = 0; i < 4; i++) {
-        int x = h[i];
-        int q = (int)(((int64_t)(x < 0 ? -x : x) * mf + f2) >> (qbits + 1));
+        int x = h[i], neg = -(x < 0);
+        int q = (int)(((int64_t)((x ^ neg) - neg) * mf + f2) >> (qbits + 1));
         if (lev_max && q > lev_max) q = lev_max;
-        q = x < 0 ? -q : q;
+        q = (q ^ neg) - neg;
         lev[i] = (dctcoef)q;
         any |= q;
     }

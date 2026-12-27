@@ -177,8 +177,24 @@ static void test_chroma_fused(void)
     }
 }
 
+static void test_take_signs(void)
+{
+    dctcoef v[64], s[64], want[64];
+    for (int it = 0; it < 100; it++) {
+        for (int i = 0; i < 64; i++) {
+            v[i] = (dctcoef)rnd_range(-999, 999);
+            s[i] = (dctcoef)rnd_range(-2, 2);
+            want[i] = (dctcoef)(s[i] < 0 ? -v[i] : v[i]);
+        }
+        take_signs(v, s, 64);
+        for (int i = 0; i < 64; i++)
+            CHECK(v[i] == want[i], "take_signs[%d] = %d, want %d", i, v[i], want[i]);
+    }
+}
+
 int main(void)
 {
+    test_take_signs();
     test_chroma_fused();
     test_dc_only();
     test_dc_only_8x8();
