@@ -403,14 +403,9 @@ static void tprof_dump(void)
  * its per-row publish, adding the P list-0 clamp (+ the wp source-sum
  * and P_Skip guard that make its reads bounded). */
 
-/* MT Lever 3 v5: staircase B DEPTH. With it on, a mini-GOP's non-reference
- * leaves staircase against the still-in-flight REFERENCE B (which grows the
- * anchor's trailing consumability pipeline of its own) instead of waiting for
- * it to complete -- the measured binding constraint of the t18 wall, where the
- * burst span is the B chain serial-among-itself. It adds a vertical
- * clamp on every leaf read of that reference B, in whichever list resolves to
- * it. DEFAULT ON; the async chain is what carries it. Resolved in
- * warm_lr_statics (function-local static, warmed there). */
+/* Staircase B depth: the B's of a mini-GOP run side by side, each row waiting
+ * for the reference B rows it reads, with a vertical clamp on those reads.
+ * Resolved in warm_lr_statics (function-local static, warmed there). */
 static int stair_bdepth_on(void)
 {
     static int v = -1;
@@ -418,20 +413,8 @@ static int stair_bdepth_on(void)
     return v;
 }
 
-/* The mini-GOP shapes whose reference-B staircase is AUDITED (the leaf clamp
- * surface below covers exactly one in-flight reference B, reachable in either
- * list): a run of 2 or 3 buffered B's, whose flattened plan is
- * [ B(bpoc[1]) reference, leaf(s) ]. Deeper runs (bframes 4..7 full runs build
- * a nested pyramid with several reference B's) keep today's behaviour -- no
- * clamp, no pipelining. Returns the reference B's POC, or -1.
- *
- * Machine-invariant: a pure function of the burst's buffered-B shape, so the
- * clamp it keys is identical at every thread count and whether or not the
- * concurrency engages. */
-static int stair_refb_poc(int nbuf, const int *bpoc)
-{
-    return (nbuf == 2 || nbuf == 3) ? bpoc[1] : -1;
-}
+static void stair_refb_pocs(const yah264_encoder_t *e, int nbuf, const int *bpoc,
+                            int poc[Y264_STAIR_NREFB]);
 
 /* MT stage 3: staircase WIDTH. With it on, stair_run_burst stops draining the
  * previous chain before it submits next one and defers the drain to the
@@ -445,7 +428,7 @@ static int stair_refb_poc(int nbuf, const int *bpoc)
  *
  * At --ref > 1 a P anchor's list 0 can name more than one anchor that is
  * still streaming, so width there rides the MULTI-HOP list-0 clamp: the clamp
- * set reaches Y264_STAIR_HOPS anchors back instead of one. That clamp CHANGES
+ * set holds up to Y264_STAIR_HOPS running references, not one. That clamp CHANGES
  * BITS (a clamped search is a smaller search); its measured CRF band cost is
  * zero on all six ledger clips. */
 static int stair_wide_on(void)
@@ -802,34 +785,23 @@ static int stair_wide_rc_ok(const yah264_encoder_t *e)
  * Any "h chained row gates of lead time" argument of the kind that justifies
  * hop 2 would be false for it. The gate has to be direct.
  *
- * ENGAGEMENT IS NARROW, and structurally so. A reference B only HAS a watermark
- * when B->bdepth holds, which needs Y264_STAIR_BDEPTH plus a mini-GOP of
- * exactly one reference B at plan entry 0 (bframes 2 or 3). At bframes 4-7 the
- * pyramid commits its reference B's inline with no per-row publish at all, so
- * there is nothing to gate on and those shapes keep the blocking wait. The
- * decision is per live burst, at the wait.
+ * A reference B only has a watermark when B->bdepth holds. The other bursts
+ * keep the blocking wait. The decision is per live burst, at the wait.
  *
- * DEFAULT ON, and it CHANGES BITS, like the multi-hop clamp: two more clamped
+ * DEFAULT ON, and it CHANGES BITS, like the multi-hop clamp: more clamped
  * list-0 references, and unlike hop 2 these bind often (a burst's reference B
  * sits at index 0 or 1 of every later P list 0). */
 
 /* Run ANY two consecutive non-reference plan entries as the concurrent pair,
  * not only the two the `b - a == 3` shortcut in stair_plan_hier marks.
  *
- * WHY. The pool is 8 wide on CIF (yah264_frame_thread_cap's knee is 7, floored
- * to Y264_MT_POOL_MIN) and one CIF frame's wavefront cannot feed 8 workers: at
- * 22 columns a worker claiming row r needs row r-1 two cells ahead, so the 8th
- * worker starts 14 cells into a 22-cell row and the frame spends its head and
- * tail with workers stalled on slope. Measured as NTP_PROF's ramp+tail: 4.0% of
- * pool time at bframes 3, 36.7% at bframes 4. What separates them is FRAME
- * concurrency, not worker count -- summed job span over lifetime is 3.7 frames
- * in flight at bframes 3 and 1.2 at bframes 4.
+ * Only for a burst without bdepth, such as 4 to 7 B frames under a VBV. With it,
+ * stair_run_all starts every B at once.
  *
- * The pair is where that concurrency comes from inside a burst, and without
- * this it only exists where the recursion bottoms out on a range of exactly
- * 4. That is true for EVERY leaf only at nbuf 3 and 7 -- mini-GOP 4 and 8 -- so
- * bframes 3 and 7 run their leaves two at a time and bframes 1/2/4/5/6 run one
- * at a time. The plan shapes, leaves marked L and reference B's R:
+ * WHY. One frame's wavefront cannot feed the pool, so a burst that codes one B
+ * at a time leaves workers idle. The shortcut only pairs where the recursion
+ * bottoms out on a range of exactly 4, which covers EVERY leaf only at nbuf 3
+ * and 7. The plan shapes, leaves marked L and reference B's R:
  *
  * nbuf 2: R1, L0 1 solo leaf
  * nbuf 3: R1, [L0 || L2] none
@@ -857,11 +829,7 @@ static int stair_wide_rc_ok(const yah264_encoder_t *e)
  * same coding order, same recon replay order -- only which thread runs the
  * second analyze. Byte-identity is the gate, not a BD sweep.
  *
- * Byte-identical at bframes 2/3/4 x t1/t18, so it cannot move a
- * bitstream; it pays where a plan actually holds two adjacent non-reference
- * leaves, which is bframes 4 (-6.4% foreman, -5.0% park_joy_720p, controls
- * within 0.7%), and is a measured wash at bframes 2 and 3 where the plan has no
- * such pair to generalize. The rule lives in stair_chain's phase 2. */
+ * The rule lives in stair_chain's phase 2. */
 
 /* The DPB EVICTION GUARD is redundant once the bag pool
  * serves the recycle, and it is the launch-side wait that serializes the chains
@@ -1513,7 +1481,7 @@ static void plane_stat_sub(const pixel *p, int W, int H, int stride, int blk, st
 /* 0 when no shift is worth a weight; a slope past about 130/64 isn't sent,
  * which measured better on steep fades than dropping the slice to denom 5 */
 static int wp_fine_pair(const yah264_encoder_t *e, uint64_t sumsrc, uint64_t sumref, int64_t N,
-                        struct wp_stat *ss, const pixel *src, const pixel *ref, int readable,
+                        struct wp_stat *ss, const pixel *src, const pixel *ref, double vref,
                         int W, int H, int stride, int denom, int *w, int *o)
 {
     double u = (double)(1 << (Y264_BIT_DEPTH - 8)), scale = (double)(1 << denom);
@@ -1523,8 +1491,8 @@ static int wp_fine_pair(const yah264_encoder_t *e, uint64_t sumsrc, uint64_t sum
         return 0;
     if (!ss->have)
         plane_stat_sub(src, W, H, stride, (int)(black + u), ss);
-    double var = ss->var, vref = -1.0;
-    if (readable) {
+    double var = ss->var;
+    if (vref < 0.0) {
         struct wp_stat rs;
         plane_stat_sub(ref, W, H, stride, (int)(black + u), &rs);
         vref = rs.var;
@@ -1562,7 +1530,7 @@ static int wp_fine_pair(const yah264_encoder_t *e, uint64_t sumsrc, uint64_t sum
 
 /* `sumsrc` is the coded picture's plane_sum, taken once for every reference. */
 static int estimate_wp_luma(yah264_encoder_t *e, uint64_t sumsrc,
-                            const pixel *ref, int denom, int64_t sumref_ovr,
+                            const pixel *ref, int denom, int64_t sumref_ovr, double vref,
                             int H, int stride, const pixel *src, struct wp_stat *ss,
                             double *shift, int *w, int *o)
 {
@@ -1572,7 +1540,7 @@ static int estimate_wp_luma(yah264_encoder_t *e, uint64_t sumsrc,
     int64_t N = (int64_t)W * H;
     *shift = ((double)sumsrc - (double)sumref) / (double)N;
     if (wp_fine_on())
-        return wp_fine_pair(e, sumsrc, sumref, N, ss, src, ref, sumref_ovr < 0,
+        return wp_fine_pair(e, sumsrc, sumref, N, ss, src, ref, vref,
                             W, H, stride, denom, w, o);
     int scale = 1 << denom;
     int msrc = (int)(sumsrc / N), mref = (int)(sumref / N);
@@ -2012,12 +1980,7 @@ struct frame_work {
  * every later pop while its analyze is still reading the seeds. */
     const int16_t   *lr_seed_mvx, *lr_seed_mvy;
     const int32_t   *lr_seed_cost;
-    /* v5 (Y264_STAIR_BDEPTH): the POC of this mini-GOP's reference B when the
- * burst shape is one the reference-B staircase covers, else -1. A B slice
- * whose list-1 or list-0 resolves to it takes the vertical clamp.
- * A staircase burst passes its OWN captured shape (arrivals rewrite
- * e->nbuf/e->bpoc while an async chain preps). */
-    int              refb_poc;
+    int              refb_poc[Y264_STAIR_NREFB];   /* stair_refb_pocs */
     int              lag;           /* this mini-GOP's staircase lag */
 };
 /* refb_poc and lag are PARAMETERS and not read here because of who calls this: an
@@ -2025,7 +1988,7 @@ struct frame_work {
  * arrival side rewrites the encoder's copies for the next mini-GOP. The chain
  * has its own captured shape and passes that; a caller on the arrival side
  * passes the encoder's through fw_default below. */
-static void fw_default_shape(const yah264_encoder_t *e, struct frame_work *fw, int refb_poc, int lag)
+static void fw_default_shape(const yah264_encoder_t *e, struct frame_work *fw, const int *refb_poc, int lag)
 {
     for (int c = 0; c < 3; c++) fw->rec[c] = e->rec[c];
     for (int c = 0; c < 3; c++) fw->ref1[c] = e->cur_l1p[c] ? e->cur_l1p[c] : e->ref1[c];
@@ -2044,7 +2007,7 @@ static void fw_default_shape(const yah264_encoder_t *e, struct frame_work *fw, i
     fw->lr_seed_mvx = e->lr_seed_mvx;
     fw->lr_seed_mvy = e->lr_seed_mvy;
     fw->lr_seed_cost = e->lr_seed_cost;
-    fw->refb_poc = refb_poc;
+    memcpy(fw->refb_poc, refb_poc, sizeof fw->refb_poc);
     fw->lag = lag;
     /* Serial path: the walk and the B's emit cannot overlap, so the encoder-wide
  * field is safe to name here. The stair OVERRIDES this with its burst-owned
@@ -2058,7 +2021,9 @@ static void fw_default_shape(const yah264_encoder_t *e, struct frame_work *fw, i
 }
 static void fw_default(const yah264_encoder_t *e, struct frame_work *fw)
 {
-    fw_default_shape(e, fw, stair_refb_poc(e->nbuf, e->bpoc), e->cur_lag);
+    int refb[Y264_STAIR_NREFB];
+    stair_refb_pocs(e, e->nbuf, e->bpoc, refb);
+    fw_default_shape(e, fw, refb, e->cur_lag);
 }
 
 static int stair_clamp_on(const yah264_encoder_t *e);
@@ -2087,27 +2052,36 @@ static int stair_refbgate_elig(const yah264_encoder_t *e)
            (!e->rcp_on || e->rcp_lag > 0 || e->vbv_lag > 0);
 }
 
+static int srcsum_slots(const yah264_encoder_t *e)
+{
+    return e->stair_capped && e->bframes > 3 ? 2 * Y264_STAIR_K : Y264_STAIR_K;
+}
+
 /* The per-POC source-DC cache a clamped list-0 reference is estimated against
  * (see e->anchor_srcsum). Written once per anchor in coding order, on the API
  * thread, after that anchor's own prep has consumed the previous value. */
-static void anchor_srcsum_put(yah264_encoder_t *e, int poc, uint64_t sum)
+static void anchor_srcsum_put(yah264_encoder_t *e, int poc, uint64_t sum, double var)
 {
     int w = e->anchor_srcsum_w;
     e->anchor_srcsum[w].poc = poc;
     e->anchor_srcsum[w].sum = sum;
+    e->anchor_srcsum[w].var = var;
     e->anchor_srcsum[w].valid = 1;
-    e->anchor_srcsum_w = (w + 1) % Y264_STAIR_K;
+    e->anchor_srcsum_w = (w + 1) % srcsum_slots(e);
 }
 
 /* Newest-first, so a POC that repeats across an IDR can never resolve to the
  * older entry, and so a depth-2 lookup (always "the previous anchor") returns
  * what the single scalar this replaced would have. -1 = no entry. */
-static int64_t anchor_srcsum_get(const yah264_encoder_t *e, int poc)
+static int64_t anchor_srcsum_get(const yah264_encoder_t *e, int poc, double *var)
 {
-    for (int i = 1; i <= Y264_STAIR_K; i++) {
-        int k = (e->anchor_srcsum_w - i + Y264_STAIR_K) % Y264_STAIR_K;
-        if (e->anchor_srcsum[k].valid && e->anchor_srcsum[k].poc == poc)
+    int n = srcsum_slots(e);
+    for (int i = 1; i <= n; i++) {
+        int k = (e->anchor_srcsum_w - i + n) % n;
+        if (e->anchor_srcsum[k].valid && e->anchor_srcsum[k].poc == poc) {
+            *var = e->anchor_srcsum[k].var;
             return (int64_t)e->anchor_srcsum[k].sum;
+        }
     }
     return -1;
 }
@@ -2132,22 +2106,11 @@ static void anchor_srcsum_reset(yah264_encoder_t *e)
     e->anchor_srcsum_w = 0;
 }
 
-/* v6: the reference-B POC history, pushed once per anchor in coding order on
- * the same two paths that shift prev_anchor_poc, and reset at an IDR for the
- * same reason (POC restarts, so a previous GOP's entry would become reachable
- * as a same-numbered key). A pure function of the burst's buffered-B shape --
- * never of whether that burst's reference B was actually PIPELINED, which is a
- * runtime property. The clamp keys on this; only the decision to skip a wait
- * keys on liveness. */
-static void refb_hist_push(yah264_encoder_t *e, int poc)
+/* The reference B's of the burst before, set on the same two paths as
+ * prev_anchor_poc. From its shape, never from what was live. */
+static void refb_hist_set(yah264_encoder_t *e, int nbuf)
 {
-    for (int k = Y264_STAIR_K - 1; k > 0; k--) e->refb_hist[k] = e->refb_hist[k - 1];
-    e->refb_hist[0] = poc;
-}
-
-static void refb_hist_reset(yah264_encoder_t *e)
-{
-    for (int k = 0; k < Y264_STAIR_K; k++) e->refb_hist[k] = -1;
+    stair_refb_pocs(e, nbuf, e->bpoc, e->refb_hist);
 }
 
 extern long y264_dscore_ssd, y264_dscore_n, y264_dscore_skip[2];
@@ -2450,15 +2413,15 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
  * slot per producer) is load-bearing now that hop 2 can be empty while a
  * reference-B slot is not -- the two are gated independently, and a hole
  * would end the scan before the populated slot behind it. */
-    int cand[Y264_STAIR_HOPS];
-    int nc2 = 0;
-    cand[nc2++] = clamp0_poc;
-    cand[nc2++] = clamp0_hop2;
-    cand[nc2++] = refb_clamp_on ? e->refb_hist[0] : -1;
     int clamp_set[Y264_STAIR_HOPS];
     int ns = 0;
-    for (int h = 0; h < nc2; h++)
-        if (cand[h] >= 0) clamp_set[ns++] = cand[h];
+    if (clamp0_poc >= 0) clamp_set[ns++] = clamp0_poc;
+    if (clamp0_hop2 >= 0) clamp_set[ns++] = clamp0_hop2;
+    /* a B slice reads its own burst's */
+    const int *refb = refb_clamp_on ? e->refb_hist
+                    : type == 2 && stair_bdepth_on() && stair_clamp_on(e) ? fw->refb_poc : NULL;
+    for (int h = 0; refb && h < Y264_STAIR_NREFB && refb[h] >= 0; h++)
+        clamp_set[ns++] = refb[h];
     while (ns < Y264_STAIR_HOPS) clamp_set[ns++] = -1;
     /* pred_weight_table for explicit P-slice weighted prediction: one luma
  * weight/offset per active list-0 reference (chroma stays identity). */
@@ -2474,18 +2437,17 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
         struct wp_stat wp_ss = { 0.0, 0.0, 0 };
         for (int i = 0; i < active_ref; i++) {
             /* Clamped ref: estimate against that anchor's SOURCE DC (cached at
- * its arrival) -- its recon is not fully readable yet. Generalizes
- * to the set for free, since the srcsum ring is POC-keyed and
- * Y264_STAIR_K deep: when this anchor preps, the ring still holds
- * every anchor the set can name. */
+ * its arrival) -- its recon is not fully readable yet. The srcsum
+ * ring holds every picture of the set that can still be streaming. */
             /* The cached source sum is a whole FRAME's; a field picture has
  * no such cache and takes the direct walk. (The clamp set is the
  * staircase's, which field coding does not run, so this is belt
  * and braces rather than a live case.) */
+            double vref = -1.0;
             int64_t sro = (!e->fld_pic && clamp_set_has(clamp_set, l0poc[i]))
-                        ? anchor_srcsum_get(e, l0poc[i]) : -1;
+                        ? anchor_srcsum_get(e, l0poc[i], &vref) : -1;
             double shift;
-            wp_luma[i] = estimate_wp_luma(e, wp_sumsrc, l0p[i][0], wp_denom, sro,
+            wp_luma[i] = estimate_wp_luma(e, wp_sumsrc, l0p[i][0], wp_denom, sro, vref,
                                           wp_h, wp_stride, wp_src, &wp_ss, &shift,
                                           &wp_w[i], &wp_o[i]);
             if (i == 0) wp_shift0 = shift;
@@ -3236,37 +3198,12 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
  * driver, serial code_b_hier, fpipe pair) and at every thread count, purely
  * under the env gate -- so the bitstream changes once and stays invariant
  * to how (or whether) the concurrency engages. */
-    /* v5 (Y264_STAIR_BDEPTH): the same clamp for a leaf whose list-1 is the
- * mini-GOP's still-in-flight REFERENCE B. List 1 is single-ref, so every
- * other list-1 MV producer (spatial direct/skip medians) closes over it,
- * exactly as for the anchor. */
-    int refb_clamp = type == 2 && stair_bdepth_on() &&
-                     stair_clamp_on(e) && fw->refb_poc >= 0;
+    /* The same for a B whose list-1 is a reference B of its burst (clamp_set). */
     f.stair_clamp = type == 2 && stair_clamp_on(e) &&
-                    (f.poc_l1 == e->prev_anchor_poc ||
-                     (refb_clamp && f.poc_l1 == fw->refb_poc));
-    /* v3 depth: the P list-0 twin (see clamp_set above) -- mbcode.c tests
- * each list-0 search's refs_poc[r] for membership. v5 reuses SLOT 0 for a B
- * slice: the LATER leaf of a mini-GOP has the reference B as its nearest
- * past reference, i.e. in list 0. Only one picture of a covered shape can be
- * in flight, so one key is enough there, and the hops past it are empty by
- * construction (clamp0_hop2 keys off clamp0_poc, which is P-only). A leaf's
- * OTHER list-0 entries at --ref > 1 reach the previous anchor and older;
- * those are covered by the chain's wait for the previous anchor's full
- * publish, not by this clamp. */
+                    (f.poc_l1 == e->prev_anchor_poc || clamp_set_has(clamp_set, f.poc_l1));
+    /* The list-0 twin. A B's other list-0 entries reach the previous anchor and
+ * older, which the chain waits for. */
     for (int h = 0; h < Y264_STAIR_HOPS; h++) f.stair_clamp0_poc[h] = clamp_set[h];
-    /* INSERT the reference B's clamp, never overwrite slot 0: overwriting
-     * clobbers the newest streaming ANCHOR's clamp, so a B leaf whose deep
-     * list-0 names that anchor searches it unclamped -- timing-dependent bits
-     * at B frames under wide (2/40 divergent runs, both first differing at a
-     * mid-GOP B). Shifting drops only the set's OLDEST entry, which the burst
-     * ring's own invariant retires (at most K-1 predecessors live), so nothing
-     * clampable is lost. */
-    if (refb_clamp) {
-        for (int h = Y264_STAIR_HOPS - 1; h > 0; h--)
-            f.stair_clamp0_poc[h] = f.stair_clamp0_poc[h - 1];
-        f.stair_clamp0_poc[0] = fw->refb_poc;
-    }
     /* MT stage 3 (thread-scaled clamp): the vertical qpel reach every
  * stair_clamp / stair_l0_clamp site applies. Resolved once at open
  * (stair_lag_for), raised by stair_lag_field and flush_buffered_p. */
@@ -4747,6 +4684,14 @@ static int vbv_window_extra(const yah264_param_t *p, int ref, int bf, int pyrami
         && !p->open_gop && !p->interlaced && pyramid && ref == 1 && bf <= 3;
 }
 
+/* The DPB slots the wide staircase keeps for a run's B frames. With fewer, a B at
+ * --ref 1 reaches the reference B's of the run before, which nothing waits for. */
+static int stair_wide_slots(int bf)
+{
+    int n = stair_plan_nrefb(bf) + 2;
+    return n < bf ? n : bf;
+}
+
 /* The DPB an encode with these settings declares, in frames: what the SPS
  * sizing in open computes for max_dec_frame_buffering, from the parameters
  * alone (keep the two in step). `narrow` is the tight window. */
@@ -4759,7 +4704,7 @@ static int dpb_need(const yah264_encoder_t *e, int ref, int bf, int pyr, int nar
     int rc_decide = (pp->rc.method == YAH264_RC_ABR && pp->rc.bitrate > 0) || pp->rc.pass > 0 || vbv;
     int wide_rc = !rc_decide || (rcp_lag_for(e) > 0 && !vbv);
     int wide = stair_wide_on() && !narrow;
-    int nrefb = pyramid ? (wide && wide_rc ? bf : stair_plan_nrefb(bf)) : 0;
+    int nrefb = pyramid ? (wide && wide_rc ? stair_wide_slots(bf) : stair_plan_nrefb(bf)) : 0;
     if (wide)
         nrefb += vbv_window_extra(pp, ref, bf, pyramid);
     /* `clamp` mirrors the SPS, which writes at most 15 references; a forced
@@ -4777,7 +4722,7 @@ static int dpb_need(const yah264_encoder_t *e, int ref, int bf, int pyr, int nar
 
 /* A forced --level promises a decoder that the DPB fits it, so the encode
  * shrinks to fit instead of declaring a level it breaks. In order: the tight
- * window, which drops the slot per B frame the threaded staircase holds
+ * window, which drops the spare slots the threaded staircase holds
  * (measured within 0.1% BD on VMAF v1 at one and four threads; it turns the
  * overlap off for this encoder, a speed cost not yet measured); list-0
  * references, down to one; B frames under the pyramid, down to two; the
@@ -5168,7 +5113,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     e->width = param->width;
     e->height = param->height;
     e->prev_anchor_poc2 = -1;   /* calloc's 0 is a real POC; "none" is -1 */
-    refb_hist_reset(e);         /* same reason, for the v6 reference-B history */
+    refb_hist_set(e, 0);        /* same reason, for the v6 reference-B history */
     /* SubWidthC/SubHeightC per chroma format (H.264 Table 6-1). */
     switch (param->csp) {
     case YAH264_CSP_I444:  e->cf_idc = 3; e->sub_w = 1; e->sub_h = 1; break;
@@ -5528,32 +5473,15 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * 5-7 -- stair_plan_nrefb reads it off the coding plan itself, the same way
  * dpbp_open sizes its bag pool), and the sliding window never holds more
  * marked ref-Bs than one mini-GOP emits. The over-charge costs two whole DPB
- * frames at medium, enough to push a 720p stream from level 3.1 (what the
+ * frames at 3 B frames, enough to push a 720p stream from level 3.1 (what the
  * reference encoder's output declares) to 4.0. The window's SIZE times decoder-side eviction, so the tight
  * window changes which references the pyramid's lists can offer (bits moved
  * when it shipped). */
     {
-        int nrefb = e->b_pyramid ? brun(e->param.bframes) : 0;
-        /* The tight window is NOT applied where the wide staircase can engage
-         * (ref <= 1 shapes): its slot recycling depends on the wide window's
-         * slack -- determ_repeat under load reads 4/16 nondeterministic
-         * configs with the tight window there (all ref1) and 16/16 with the
-         * wide one. The serial path is proven either way (recon_sweep 300/300
-         * tight).
-         *
-         * THIS IS A CORRECTNESS GUARD, NOT A DETERMINISM ONE, so the
-         * 2026-09-25 rule (threaded output need not repeat) does not lift it.
-         * Re-checked that day by forcing the tight window into this branch:
-         * at --bframes 7 --ref 1 --threads 3 the encoder's --dump-recon
-         * disagrees with ffmpeg's decode of the same stream on foreman, bus,
-         * stefan and fourpeople (8 of 8 runs, a different stream each run),
-         * while --threads 1 with the same forced window matches and the wide
-         * window matches at 3 threads. The likely mechanism: a threaded chain
-         * still predicts from a reference the tight window has evicted on the
-         * decoder's side, so the stream it writes is not the one it
-         * reconstructs. Not bisected further. bframes 3 and
-         * --direct temporal read clean (56 runs), and TSan reports nothing new
-         * at 3 threads, so the only detector is recon-match on bframes 7. */
+        int nrefb = e->b_pyramid ? stair_wide_slots(brun(e->param.bframes)) : 0;
+        /* The tight window is NOT applied where the wide staircase can engage:
+         * the threaded encode would read pictures it has evicted (see
+         * stair_wide_slots). */
         /* Plus the rc half: under ABR/2-pass the zero-lag decide keeps width
          * disengaged, so the tight window is still safe there and the SPS
          * (hence the auto level) must not move. stair_wide_rc_ok CANNOT be
@@ -9387,7 +9315,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
      * (bmbtoff[8]) and routing goes through `struct frame_work` so the serial
      * and stair paths cannot diverge. Verified t8 3/3 identical, t8 == t18. */
     if (mbt_bref_probe() && (rq->nb == 2 || rq->nb == 3) && na < MAXA) {
-        refb_buf = 1;                        /* stair_refb_poc: bpoc[1] */
+        refb_buf = 1;                        /* the run's only reference B */
         const struct mbt_bsrc *b = &rq->b[refb_buf];
         const pixel *blr = b->lr;
         if (!blr && e->blowres[refb_buf] && b->plane[0]) {
@@ -10267,10 +10195,10 @@ static int compute_mbtree(yah264_encoder_t *e, const struct mbt_req *rq)
  * code_panchor_lr copy (+ have/poc), which later walks' buffered-B past
  * leg reads. Offsets alone are not the whole contract. */
 /* The walk has TWO outputs under Y264_MBT_BREF: the anchor's field
- * and the reference B's (e->bmbtree_off[1], the only slot stair_refb_poc ever
- * names). A replay that carries only the first leaves the reference B with no
- * field at all, which silently breaks this probe: every clip's `play` run
- * comes back +3.7% larger and the identity gate voids.
+ * and the reference B's (e->bmbtree_off[1], the only slot a walk fills). A
+ * replay that carries only the first leaves the reference B with no field at
+ * all, which silently breaks this probe: every clip's `play` run comes back
+ * +3.7% larger and the identity gate voids.
  * So a record carries the B slot's post-walk state too, verbatim, including the
  * case where this walk did not touch it (the flag is sticky, so replaying the
  * recorded value is what keeps play/base in step by induction). */
@@ -13421,7 +13349,7 @@ static void set_b_refs(yah264_encoder_t *e, int poc, size_t mvcount, int *l0, in
  * reference B in the other, so a row must clear BOTH watermarks. (Defined here
  * because a leaf carries one; see the staircase section for stair_prog.) */
 struct stair_prog;
-struct stair_gate { struct stair_prog *p[2]; int n, lag; };  /* lag: the reader's */
+struct stair_gate { struct stair_prog *p[1 + Y264_STAIR_NREFB]; int n, lag; };  /* lag: the reader's */
 
 struct fpipe_leaf {
     struct w2_gen   g;              /* private decision grids + rbsp (W2 shape) */
@@ -13447,9 +13375,10 @@ struct fpipe_leaf {
     int             l0poc[16], l0n, l1poc0;
     y264_emit_job_t *job;           /* staircase: analyze job awaiting its emit */
     int              ref_idc;       /* staircase: pending-NAL ref_idc */
+    struct stair_prog *prog;        /* a pipelined reference B's row progress */
     struct stair_gate gate;         /* still-streaming pictures this B's rows
  * wait on (anchor, and under BDEPTH the
- * burst reference B) */
+ * burst's reference B's) */
     /* v4 staircase: a reference-B's DPB BOOKKEEPING runs at prep time (so
  * serial_done can fire before any B encode); the slot is remembered here
  * and its CONTENT (hpel + colmv) commits after the analyze. NULL = the
@@ -13864,9 +13793,9 @@ struct stair_burst;
 /* The per-row consumability machinery of ONE in-flight reference picture: the
  * analysis-row progress its wavefront feeds, the trailing pipeline's state, and
  * the published watermark its consumers gate on. The burst's P anchor always
- * has one; under Y264_STAIR_BDEPTH a burst REFERENCE B gets an identical one
- * (same trailing, same LAG budget), but its rows trail only after its whole
- * analysis. */
+ * has one; under Y264_STAIR_BDEPTH each of the burst's REFERENCE B's gets an
+ * identical one (same trailing, same LAG budget). In a recycled DPB slot its rows
+ * trail only after its whole analysis. */
 struct stair_prog {
     yah264_encoder_t *enc;
 
@@ -13911,6 +13840,7 @@ struct stair_burst {
  * waited, as before. */
     struct stair_burst *rbgate_of;
     unsigned            rbgate_seq;     /* its seq then: the chain re-checks it */
+    int                 rbgate_n;       /* its nrefb then: a relaunch rewrites it before seq */
 
     ntp_bg_t   *runner;             /* anchor analyze + emit */
 
@@ -14057,7 +13987,8 @@ struct stair_burst {
     int      nplan;
     int      nrefb;
     _Atomic int refb_done;
-    int      bdepth;                /* v5: this burst's reference B pipelines */
+    int      bdepth;                /* v5: this burst's B's run side by side */
+    int      refb_poc0;             /* its first reference B's, or -1 */
 };
 
 /* Per-chain execution machinery: K independent copies of everything that
@@ -14094,16 +14025,11 @@ struct stair_chain {
     pthread_mutex_t smx; pthread_cond_t scv;
     int      serial_done;
 
-    /* v5 (Y264_STAIR_BDEPTH): the burst's REFERENCE B streams through a
- * consumability pipeline of its own -- an identical stair_prog --
- * so the mini-GOP's leaves wait for its analysis and first rows, not for
- * its emit. One reference B is in flight per CHAIN (the covered shapes
- * hold exactly one per burst), which is what made one set of machinery
- * serve the whole encoder while one chain ran. */
-    struct stair_prog rprog;        /* the in-flight reference B's progress */
-    ntp_bg_t *brunner;              /* its analyze + emit */
-    struct fpipe_leaf *refb_pipe;   /* the leaf it is running in (NULL = none) */
-    struct dpb_entry  *refb_slot;   /* its DPB slot: what a later prep gates on */
+    /* v5 (Y264_STAIR_BDEPTH): the burst's B's run side by side, each on its own
+ * thread, and its reference B's publish their rows like the anchor. */
+    struct stair_prog rprog[Y264_STAIR_NREFB];   /* in coding order */
+    int      nrprog;                /* armed by this burst's preps */
+    ntp_bg_t *run[7];               /* plan entry i's analyze + emit */
     int      bdepth_ok;             /* machinery allocated */
 
     /* arrival-side spare B bank: swapped with e->bplane/e->bseed at an async
@@ -14117,7 +14043,6 @@ struct stair_chain {
     int16_t *sspare[8][4];
 };
 
-/* The burst slot ring is Y264_STAIR_K deep (encoder.h). */
 struct stair_ctx {
     ntp_pool_t *pool;               /* the ONE shared pool (v2): the anchor and
  * the B's register as concurrent jobs on
@@ -14127,6 +14052,7 @@ struct stair_ctx {
     struct stair_chain chain[Y264_STAIR_K];
 
     struct stair_burst bur[Y264_STAIR_K];   /* burst slot ring */
+    int      depth;                 /* slots in use (stair_depth) */
     int      cur;                   /* slot of the most recent launch */
     unsigned seq;                   /* launch counter; stamped into B->seq */
     /* Y264_DIRECT_AUTO under the stair. A drain records its burst's counts by
@@ -14159,14 +14085,20 @@ struct stair_ctx {
     int      async_state;           /* 0 unresolved, 1 ready, -1 unavailable */
 };
 
+/* How many bursts run at once: two long runs keep the pool full. */
+static int stair_depth(const yah264_encoder_t *e)
+{
+    return e->bframes > 3 ? 2 : Y264_STAIR_K;
+}
+
 /* The oldest live burst: the one a drain must retire, because output order is
  * coding order and coding order is launch order. */
 static struct stair_burst *stair_oldest(struct stair_ctx *st)
 {
     if (!st || st->nlive <= 0)
         return NULL;
-    int k = (st->cur - st->nlive + 1) % Y264_STAIR_K;
-    return &st->bur[k < 0 ? k + Y264_STAIR_K : k];
+    int k = (st->cur - st->nlive + 1) % st->depth;
+    return &st->bur[k < 0 ? k + st->depth : k];
 }
 
 /* Register a launched burst as live. Called at the END of stair_launch, in the
@@ -14182,7 +14114,6 @@ static void stair_live_push(struct stair_ctx *st, struct stair_burst *B)
 static void stair_col_apply(yah264_encoder_t *e, struct stair_burst *B,
                             size_t mvcount);
 static int stair_bemit_drain(yah264_encoder_t *e, struct stair_burst *B);
-static int stair_refb_join(yah264_encoder_t *e, struct stair_burst *B);
 
 /* The chain a burst executes on: its own ring slot, always. Derived from the
  * pointer rather than stored, so the two rings cannot drift apart. */
@@ -14196,7 +14127,7 @@ static struct stair_chain *stair_ch(struct stair_ctx *st, const struct stair_bur
  * machinery the launch actually uses can never name different chains. */
 static int stair_next_slot(const struct stair_ctx *st)
 {
-    return (st->cur + 1) % Y264_STAIR_K;
+    return (st->cur + 1) % st->depth;
 }
 
 /* The row-progress machinery, shared by the anchor and (BDEPTH) a reference B.
@@ -14219,6 +14150,7 @@ static int stair_prog_init(struct stair_prog *P, yah264_encoder_t *e)
 
 static void stair_prog_free(struct stair_prog *P)
 {
+    if (!P->enc) return;
     free(P->hp_scratch);
     P->hp_scratch = NULL;
     pthread_mutex_destroy(&P->amx); pthread_cond_destroy(&P->acv);
@@ -14286,8 +14218,9 @@ static void stair_free(yah264_encoder_t *e)
         struct stair_chain *C = &st->chain[k];
         if (C->driver)   ntp_bg_destroy(C->driver);
         if (C->bemit)    ntp_bg_destroy(C->bemit);
-        if (C->brunner)  ntp_bg_destroy(C->brunner);
-        if (C->bdepth_ok) stair_prog_free(&C->rprog);
+        for (int i = 0; i < 7; i++)
+            if (C->run[i]) ntp_bg_destroy(C->run[i]);
+        for (int i = 0; i < Y264_STAIR_NREFB; i++) stair_prog_free(&C->rprog[i]);
     }
     for (int k = 0; k < Y264_STAIR_K; k++)
         stair_burst_free(e, &st->bur[k]);
@@ -14300,7 +14233,7 @@ static void stair_free(yah264_encoder_t *e)
             for (int c = 0; c < 3; c++) plane_free(C->bspare[i][c], pw[c], pb[c], e->pvmul);
             for (int k = 0; k < 4; k++) free(C->sspare[i][k]);
         }
-    for (int k = 0; k < Y264_STAIR_K; k++) {
+    for (int k = 0; k < st->depth; k++) {
         pthread_mutex_destroy(&st->chain[k].smx);
         pthread_cond_destroy(&st->chain[k].scv);
     }
@@ -14367,10 +14300,11 @@ static int stair_alloc(yah264_encoder_t *e)
         return 0;
     e->st = st;
     st->pool = e->pool;
+    st->depth = stair_depth(e);
     pthread_mutex_init(&st->dauto_mx, NULL);
     pthread_cond_init(&st->dauto_cv, NULL);
     int ok = 1;
-    for (int c = 0; c < Y264_STAIR_K; c++) {
+    for (int c = 0; c < st->depth; c++) {
         struct stair_chain *C = &st->chain[c];
         pthread_mutex_init(&C->smx, NULL); pthread_cond_init(&C->scv, NULL);
         C->bemit = ntp_bg_create_named("y264-bemit");
@@ -14381,7 +14315,7 @@ static int stair_alloc(yah264_encoder_t *e)
         C->nleaf = 2;               /* async_ready extends to min(bframes, 7) */
         ok = C->bemit && C->leaf[0] && C->leaf[1] && ok;
     }
-    for (int k = 0; k < Y264_STAIR_K; k++)
+    for (int k = 0; k < st->depth; k++)
         ok = stair_burst_alloc(e, &st->bur[k]) && ok;
     if (!ok) {
         stair_free(e);
@@ -14964,8 +14898,6 @@ static int stair_join_compute(yah264_encoder_t *e, struct stair_burst *B)
 {
     if (B->joined)
         return 0;
-    if (stair_refb_join(e, B) < 0)          /* v5: a pipelined reference B */
-        return -1;
     g_ew_site = 8;
     if (stair_bemit_drain(e, B) < 0)        /* retire the trailing B emit */
         return -1;
@@ -15241,10 +15173,11 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     /* v4 async two-phase: all preps precede all encodes, so list-1 may be a
  * burst reference-B whose bookkeeping is done (commit_begin at its prep)
  * but whose CONTENT hasn't landed yet. Its colmv must then be read IN
- * PLACE at analyze time -- a prep-time copy would capture stale data. No
- * row gate needed: the chain runs this B strictly after that ref-B's
- * content commit. commit_slot is only ever non-NULL mid-prep-phase, so
- * the sync flavour (and post-content preps) take the copy as before. */
+ * PLACE at analyze time -- a prep-time copy would capture stale data. Under
+ * bdepth the row gate below covers those reads; otherwise the chain runs this
+ * B strictly after that ref-B's content commit. commit_slot is only ever
+ * non-NULL mid-prep-phase, so the sync flavour (and post-content preps) take
+ * the copy as before. */
     int l1_pend = 0;
     struct stair_chain *C = stair_ch(st, B);         /* only THIS burst's leaves
  * can hold a pending
@@ -15290,7 +15223,9 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     struct frame_work fw;
     /* the BURST's shape: arrivals rewrite e->nbuf and e->bpoc while this
  * chain preps, so the encoder's must not even be read from here */
-    fw_default_shape(e, &fw, stair_refb_poc(B->nbuf, B->bpoc), B->lag);
+    int refb[Y264_STAIR_NREFB];
+    stair_refb_pocs(e, B->nbuf, B->bpoc, refb);
+    fw_default_shape(e, &fw, refb, B->lag);
     fw.mbtoff_b = (is_ref && m >= 0 && m < 8 && B->bmbtoff_valid[m])
                 ? B->bmbtoff[m] : NULL;                 /* burst-owned */
     for (int c = 0; c < 3; c++) fw.rec[c] = L->rec[c];
@@ -15343,15 +15278,18 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     if (f->aq_off) f->aq_off = G->aq_off;
     if (f->mbqp)   f->mbqp = L->mbqp;
     f->pool = L->pool;
+    L->prog = NULL;
     L->gate.n = 0;
     L->gate.lag = B->lag;
     if (l1_inflight)                        /* gate rows on the anchor's publish */
         L->gate.p[L->gate.n++] = &B->P;
-    /* v5: and on the burst reference B's, in whichever list resolves to it --
- * list 1 for the earlier leaf (its nearest future picture), list 0 for the
- * later one (its nearest past). Same LAG budget, same clamp. */
-    if (C->refb_slot && (&e->dpb[l1] == C->refb_slot || &e->dpb[l0] == C->refb_slot))
-        L->gate.p[L->gate.n++] = &C->rprog;
+    /* and on every reference B of the burst that either list names */
+    for (int k = 0; k < C->nrprog; k++)
+        for (int i = -1; i < L->l0n; i++)
+            if ((i < 0 ? e->ref1_poc : L->l0poc[i]) == C->rprog[k].slot->poc) {
+                L->gate.p[L->gate.n++] = &C->rprog[k];
+                break;
+            }
     if (L->gate.n) {
         f->row_gate = stair_row_gate;       /* blocking (serial fallback) */
         f->row_ready = stair_row_ready;     /* non-blocking (pool claim gate) */
@@ -15544,8 +15482,6 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
  * API thread). The FIRST B of a burst always list-1-references the anchor,
  * so its completion implies every anchor row is published (its last row
  * gated on pub == hmb) -> the anchor's replay is due now. */
-    if (stair_refb_join(e, B) < 0)          /* v5: its NAL precedes this leaf's */
-        return -1;
     stair_record_anchor_out(B);
     stair_record_replay(B, f->rec, L->disp, L->raw);
     g_ew_site = 9;
@@ -15584,78 +15520,60 @@ static int stair_run_b(yah264_encoder_t *e, struct stair_burst *B,
     return 0;
 }
 
-/* v5 reference-B runner: the anchor runner's shape, on a leaf. Its analyze is a
- * gated job on the shared pool (its own list-1 is the in-flight anchor). The
- * workers trail its rows as they finish and this thread trails the rest, and the
- * entropy emit starts after the last one -- the CAVLC intra path rewrites
- * the motion field the trailing bS and colmv reads walk. Everything it touches
- * is leaf-private plus its DPB slot's content, so it overlaps its own leaves
- * freely. */
-static void stair_refb_runner_task(void *arg)
+/* One B of a pipelined burst. A reference B runs like the anchor: the workers
+ * trail its rows and this thread the rest. The emit comes after the last one,
+ * since the CAVLC intra path rewrites the motion field the trailing reads. */
+static void stair_leaf_task(void *arg)
 {
-    /* The CHAIN, not the encoder: finding the leaf through e->st->refb_pipe
- * does not work once the pipeline is per chain, because that pointer stops
- * naming one thing. Submitting the chain it belongs to leaves nothing to
- * resolve. */
-    struct stair_chain *C = arg;
-    struct fpipe_leaf *L = C->refb_pipe;
+    struct fpipe_leaf *L = arg;
+    if (!L->prog) {
+        fpipe_leaf_task(L);
+        return;
+    }
     y264_frame_t *f = &L->f;
     y264_me_set_hpel((const y264_hpel_ref_t *)f->hpel_ctx, f->hpel_n, f->hpel_stride);
     y264_emit_job_t *job = y264_frame_analyze(f);
-    stair_trail_finish(&C->rprog);
+    stair_trail_finish(L->prog);
     emit_picture(f, job, &L->hdr, &L->bs, &L->cb, L->cabac, &L->sm);
     L->size = slice_map_bytes(&L->sm);
 }
 
-/* Launch the burst's reference B into its own pipeline and RETURN. Its rows
- * become consumable one at a time (deblock -> borders -> DPB hpel band -> colmv
- * -> publish), so the leaves that follow in coding order start against its
- * watermark instead of its completion. The DPB bookkeeping already ran at its
- * prep (v4's commit_begin); the runner commits the content and then fires the
- * burst's refb_done. */
-static void stair_launch_refb(yah264_encoder_t *e, struct stair_burst *B,
-                              struct fpipe_leaf *L)
+/* Wait for plan entry i, then record its NALs and its replay. */
+static int stair_leaf_join(struct stair_burst *B, struct stair_chain *C, int i)
 {
-    struct stair_chain *C = stair_ch(e->st, B);
-    /* In a recycled slot the rows would overwrite the half-pel planes of the
-     * picture it held, which this B and its anchor may still be searching. The
-     * runner then trails them all after the analysis. */
-    if (L->commit_fresh) {
-        L->f.row_done = stair_row_done;
-        L->f.row_tail = stair_trail;
-        L->f.row_done_ctx = &C->rprog;
+    struct fpipe_leaf *L = C->leaf[i];
+    ntp_bg_sync(C->run[i]);
+    L->commit_slot = NULL;
+    if (L->size == 0) {
+        slice_overflow_warn();              /* CAVLC overflow */
+        return -1;
     }
-    C->refb_pipe = L;
-    ntp_bg_submit(C->brunner, stair_refb_runner_task, C);
-}
-
-/* Retire the pipelined reference B, in coding order: it precedes every leaf of
- * its mini-GOP, so its NAL and recon replay are recorded before theirs (the
- * callers below join it just before their own stash). Its content commit and
- * the refb_done fire happened inside the runner. */
-static int stair_refb_join(yah264_encoder_t *e, struct stair_burst *B)
-{
-    struct stair_chain *C = stair_ch(e->st, B);
-    struct fpipe_leaf *L = C->refb_pipe;
-    if (!L)
-        return 0;
-    /* Clear only AFTER the syncs: the runner task reads C->refb_pipe when it
- * picks the task up, which may not have happened yet. */
-    STPROF(B, TP_ANALYZE, {
-        ntp_bg_sync(C->brunner);
-    });
-    C->refb_pipe = NULL;
-    C->refb_slot = NULL;
-    L->commit_slot = NULL;                  /* the runner committed the content */
-    if (L->size == 0)
-        { slice_overflow_warn(); return -1; }                          /* CAVLC overflow (mirrors serial) */
-    /* The reference B's last row gated on the anchor's full publish, so the
- * anchor's replay is due now (coding order: anchor, ref B, leaves). */
     stair_record_anchor_out(B);
-    if (stair_stash_picture(B, 2, L->g.rbsp, &L->sm, L->disp) < 0)
+    if (stair_stash_picture(B, B->plan[i].is_ref ? 2 : 0, L->g.rbsp, &L->sm, L->disp) < 0)
         return -1;
     stair_record_replay(B, L->f.rec, L->disp, L->raw);
     return 0;
+}
+
+/* Run every B of the burst at once, rows gated on the pictures they read. */
+static int stair_run_all(struct stair_burst *B, struct stair_chain *C)
+{
+    int done = 0, r = 0;
+    for (int i = 0; i < B->nplan; i++) {
+        struct fpipe_leaf *L = C->leaf[i];
+        if (L->prog && L->commit_fresh) {
+            L->f.row_done = stair_row_done;
+            L->f.row_tail = stair_trail;
+            L->f.row_done_ctx = L->prog;
+        } else if (L->prog) {
+            /* a recycled slot: its old picture's readers must be done before
+             * the rows overwrite its half-pel planes */
+            while (done < i) r |= stair_leaf_join(B, C, done++);
+        }
+        ntp_bg_submit(C->run[i], stair_leaf_task, L);
+    }
+    while (done < B->nplan) r |= stair_leaf_join(B, C, done++);
+    return r;
 }
 
 /* One B of the burst, sync flavour: serial prep + encode, interleaved (the v3
@@ -15710,8 +15628,6 @@ static int stair_run_pair(yah264_encoder_t *e, struct stair_burst *B,
     ntp_bg_submit(C->bemit, fpipe_leaf_task, L1);
     STPROF(B, TP_ANALYZE, fpipe_leaf_task(L0));
     ntp_bg_sync(C->bemit);
-    if (stair_refb_join(e, B) < 0)      /* v5: its NAL precedes the pair's */
-        return -1;
     for (int k = 0; k < 2; k++) {
         struct fpipe_leaf *L = k ? L1 : L0;
         if (L->size == 0)
@@ -15784,6 +15700,22 @@ static int stair_plan_hier(struct stair_bent *pl, int n, int a, int b, int depth
     return stair_plan_hier(pl, n, m + 1, b, depth + 1);
 }
 
+/* The POCs of a run's pipelined reference B's, in coding order, then -1. A pure
+ * function of the run and the parameters: the clamps key on it. Longer runs
+ * only pipeline with the wide window and the picture pool behind them. */
+static void stair_refb_pocs(const yah264_encoder_t *e, int nbuf, const int *bpoc,
+                            int poc[Y264_STAIR_NREFB])
+{
+    struct stair_bent plan[8];
+    int n = 0, np = 0;
+    if (nbuf >= 2 && (nbuf <= 3 || (nbuf <= 7 && e->stair_capped && stair_wide_e(e) &&
+                                    stair_wide_rc_ok(e))))
+        np = stair_plan_hier(plan, 0, 0, nbuf, 1);
+    for (int i = 0; i < np; i++)
+        if (plan[i].is_ref) poc[n++] = bpoc[plan[i].m];
+    while (n < Y264_STAIR_NREFB) poc[n++] = -1;
+}
+
 /* How many of a full mini-GOP's B's the pyramid marks as references -- the DPB
  * window term (SPS sizing) and the bag-pool term (dpbp_open) both read the
  * coding plan so they cannot drift from it. */
@@ -15829,12 +15761,8 @@ static void stair_col_apply(yah264_encoder_t *e, struct stair_burst *B,
  * nodes references and leaves not, so 7 B's commit 3 references, not 7, and
  * sizing on bframes would have over-allocated by a third at the widest shape.
  *
- * K*(1+nrefb) is 6 at bframes 2 and 3, 12 at bframes 7. Measured high-water
- * across 3 clips x bframes 2/3/7 x keyint 30/60/250 x t8/t18 x BDEPTH on/off is
- * 5, 5 and 11 -- one below the ceiling in every case, because the ceiling counts
- * the bag a recycle is about to take and the peak is read after it is parked.
- * The bound is tight, which is the reason to keep the exhaustion fallback
- * rather than to trust the arithmetic.
+ * That is 6 at bframes 2 and 3, 8 at bframes 7. Measured high-water at bframes
+ * 2 and 3 is one below it, so keep the exhaustion fallback.
  *
  * Never grown afterwards. A realloc under concurrent chains is the defect this
  * codebase already tracks in hpel_ensure_ws, and one of those is enough. */
@@ -15909,7 +15837,7 @@ static void dpbp_open(yah264_encoder_t *e, size_t mvcount)
     if (!stair_wide_e(e) || !stair_wide_rc_ok(e))
         return;
     int nrefb = stair_plan_nrefb(brun(e->param.bframes));
-    int want = Y264_STAIR_K * (1 + nrefb);
+    int want = stair_depth(e) * (1 + nrefb);
     if (want > Y264_DPB_POOL_MAX) want = Y264_DPB_POOL_MAX;
     for (int i = 0; i < want; i++) {
         struct dpb_bag *g = &e->dpbp_free[i];
@@ -16014,18 +15942,11 @@ static void stair_chain(yah264_encoder_t *e, struct stair_burst *B)
                 rb = -1;
             else if (en->is_ref) {
                 L->commit_slot = stair_dpb_commit_begin(e, L, B->bpoc[en->m], B);
-                if (B->bdepth && i == 0) {  /* v5: the leaves' preps gate on it */
-                    C->refb_slot = L->commit_slot;
-                    /* v6: ARM the watermark here, not at stair_launch_refb in
- * phase 2. serial_fire below releases the next anchor's
- * launch, and that launch may install a row gate on this
- * rprog. Arming it in phase 2 would leave the PREVIOUS
- * occupant of this chain slot visible to the gater at
- * pub == hmb -- a gate that opens instantly on a picture
- * that has not started a row. It is the same
- * recycled-watermark hazard stair_launch already handles for
- * the anchor's own pub, arriving one ring deeper. */
-                    stair_prog_reset(&C->rprog, &L->f, L->commit_slot,
+                if (B->bdepth) {
+                    /* Armed before serial_fire, which releases a launch that
+ * may gate on it: the slot's last occupant left pub == hmb. */
+                    L->prog = &C->rprog[C->nrprog++];
+                    stair_prog_reset(L->prog, &L->f, L->commit_slot,
                                      L->l0poc, L->l0n, L->l1poc0, B);
                 }
             }
@@ -16063,18 +15984,18 @@ static void stair_chain(yah264_encoder_t *e, struct stair_burst *B)
  * whose phase 2 is at this same line waiting for me. */
             struct stair_burst *F = B->rbgate_of;
             if (F && atomic_load(&F->seq) == B->rbgate_seq &&
-                atomic_load(&F->refb_done) < F->nrefb) {
+                atomic_load(&F->refb_done) < B->rbgate_n) {
                 pthread_mutex_lock(&F->P.pmx);
-                while (atomic_load(&F->refb_done) < F->nrefb &&
+                while (atomic_load(&F->refb_done) < B->rbgate_n &&
                        atomic_load(&F->seq) == B->rbgate_seq)
                     pthread_cond_wait(&F->P.pcv, &F->P.pmx);
                 pthread_mutex_unlock(&F->P.pmx);
             }
             /* Phase 2: the encodes, coding order; sibling pairs concurrent. */
-            for (int i = 0; i < B->nplan && rb == 0; i++) {
-                if (B->bdepth && B->plan[i].is_ref) {
-                    stair_launch_refb(e, B, C->leaf[i]);   /* v5: streams */
-                } else if (B->plan[i].pair == 1 ||
+            if (B->bdepth)
+                rb = stair_run_all(B, C);
+            else for (int i = 0; i < B->nplan && rb == 0; i++) {
+                if (B->plan[i].pair == 1 ||
                            (!B->plan[i].is_ref &&
                             i + 1 < B->nplan && !B->plan[i + 1].is_ref)) {
                     rb = stair_run_pair(e, B, C->leaf[i], C->leaf[i + 1]);
@@ -16129,11 +16050,11 @@ static void stair_chain(yah264_encoder_t *e, struct stair_burst *B)
     /* And any ROW GATER on the reference-B watermark, for the same reason one
  * launch further out: the arm happens at prep, the runner that drives it to
  * hmb in phase 2, and a bail between the two writes no rows at all.
- * stair_join_compute above has already synced its runner (via
- * stair_refb_join) when there was one, so "no more rows are coming" holds
- * here whether or not it ever ran. */
+ * stair_run_all has already synced their runners when there were any, so "no
+ * more rows are coming" holds here whether or not they ever ran. */
     if (B->async && B->bdepth)
-        stair_pub_finish(&C->rprog, e->height_in_mbs);
+        for (int k = 0; k < B->nrefb; k++)
+            stair_pub_finish(&C->rprog[k], e->height_in_mbs);
 }
 
 /* The task carries the BURST: a chain running concurrently with the arrival
@@ -16161,7 +16082,7 @@ static int stair_async_ready(yah264_encoder_t *e)
  * engagement test in stair_run_burst reads a leaf count before the
  * launch commits to a slot, and a per-chain bring-up would make
  * engagement depend on the ring's phase rather than on the encode. */
-        for (int c = 0; ok && c < Y264_STAIR_K; c++) {
+        for (int c = 0; ok && c < st->depth; c++) {
             struct stair_chain *C = &st->chain[c];
             ok = (C->driver = ntp_bg_create_named("y264-driver")) != NULL;
             for (int k = C->nleaf; ok && k < nspare; k++) {
@@ -16186,7 +16107,7 @@ static int stair_async_ready(yah264_encoder_t *e)
                     }
             }
         }
-        for (int k = 0; ok && k < Y264_STAIR_K; k++) {
+        for (int k = 0; ok && k < st->depth; k++) {
             struct stair_burst *B = &st->bur[k];
             B->asrc[0] = plane_alloc(e->padded_w, e->padded_h, Y264_LUMA_BORDER, e->pvmul);
             B->asrc[1] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h,
@@ -16213,10 +16134,13 @@ static int stair_async_ready(yah264_encoder_t *e)
  * progress. Failure is not fatal (that burst falls back to the
  * run-to-completion reference B), so it never clears `ok`, and it is
  * per chain for the same reason as everything above it. */
-        for (int c = 0; ok && stair_bdepth_on() && c < Y264_STAIR_K; c++) {
+        for (int c = 0; ok && stair_bdepth_on() && c < st->depth; c++) {
             struct stair_chain *C = &st->chain[c];
-            C->brunner = ntp_bg_create_named("y264-brunner");
-            C->bdepth_ok = C->brunner && stair_prog_init(&C->rprog, e);
+            C->bdepth_ok = 1;
+            for (int k = 0; k < nspare; k++)
+                C->bdepth_ok &= (C->run[k] = ntp_bg_create_named("y264-brunner")) != NULL;
+            for (int k = 0; k < stair_plan_nrefb(nspare); k++)
+                C->bdepth_ok &= stair_prog_init(&C->rprog[k], e);
         }
         /* hpel_ensure_ws grows e->hpel_scratch_ws with an unlocked realloc, and
  * a leaf's DPB content commit calls hpel_build_ref_on from a chain
@@ -16258,8 +16182,8 @@ static int stair_async_ready(yah264_encoder_t *e)
 static const struct stair_burst *stair_col_src_get(const struct stair_ctx *st,
                                                    int poc)
 {
-    for (int i = 0; i < Y264_STAIR_K; i++) {
-        int k = (st->cur - i + Y264_STAIR_K) % Y264_STAIR_K;
+    for (int i = 0; i < st->depth; i++) {
+        int k = (st->cur - i + st->depth) % st->depth;
         const struct stair_burst *F = &st->bur[k];
         if (atomic_load_explicit(&F->live, memory_order_acquire) && F->poc == poc &&
             F->col_src)
@@ -16311,13 +16235,13 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
     B->nrefb = 0;
     for (int i = 0; i < B->nplan; i++) B->nrefb += B->plan[i].is_ref;
     B->rbgate_of = NULL;
-    /* v5: pipeline this burst's reference B when the shape is one the leaf
- * clamp surface covers -- exactly one reference B, at plan entry 0, which
- * every leaf of the mini-GOP references. The clamp itself is keyed on the
- * same shape and applies whether or not this engages. */
+    /* v5: pipeline this burst's B's. Its reference B's need the picture pool
+ * when there are several: in a recycled slot each waits for the B's before it. */
+    int refb[Y264_STAIR_NREFB];
+    stair_refb_pocs(e, e->nbuf, e->bpoc, refb);
     B->bdepth = async && stair_bdepth_on() && stair_ch(st, B)->bdepth_ok &&
-                stair_refb_poc(e->nbuf, e->bpoc) >= 0 &&
-                B->nrefb == 1 && B->nplan > 0 && B->plan[0].is_ref;
+                refb[0] >= 0 && (B->nrefb == 1 || e->dpbp_n > 0);
+    B->refb_poc0 = refb[0];
     /* Capture the burst's B bank. Sync bursts alias the arrival-side arrays
  * (nothing arrives mid-burst); an async burst swaps the plane/seed buffers
  * with the spare set so later arrivals fill fresh memory. */
@@ -16493,16 +16417,15 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
  * allowed to be runtime because it can only ever make us wait MORE.
  * Without it that reference B has no per-row publish at all -- it
  * commits its content in one step inside stair_run_b -- so there is no
- * watermark to gate on and the wait is the only correct mechanism.
- * That is every mini-GOP with more than one reference B (bframes 4-7). */
+ * watermark to gate on and the wait is the only correct mechanism. */
         int gated = wp && F == st->fly && F->bdepth &&
                     stair_refbgate_elig(e) &&
-                    stair_refb_poc(F->nbuf, F->bpoc) >= 0 &&
-                    stair_refb_poc(F->nbuf, F->bpoc) == e->refb_hist[0];
+                    F->refb_poc0 == e->refb_hist[0];
         if (gated) {
             wp = 0;
             B->rbgate_of = F;
             B->rbgate_seq = atomic_load(&F->seq);
+            B->rbgate_n = F->nrefb;
         }
         if (!(wp || col))
             continue;
@@ -16626,7 +16549,8 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
  * same per-row guarantee (final luma 16j+13, hpel 16j+10, chroma 8j+6)
  * that makes the bound hold against an anchor. */
         if (B->rbgate_of)
-            B->gate.p[B->gate.n++] = &stair_ch(st, B->rbgate_of)->rprog;
+            for (int k = 0; k < B->rbgate_of->nrefb; k++)
+                B->gate.p[B->gate.n++] = &stair_ch(st, B->rbgate_of)->rprog[k];
         B->f.row_gate_ctx = &B->gate;
     } else {
         B->gate.n = 0;
@@ -16644,7 +16568,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
  * is the whole point: the wait moves further from the arrival side.
  * Steady state it is long done; it binds only when arrivals outpace the
  * chains (e.g. the flush loop). */
-    struct stair_burst *gater = wide ? &st->bur[(slot + 1) % Y264_STAIR_K]
+    struct stair_burst *gater = wide ? &st->bur[(slot + 1) % st->depth]
                                      : st->fly;
     if (gater && (!wide ||
                   atomic_load_explicit(&gater->live, memory_order_acquire))) {
@@ -16656,11 +16580,8 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
     stair_prog_reset(&B->P, &B->f, B->slot, B->l0poc, B->l0n, B->l1poc0, NULL);
     e->prev_anchor_poc2 = e->prev_anchor_poc;   /* never an IDR on this path */
     e->prev_anchor_poc = poc;
-    /* v6, and the ordering is the whole point: this anchor's own prep above read
- * refb_hist[0..K-2] as its live PREDECESSORS' reference B's, and the leaves
- * that prep after this read [1..K-1] as the same set with their own burst
- * pushed in front. One push, two windows. */
-    refb_hist_push(e, stair_refb_poc(B->nbuf, B->bpoc));
+    /* after this anchor's own prep, which read its predecessor's */
+    refb_hist_set(e, B->nbuf);
     e->mbtree_apply = 0;                    /* B->f captured mbtree_off already */
     /* Launch order, before `live`. SEQ FIRST, THEN the reference-B watermark
  * reset, and seq_cst on both: a chain-side v6 waiter asks "is slot X still
@@ -16690,8 +16611,7 @@ static void stair_chain_arm(struct stair_ctx *st, struct stair_burst *B)
     C->pend = NULL;                     /* B->col_restore was reset at its launch */
     C->lparity = 0;
     C->serial_done = 0;
-    C->refb_pipe = NULL;
-    C->refb_slot = NULL;
+    C->nrprog = 0;
     for (int k = 0; k < C->nleaf; k++)  /* defensive: no stale pending commit */
         if (C->leaf[k]) C->leaf[k]->commit_slot = NULL;
 }
@@ -16731,8 +16651,8 @@ static int stair_run_burst(yah264_encoder_t *e, size_t *off,
  * rcp entry slides every later fill onto the wrong frame. */
         int keep = e->vbv_lag > 0 ? 1 : e->rcp_lag;
         for (int n = st->nlive; n > keep; n--) {
-            int k = (st->cur - n + 1) % Y264_STAIR_K;
-            if (k < 0) k += Y264_STAIR_K;
+            int k = (st->cur - n + 1) % st->depth;
+            if (k < 0) k += st->depth;
             if (stair_drain_anchor(e, off, &st->bur[k]) < 0)
                 return -2;
         }
@@ -16771,7 +16691,7 @@ static int stair_run_burst(yah264_encoder_t *e, size_t *off,
         return -2;
     /* The ring is the throttle: a launch waits only when the slot it needs is
  * still held by an undrained burst, which is K launches back. */
-    while (wide && st->nlive >= Y264_STAIR_K)
+    while (wide && st->nlive >= st->depth)
         if (stair_drain(e, off) < 0)
             return -2;
     struct stair_burst *B = stair_launch(e, src, poc, async, wide);
@@ -17641,7 +17561,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
             dpb_reset(e);
             col_reset(e);                           /* break the temporal-MV chain */
             anchor_srcsum_reset(e);                 /* POC restarts: no stale key */
-            refb_hist_reset(e);                     /* and the reference-B half */
+            refb_hist_set(e, 0);                    /* and the reference-B half */
             e->frame_num = 0;                       /* next_frame_num is 0 after reset */
             e->cur_ref_l0_fn = -1;                  /* IDR: no list0 reorder */
         } else {
@@ -17688,8 +17608,9 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
         /* v3 depth: cache this anchor's source-luma DC now (serial time); it
  * becomes the NEXT P's wp-estimate substitute for this anchor's recon.
  * Assigned after this frame's own prep consumed the previous value. */
-        uint64_t newsum = 0, refbsum = 0;
-        int have_newsum = 0, refbpoc = -1;
+        uint64_t newsum = 0, refbsum[Y264_STAIR_NREFB];
+        struct wp_stat refbst[Y264_STAIR_NREFB] = { { 0.0, 0.0, 0 } };
+        int have_newsum = 0, refbpoc[Y264_STAIR_NREFB] = { -1, -1, -1 };
         if (stair_clamp_on(e)) {
             newsum = src_luma_sum(e, src_planes[0]);
             have_newsum = 1;
@@ -17697,12 +17618,16 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * later anchor clamps it in list 0 and so needs the same substitute
  * for a recon it cannot finish reading. Computed HERE, before
  * stair_launch swaps the arrival-side B planes out to the chain's
- * spare bank: after that e->bplane names the next burst's memory.
- * Index 1 because stair_refb_poc's shape test is bpoc[1]. */
+ * spare bank: after that e->bplane names the next burst's memory. */
             if (stair_bdepth_on() && !is_idr)
-                refbpoc = stair_refb_poc(e->nbuf, e->bpoc);
-            if (refbpoc >= 0)
-                refbsum = src_luma_sum(e, e->bplane[1][0]);
+                stair_refb_pocs(e, e->nbuf, e->bpoc, refbpoc);
+            for (int k = 0; k < Y264_STAIR_NREFB; k++)
+                for (int i = 0; i < e->nbuf; i++)
+                    if (e->bpoc[i] == refbpoc[k]) {
+                        refbsum[k] = src_luma_sum(e, e->bplane[i][0]);
+                        if (srcsum_slots(e) > Y264_STAIR_K)
+                            plane_stat_sub(e->bplane[i][0], e->width, e->height, e->pstride[0], 0, &refbst[k]);
+                    }
         }
         /* Staircase: a P anchor with buffered B's is the mini-GOP shape the
  * pipeline overlaps. Not engaged (-1) falls through to the serial
@@ -17716,9 +17641,9 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
                 return -1;
             if (sr == 0) {
                 if (have_newsum)
-                    anchor_srcsum_put(e, poc, newsum);
-                if (refbpoc >= 0)               /* coding order: anchor, then its ref B */
-                    anchor_srcsum_put(e, refbpoc, refbsum);
+                    anchor_srcsum_put(e, poc, newsum, 0.0);
+                for (int k = 0; k < Y264_STAIR_NREFB && refbpoc[k] >= 0; k++)
+                    anchor_srcsum_put(e, refbpoc[k], refbsum[k], refbst[k].var);
                 e->nbuf = 0;
                 e->frame_count++;
                 *offp = off;
@@ -17742,11 +17667,11 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * staircase launch -- the clamp it keys has to be the same function of
  * coding order whichever path coded the frame, or a serial fallback
  * would produce different bits from an engaged run. */
-        refb_hist_push(e, is_idr ? -1 : stair_refb_poc(e->nbuf, e->bpoc));
+        refb_hist_set(e, is_idr ? 0 : e->nbuf);
         if (have_newsum)
-            anchor_srcsum_put(e, poc, newsum);
-        if (refbpoc >= 0)
-            anchor_srcsum_put(e, refbpoc, refbsum);
+            anchor_srcsum_put(e, poc, newsum, 0.0);
+        for (int k = 0; k < Y264_STAIR_NREFB && refbpoc[k] >= 0; k++)
+            anchor_srcsum_put(e, refbpoc[k], refbsum[k], refbst[k].var);
         if (code_b_hier(e, 0, e->nbuf, 1, &off, mc, open_key) < 0)
             return -1;
         e->nbuf = 0;

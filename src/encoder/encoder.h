@@ -96,9 +96,8 @@ struct mbt_memo {
  * has been retired by construction. --ref decides whether the older of those
  * K-1 is REACHABLE from a list 0; it does not change how many there are.
  *
- * Two clamp slots per burst: its anchor and its reference B, both of which
- * a deep enough list 0 reaches while they stream. */
-_Static_assert(Y264_STAIR_HOPS == (Y264_STAIR_K - 1) + 1,
+ * The newest of them also has its reference B's in the set. */
+_Static_assert(Y264_STAIR_HOPS == (Y264_STAIR_K - 1) + Y264_STAIR_NREFB,
                "the clamp set is exactly as deep as the burst ring allows");
 
 /* Ceiling on the picture-buffer pool (struct dpb_bag below). The arithmetic
@@ -467,24 +466,11 @@ struct yah264_encoder {
  * which is also what an IDR leaves behind (POC restarts there, so the
  * previous GOP's anchor is not a key any more). */
     int      prev_anchor_poc2;
-    /* The same history for recent bursts' REFERENCE B's -- the other half
- * of the list-0 clamp set. A burst's reference B is coded right after its
- * anchor and so outranks every older picture on FrameNum, which puts it at
- * index 0 or 1 of every later P slice's list 0 at --ref >= 2: the nearest
- * streaming picture an anchor reads, not the furthest.
- *
- * Only [0] is read (the immediate predecessor's, which is the only burst
- * whose reference B an anchor row-gates against -- see stair_refbgate_elig).
- * A P anchor preps BEFORE its own launch pushes, so [0] names its
- * predecessor there. The array is K deep because that is what the push
- * costs anyway and a future round that reaches further wants the history to
- * already be there rather than to re-derive when it was safe to keep.
- *
- * Kept beside prev_anchor_poc on the same two paths and reset the same way
- * at an IDR, so it is coding-order state and never a function of what was
- * live. -1 = that burst had no single reference B (stair_refb_poc's shape
- * test, which is exactly the nrefb == 1 shapes). */
-    int      refb_hist[Y264_STAIR_K];
+    /* The POCs of the previous burst's reference B's, coding order, then -1 (see
+ * stair_refb_pocs): the pictures at the front of a P's list 0 at --ref >= 2
+ * while they stream. Kept beside prev_anchor_poc and reset with it at an IDR,
+ * so it is coding-order state, never a function of what was live. */
+    int      refb_hist[Y264_STAIR_NREFB];
     /* Y264_WEIGHTP_STAT: P slices prepped, P slices that carried any weight at
  * all, P slices that spent a duplicate slot on one (--weightp 2), and P
  * slices that carried ref 0 plain for letterbox bars (stat_wp_bar). The
@@ -504,8 +490,9 @@ struct yah264_encoder {
  * reachable once lookups stop being "the newest".
  *
  * Reference B's are cached here too (same substitution, same POC key), so a
- * burst can contribute an anchor AND a reference B. */
-    struct { int poc; uint64_t sum; int valid; } anchor_srcsum[2 * Y264_STAIR_K];
+ * burst can contribute an anchor and up to three reference B's, those of a run
+ * past 3 with their variance (0: not kept). */
+    struct { int poc; uint64_t sum; double var; int valid; } anchor_srcsum[2 * Y264_STAIR_K];
     int      anchor_srcsum_w;   /* next ring slot to write */
     int      cur_b_depth;       /* temporal depth of the B being coded (0 = anchor) */
     int      since_idr;         /* frames since the last key (managed; scenecut resets) */

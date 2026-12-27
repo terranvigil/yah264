@@ -82,7 +82,8 @@ int main(int argc,char**argv)
     { const char *v=getenv("RECONCMP_VBV");     /* <maxrate>:<bufsize>, kbit */
       if(v&&*v&&sscanf(v,"%d:%d",&pm.rc.vbv_maxrate,&pm.rc.vbv_bufsize)!=2){
           fprintf(stderr,"bad RECONCMP_VBV\n"); return 1; } }
-    pm.bframes=3; pm.threads=threads;
+    { const char *v=getenv("RECONCMP_BFRAMES"); pm.bframes=v&&*v?atoi(v):3; }
+    pm.threads=threads;
     { const char *k=getenv("RECONCMP_KEYINT"); if(k&&*k) pm.keyint=atoi(k); }
     { const char *r=getenv("RECONCMP_REF"); if(r&&*r) pm.ref=atoi(r); }
     /* RECONCMP_DIRECT=temporal: arm the B direct mode from the environment, so

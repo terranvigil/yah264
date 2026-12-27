@@ -29,9 +29,9 @@ static inline int y264_size_class(int w, int h)
  * bursts, so at the moment an anchor preps at most K-1 of its predecessors are
  * still live, and that bound is a property of the ring, not of --ref.
  *
- * Plus one for the IMMEDIATE predecessor's REFERENCE B, which a deep list 0
- * reaches ahead of both anchors (it is coded after its anchor, so it outranks
- * them on FrameNum). Only the immediate predecessor's, not every live burst's --
+ * Plus the IMMEDIATE predecessor's reference B's, up to three in a run of 7,
+ * which a deep list 0 reaches ahead of both anchors (they are coded after their
+ * anchor, so they outrank it on FrameNum). Only the immediate predecessor's --
  * see the row-gate reasoning at encoder.c's stair_refbgate_elig.
  *
  * The set is therefore not "newest-first" in any meaningful sense -- a
@@ -41,7 +41,8 @@ static inline int y264_size_class(int w, int h)
  * Deliberately declared here rather than pulled from encoder.h -- mbcode.h
  * is the encoder-facing side of the frame contract and does not include the
  * encoder's private header. */
-#define Y264_STAIR_HOPS 3
+#define Y264_STAIR_NREFB 3
+#define Y264_STAIR_HOPS (2 + Y264_STAIR_NREFB)
 
 /* Per-frame coding context. The encoder fills this, then calls y264_frame_encode
  * which writes the slice data and leaves the reconstructed frame in rec[]. */

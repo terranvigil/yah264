@@ -214,8 +214,8 @@ doesn't change, because the domain only decides which worker runs a row.
 
 The reference staircase is always on. It lets a frame start before its
 reference finishes, with its rows held at least 4 macroblock rows behind
-(`Y264_STAIR_LAG`). When a worker finishes a row of a P frame, or of the
-reference B in a run of 2 or 3 B frames, it also deblocks
+(`Y264_STAIR_LAG`). When a worker finishes a row of a P frame, or of a
+reference B in a run of 2 or more B frames, it also deblocks
 the rows that are now ready for it, extends their borders, builds their
 half-pel planes and publishes them. Only one worker does this at a time, in row
 order. If another worker is already doing it, that worker picks up the new row
@@ -246,7 +246,9 @@ A reference B publishes row by row only if it got its own set of picture
 buffers. Without one, as under a bitrate with a VBV, it takes over the half-pel
 planes of the picture it replaces in the reference window. Its own later rows
 may still be searching that picture. Those B frames publish all their rows once
-their analysis is done.
+their analysis is done. A run of 4 to 7 B frames needs that set to overlap at all.
+Under any VBV, capped CRF included, it doesn't get one, so it codes one B frame or
+pair at a time and the next P waits for the whole run.
 
 The open-time lag is the one input to the bits that follows the pool width. The
 `lag_threads` parameter (`--lag-threads N`) sizes it for a pool of at most N
@@ -263,11 +265,13 @@ paths and a library caller that leaves `threads` and `frame_threads` at 0 use
 over its own instances, sets `lag_threads` itself. An explicit `--threads`, a nonzero
 `--lag-threads` or `--gop-threads` turns this off.
 
-With runs of 2 or 3 B frames, a mini-GOP's non-reference B frames can also
-read a reference B that's still running, with up to 3 bursts in flight
-(`Y264_STAIR_K`). The staircase needs B-pyramid and a pool. Some
-[direct modes](b-frames.md) turn it off. Under a VBV each burst finishes before
-the next one starts, except under capped CRF, where two can run at once if
+Without a VBV, all the B frames of a mini-GOP run at once, and so does the next
+P. Each row waits only for the rows it reads in a P or a reference B that's still
+running. Up to 3 bursts are in flight, or 2 with more than 3 B frames
+(`stair_depth`). The staircase needs B-pyramid and a pool. Some
+[direct modes](b-frames.md) turn it off. Under a VBV the B frames of a run of 2 or
+3 still overlap, but each burst finishes before the next one starts. The exception
+is capped CRF with up to 3 B frames, where two bursts can run at once if
 [the buffer has room for both](rate-control.md#rate-control-under-frame-threading).
 
 ### GOP-parallel workers
@@ -494,6 +498,7 @@ bound yet).
 | a row starts several cells behind the row above | It stalls less often behind a slightly slower row above. | 2.1% to 2.4% less wall with 4 threads at veryfast, and 0.5% to 1.4% less with 8 at veryfast and medium. No gain with 16 |
 | the worker that finishes a row deblocks and publishes it | A separate thread for that had to be woken for every row, on CPUs the workers already fill. | 0.7% to 1.5% less wall with 8 threads at veryfast, and 1.6% to 3.2% less with 16. No gain with 4 |
 | a reference B publishes its rows too | The B frames that read it start 4 rows behind it. They used to wait for its whole analysis. | 1% to 2% less wall at veryfast with 2 to 8 threads |
+| every B frame of a run at once, up to 7 | A run of 4 to 7 went one B frame or pair at a time, and the next P waited for all its reference B frames. | At medium with `--bframes 7`, uncapped CRF and 16 threads: 16% to 20% less wall at 720p, 10% to 13% at 1080p, 4% to 17% at 4K and 32% to 51% at CIF. Some clips gain nothing, such as riverbed at 1080p. Peak memory over a whole clip is 7% to 35% lower from 720p up. Under a VBV, runs of 4 to 7 still go one B frame or pair at a time |
 | two bursts at once under capped CRF | With one burst at a time the pool had no work at all for 15% to 22% of an 8-thread encode, and workers were busy 50% to 61% of the time against 66% to 77% without the cap. | At veryfast through ffmpeg, with the row above and the wider reference window: 2% to 5% less wall with 2 threads, 7% to 9% with 4 and 12% to 15% with 8. It takes about 120 MB more memory at 1080p |
 | a published row wakes one worker | Waking every idle worker for one ready row sends the rest back to sleep, on CPUs the running rows need. | At veryfast on the EPYC and Graviton4, 4% less wall with 16 threads and 6% to 9% less with 24. No gain with 8, or on the Xeon with 16 |
 | rows claimed in pairs when workers lose CPU time to other threads | A preempted worker stalls every row below it, and pairs halve the handoffs between threads. | Two 8-thread encodes on the same 8 CPUs: 1.2% to 2.1% less wall. One beside a process on half of its 8 CPUs: 3.7% to 4.7% less |
