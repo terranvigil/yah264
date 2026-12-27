@@ -395,28 +395,30 @@ double y264_aq_gain(double mean, double sd, int bpath, int abr)
 #define AQ_FADE_STEP 0.2
 #define AQ_FADE_N    6
 #define AQ_FADE_CUT  16.0
-static double aq_dark_env(int which)
+static double s_aqd[9] = { -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0 };
+static __attribute__((noinline)) void aq_dark_read(double *v)
 {
-    static double v[9] = { -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0 };
-    if (v[0] < 0) {
-        const char *s = y264_env("Y264_AQ_DARK"), *m = y264_env("Y264_AQ_DARK_M"),
-                   *q = y264_env("Y264_AQ_DARK_V"), *b0 = y264_env("Y264_AQ_DARK_B0"),
-                   *b1 = y264_env("Y264_AQ_DARK_B1"), *s0 = y264_env("Y264_AQ_DARK_S0"),
-                   *s1 = y264_env("Y264_AQ_DARK_S1"), *fs = y264_env("Y264_AQ_FADE"),
-                   *fn = y264_env("Y264_AQ_FADE_N");
-        v[1] = m ? atof(m) : AQ_DARK_M;
-        v[2] = q ? atof(q) : AQ_DARK_V;
-        v[3] = b0 ? atof(b0) : AQ_DARK_B0;
-        v[4] = b1 ? atof(b1) : AQ_DARK_B1;
-        v[5] = s0 ? atof(s0) : AQ_DARK_S0;
-        v[6] = s1 ? atof(s1) : AQ_DARK_S1;
-        v[7] = fs ? atof(fs) : AQ_FADE_STEP;
-        v[8] = fn ? atof(fn) : AQ_FADE_N;
-        if (v[8] < 1.0) v[8] = 1.0;
-        double d = s ? atof(s) : AQ_DARK_STR;
-        v[0] = d > 0 ? d : 0.0;
-    }
-    return v[which];
+    const char *s = y264_env("Y264_AQ_DARK"), *m = y264_env("Y264_AQ_DARK_M"),
+               *q = y264_env("Y264_AQ_DARK_V"), *b0 = y264_env("Y264_AQ_DARK_B0"),
+               *b1 = y264_env("Y264_AQ_DARK_B1"), *s0 = y264_env("Y264_AQ_DARK_S0"),
+               *s1 = y264_env("Y264_AQ_DARK_S1"), *fs = y264_env("Y264_AQ_FADE"),
+               *fn = y264_env("Y264_AQ_FADE_N");
+    v[1] = m ? atof(m) : AQ_DARK_M;
+    v[2] = q ? atof(q) : AQ_DARK_V;
+    v[3] = b0 ? atof(b0) : AQ_DARK_B0;
+    v[4] = b1 ? atof(b1) : AQ_DARK_B1;
+    v[5] = s0 ? atof(s0) : AQ_DARK_S0;
+    v[6] = s1 ? atof(s1) : AQ_DARK_S1;
+    v[7] = fs ? atof(fs) : AQ_FADE_STEP;
+    v[8] = fn ? atof(fn) : AQ_FADE_N;
+    if (v[8] < 1.0) v[8] = 1.0;
+    double d = s ? atof(s) : AQ_DARK_STR;
+    v[0] = d > 0 ? d : 0.0;
+}
+static inline double aq_dark_env(int which)
+{
+    if (s_aqd[0] < 0) aq_dark_read(s_aqd);
+    return s_aqd[which];
 }
 
 /* 1 for a macroblock the dark-cut gate counts as bright */
