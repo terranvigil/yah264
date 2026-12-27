@@ -84,6 +84,7 @@ int main(int argc,char**argv)
           fprintf(stderr,"bad RECONCMP_VBV\n"); return 1; } }
     pm.bframes=3; pm.threads=threads;
     { const char *k=getenv("RECONCMP_KEYINT"); if(k&&*k) pm.keyint=atoi(k); }
+    { const char *r=getenv("RECONCMP_REF"); if(r&&*r) pm.ref=atoi(r); }
     /* RECONCMP_DIRECT=temporal: arm the B direct mode from the environment, so
      * the threaded recon gate can reach a path the CLI-only flag otherwise hides. */
     { const char *d=getenv("RECONCMP_DIRECT");

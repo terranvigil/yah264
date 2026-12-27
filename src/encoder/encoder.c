@@ -14737,6 +14737,14 @@ static int dpbp_recycle(yah264_encoder_t *e, struct dpb_entry *d, pixel *rec[3])
     return 1;
 }
 
+static int stair_reads(const struct stair_burst *B, const pixel *plane)
+{
+    for (int k = 0; k < B->nread; k++)
+        if (B->readset[k] == plane)
+            return 1;
+    return B->nread < 0;                    /* overflowed: reads everything */
+}
+
 /* A DPB slot is about to be recycled: its plane buffer is handed to the new
  * picture's writer and its half-pel triple is rebuilt IN PLACE. Those two have
  * different lifetimes, and that is the trap. The PLANE travels with the picture
@@ -14772,11 +14780,7 @@ static void stair_slot_readers_wait(yah264_encoder_t *e, const struct dpb_entry 
             continue;
         if (F->seq >= selfseq)
             continue;                       /* not older: never wait on it */
-        int hit = F->nread < 0;             /* overflowed: reads everything */
-        for (int k = 0; !hit && k < F->nread; k++)
-            if (F->readset[k] == d->plane[0])
-                hit = 1;
-        if (!hit)
+        if (!stair_reads(F, d->plane[0]))
             continue;
         ntp_bg_sync(stair_ch(st, F)->driver);   /* its B chain */
         ntp_bg_sync(F->runner);                 /* its anchor's analyze+emit,
@@ -14784,13 +14788,32 @@ static void stair_slot_readers_wait(yah264_encoder_t *e, const struct dpb_entry 
     }
 }
 
+/* A free slot for a picture of burst `B`, not one that B still reads: with a
+ * long list 0, the picture just evicted can be in B's own lists. The P always
+ * finds one. A reference B may not, which is safe: it rebuilds the slot's
+ * half-pel planes only once every row of its P is analysed. */
+static struct dpb_entry *stair_free_slot(yah264_encoder_t *e, const struct stair_burst *B)
+{
+    struct dpb_entry *first = NULL;
+    for (int i = 0; i < e->dpb_size; i++) {
+        struct dpb_entry *d = &e->dpb[i];
+        if (d->used)
+            continue;
+        if (!stair_reads(B, d->plane[0]))
+            return d;
+        if (!first) first = d;
+    }
+    return first ? first : &e->dpb[0];
+}
+
 /* DPB bookkeeping for the in-flight anchor, done UP FRONT so the B preps can
  * resolve their list-1 reference to it; the slot's CONTENT (recon rows, hpel,
- * colmv) streams in as its rows trail. Mirrors dpb_store's eviction + slot
- * selection EXACTLY (keep in sync). The anchor's write target (captured into
+ * colmv) streams in as its rows trail. Mirrors dpb_store's eviction EXACTLY
+ * (keep in sync). The anchor's write target (captured into
  * st->f.rec at prep, == pre-swap e->rec) becomes the slot's plane; the slot's
  * old buffer becomes the NEXT frame's e->rec, untouched until after the burst. */
-static struct dpb_entry *stair_dpb_begin(yah264_encoder_t *e, int poc)
+static struct dpb_entry *stair_dpb_begin(yah264_encoder_t *e, int poc,
+                                         const struct stair_burst *B)
 {
     int used = 0;
     for (int i = 0; i < e->dpb_size; i++) used += e->dpb[i].used;
@@ -14806,10 +14829,7 @@ static struct dpb_entry *stair_dpb_begin(yah264_encoder_t *e, int poc)
  * the entry actually handed out. */
         if (victim >= 0) e->dpb[victim].used = 0;
     }
-    int slot = -1;
-    for (int i = 0; i < e->dpb_size; i++) if (!e->dpb[i].used) { slot = i; break; }
-    if (slot < 0) slot = 0;
-    struct dpb_entry *d = &e->dpb[slot];
+    struct dpb_entry *d = stair_free_slot(e, B);
     /* Pool first: the retiring picture keeps its buffers and nothing blocks.
  * The wait is the floor for an exhausted (or absent) pool, and it is the
  * path every non-wide encode still takes. */
@@ -15124,7 +15144,7 @@ static int stair_drain_all(yah264_encoder_t *e, size_t *off)
 }
 
 /* Reference-B DPB commit, split in two (v4). BEGIN is the bookkeeping half --
- * dpb_store's eviction + slot selection (keep in sync), the plane swap, and
+ * dpb_store's eviction (keep in sync), the slot pick, the plane swap, and
  * the FrameNum sequence -- everything a later prep's dpb_find / frame_num
  * observes. The async chain runs it at PREP time (mirroring stair_dpb_begin:
  * bookkeeping up front, content trails), so serial_done can fire before any B
@@ -15147,10 +15167,7 @@ static struct dpb_entry *stair_dpb_commit_begin(yah264_encoder_t *e,
             }
         if (victim >= 0) e->dpb[victim].used = 0;
     }
-    int slot = -1;
-    for (int i = 0; i < e->dpb_size; i++) if (!e->dpb[i].used) { slot = i; break; }
-    if (slot < 0) slot = 0;
-    struct dpb_entry *d = &e->dpb[slot];
+    struct dpb_entry *d = stair_free_slot(e, self);
     /* The leaf's write target (already captured into L->f.rec) becomes the
  * slot's plane. Pooled, the leaf's next-burst target comes from the pool
  * and the slot's old buffers are parked; unpooled it is the old in-place
@@ -16635,7 +16652,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
     }
     B->size = 0;
     B->joined = 0;
-    B->slot = stair_dpb_begin(e, poc);      /* bookkeeping now; content trails */
+    B->slot = stair_dpb_begin(e, poc, B);   /* bookkeeping now; content trails */
     stair_prog_reset(&B->P, &B->f, B->slot, B->l0poc, B->l0n, B->l1poc0, NULL);
     e->prev_anchor_poc2 = e->prev_anchor_poc;   /* never an IDR on this path */
     e->prev_anchor_poc = poc;
