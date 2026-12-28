@@ -189,7 +189,7 @@ struct park {
     struct grid g;
     ntp_pool_t *p;
     int nt, hint, hold;
-    _Atomic int idx[NR], owner[3 * 64], init[3 * 64], tails, bad, live, last, other;
+    _Atomic int idx[NR], owner[3 * 64], init[3 * 64], tails, bad, live, last, other, at10;
 };
 static void park_init(void *ctx, int t) { atomic_store(&((struct park *)ctx)->init[t], 1); }
 static void park_tail(void *ctx) { atomic_fetch_add(&((struct park *)ctx)->tails, 1); }
@@ -266,6 +266,13 @@ static int test_park(int nthreads)
     return fail;
 }
 
+/* Row 1 starts once row 0 is in cell 10, so it first stalls at column 9. */
+static void hold_row1(struct park *w, int r, int c)
+{
+    if (r == 0 && c == 10) atomic_store(&w->at10, 1);
+    if (r == 1 && c == 0) park_wait(w, &w->at10);
+}
+
 /* A parked row that becomes ready after a worker's scan and before the worker counts as
  * idle: only the scan before the sleep finds it. The shut gate runs inside the first scan,
  * and row 0 waits there until row 1 is taken up. */
@@ -292,6 +299,7 @@ static void rescan_cell(void *ctx, int t, int r, int c)
 {
     struct rescan *w = ctx;
     (void)t;
+    hold_row1(&w->k, r, c);
     if (r == 0 && c == 10) park_wait(&w->k, &w->go);
     if (r == 0 && c == 24) atomic_store(&w->past, 1), park_wait(&w->k, &w->again);
     if (r == 1) rescan_looks = c < 9;
@@ -334,6 +342,7 @@ static void below_cell(void *ctx, int t, int r, int c)
 {
     struct below *w = ctx;
     (void)t;
+    hold_row1(&w->k, r, c);
     if (r != 0 || c != 10) return;
     for (int n = 1; n <= 2; n++) {          /* row 1 parks, the other wavefront ends, row 2 parks */
         for (int i = 0; i < 3000 && ntp_pool_parks(w->k.p) < n; i++) nap_ms(1);
