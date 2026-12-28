@@ -43,7 +43,9 @@ At `--subme 8` and below, a B macroblock goes through these steps:
    exact SSD screen (`Y264_BSKIP_SCREEN`) settles most answers without
    transforms. At `--trellis 0` and `--subme 6` or below, B uses [the same
    probe as P](motion-and-modes.md#p-macroblock-decision), and the screen covers
-   both.
+   both. Those settings don't skip early from QP 38 when direct blends a zero
+   vector with a moving one and the lookahead saw the zero one's list move more
+   than 4 pixels too.
 3. **Searches.** List 0 searches all active references, counting reference
    bits. List 1 searches one. Bi reuses the list-0 winner's. Seeds are the
    spatial neighbors' vectors, the lowres pair vectors and, when derived, the

@@ -17,6 +17,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - a faint picture that changes every second frame keeps its B frames;
 - 7 B frames cost about what 3 do on text scrolling up, down or back and forth;
 - with one reference --direct auto finds the better mode at a coarse QP;
+- a starved B frame of faint scrolling text takes no skip with a wrong vector;
 - the last B run of a stream costs about what the one before it does;
 - beside a still page B frames cost less than none, across cuts weights cost
   nothing, and on a pan's flashes, darker or clipped, they save a fifth;
@@ -592,6 +593,12 @@ def main():
         encode(enc, src, "--crf", "26", "--frame-stats", stats)
         by = [r["bytes"] for r in sorted(map(json.loads, open(stats)), key=lambda r: r["frame"])]
         check(sum(by[40:]) < 1.4 * sum(by[32:40]), f"text moving down 34 px a frame: {sum(by[40:]) / sum(by[32:40]):.2f}x the bytes in the last 8 frames")
+
+        faint, rec = text(60, 40, 24, step=12)[::-1], os.path.join(d, "r.yuv")
+        write(src, faint)
+        encode(enc, src, "--preset", "veryfast", "--bframes", "3", "--bitrate", "100", "--dump-recon", rec)
+        worst = min(map(psnr, faint, lumas(rec)))
+        check(worst > 36, f"faint text moving down 12 px a frame at 100 kbit/s: worst frame {worst:.1f} dB")
 
         rng = random.Random(1)
         mist = [bytes(100 + rng.randrange(2) for _ in range(W * H)) for _ in range(12)]
