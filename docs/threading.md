@@ -151,14 +151,10 @@ where the stream ends inside its window. All of them do with `--open-gop`, with
 a lead of `bframes` or less, or with a window (`--rc-lookahead`) of less than
 `bframes + 3` frames.
 
-The mb-tree thread reads the next burst's B frames from the lookahead ring. New
-inputs reuse their slots once the encoder has popped them, so from the second
-input on its thread waits for the walk to end. In games at veryfast without a
-rate cap, that takes 16% to 38% of the wall with 8 threads and 52% to 68% with
-16. Most of it costs nothing, because the pool codes the current burst
-meanwhile. The pool has no work for 1% to 3% of the wall, or for 6% to 7% with
-16 threads on the EPYC. Spare slots in the ring would delay the wait, but they
-[didn't pay](#what-didnt-work) under a rate cap.
+The mb-tree thread reads the next burst's B frames from the lookahead ring after
+the encoder has popped them. Without a VBV the ring keeps `bframes + 1` spare
+slots, so new inputs don't reuse those frames until the next anchor, which waits
+for the walk anyway.
 
 ### Cache domains
 
@@ -503,6 +499,7 @@ bound yet).
 | a published row wakes one worker | Waking every idle worker for one ready row sends the rest back to sleep, on CPUs the running rows need. | At veryfast on the EPYC and Graviton4, 4% less wall with 16 threads and 6% to 9% less with 24. No gain with 8, or on the Xeon with 16 |
 | rows claimed in pairs when workers lose CPU time to other threads | A preempted worker stalls every row below it, and pairs halve the handoffs between threads. | Two 8-thread encodes on the same 8 CPUs: 1.2% to 2.1% less wall. One beside a process on half of its 8 CPUs: 3.7% to 4.7% less |
 | the next anchor's mb-tree computed while the current burst is coded | The thread that launches the bursts spent 12% to 19% of a capped encode on it with 8 and 16 threads, while most of the pool was idle. | Games at 1080p, veryfast, capped CRF, EPYC and Graviton4: 11% to 12% less wall with 8 threads and 16% to 19% less with 16. Without a cap, riverbed took 2% to 3% less with 8 threads and games changed by 2% at most. With 16 threads on the EPYC, veryfast took 1% to 3% more |
+| one B run of spare slots in the lookahead ring | The mb-tree computed ahead reads frames the encoder has popped. Without spare slots each new input waited for it. | At medium with 16 threads on the EPYC: 3% less wall on a static 720p clip and on one 4K clip, 2% on riverbed, and within 1% on six others. Within 1% on Graviton4. It takes 20 to 50 MB more memory at 720p, 25 to 65 MB at 1080p and up to 170 MB at 4K. Under a VBV the ring has none |
 | a thread that submits bands to the pool runs some of them | The workers come only when they finish a row. | At veryfast without a cap, up to 2% less wall with 16 threads. Under a cap, 1% more on the EPYC with 16 and no change elsewhere |
 | the lookahead counts each frame's flat blocks, and the launching thread skips copies and sums it doesn't need | Every slice read the whole source frame for the count, with the pool idle. | Capped veryfast: 2% to 3% less wall with 8 and 16 threads, 1% to 2% less CPU |
 | the lookahead ring's small planes and costs in one block, each quarter-pel plane set from the shared pool in another | At 4K and 8 bits a half-size plane is just under 2 MB, so none of them could use a 2 MB page alone. | At medium from 720p to 4K, 2% less wall on the EPYC with 8 and 16 threads, and 1% less on Graviton4 |
@@ -534,7 +531,6 @@ bound yet).
 | deblocking and publishing inside a row's last macroblock | The row below waits for that macroblock. At veryfast with 16 threads it took 8% more wall than doing the work after it. |
 | paired rows on every frame | An encode alone on its CPUs took 1% to 3% more wall at medium with 8 threads, and up to 6% on riverbed. It gained nothing at veryfast. |
 | pairing only while no worker is idle, or only the top of the frame | Up to 4% more wall and 7% more CPU than pairing every row, likely because a single row below a pair keeps catching up with it. |
-| spare lookahead ring slots for the mb-tree computed ahead | One B run more of slots keeps the popped B frames readable, so the encoder waits only at the next anchor. Without a rate cap, 16 threads at veryfast took 4% less wall on the EPYC and 1% less on Graviton4. The capped encodes took 2% and 1% more. Nothing changed with 8 threads. It costs 20 MB at 1080p and up to 90 MB at 2160p. |
 | mb-tree split over the pool by rows and bands below 2160p | No less wall at 1080p on Graviton4 with 8 or 16 threads, for 1% more CPU. |
 | the lookahead's quarter-pel planes built in bands on the pool | No less wall at veryfast, for 1% to 2% more CPU on the EPYC. |
 | storing a reference's co-located motion in chunks on the pool | About 1% less wall on riverbed at medium with 16 threads on Graviton4, and inside the noise everywhere else. |

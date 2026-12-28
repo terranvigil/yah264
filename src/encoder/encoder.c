@@ -170,7 +170,7 @@ static _Thread_local int s_la_chain_tls;    /* set for the la thread only */
  * of a chain output blocks on the producing step first:
  * - slot reuse at pad: step s-la_cap (the recycled slot's own analysis
  * is the only chain read of en->plane; la_cap is the ring's rotation
- * period, la_ring + Y264_LA_BUF's extra capacity);
+ * period, la_ring plus Y264_LA_BUF's and the spare slots);
  * - pop (flags, stash_lr_seed, the lr-reuse copy): step pop+bframes+1,
  * the popped entry's last chain writer (its future anchor's finalize
  * fills the B pair legs at most bframes+1 pushes after it);
@@ -6320,6 +6320,13 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         e->mbtree_on = (e->param.bframes > 0) || e->la_depth > 0;
         { const char *v = y264_env("Y264_MBTREE_OFF");
           e->mbtree_skip = v ? atoi(v) != 0 : e->param.no_mbtree != 0; }
+        e->bframes = brun(e->param.bframes);
+        if (mbt_ahead_on(e) && !e->vbv_on) {
+            e->la_spare = la_tail_for(&e->param);
+            if (e->la_spare > Y264_LA_CAP_MAX - e->la_cap)
+                e->la_spare = Y264_LA_CAP_MAX - e->la_cap;
+            e->la_cap += e->la_spare;
+        }
         /* fitted for mb-tree, and kept without it when there are B frames */
         e->mbtree_rate = e->param.bframes > 0 || (e->mbtree_on && !e->mbtree_skip);
         e->abr_rf2 = 0;
@@ -6438,10 +6445,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         }
     }
 
-    e->bframes = e->param.bframes;
-    if (e->bframes < 0) e->bframes = 0;
     e->lr_intra_pen = lr_intra_penalty(&e->param);
-    if (e->bframes > Y264_BRUN_MAX) e->bframes = Y264_BRUN_MAX;
     e->nbuf = 0;
     e->ref1[0] = plane_alloc(e->padded_w, e->padded_h, Y264_LUMA_BORDER, e->pvmul);                      /* always allocated: uniform */
     e->ref1[1] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);                    /* reorder logic uses it even */
@@ -8302,7 +8306,7 @@ static int mbt_ensure_ws(yah264_encoder_t *e, int nws)
  * here because Phase A, above the probe's other users, records its reuse
  * coverage into it. */
 static struct { double invq, bind, pa, pb, fin; long calls, srcs, misses;
-                long launched, taken, mfresh, mpast, mfut; long mpos[64];
+                long launched, taken, held, mfresh, mpast, mfut; long mpos[64];
                 /* Phase-A REUSE COVERAGE: of the sources that actually run a
  * search, how many took the lookahead's pair fields instead.
  * `anc` and `noring` are
@@ -17141,11 +17145,13 @@ static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t 
  * claimed in strictly increasing ring order, so the slot of push s
  * last hosted push s-la_cap -- wait for that step before padding
  * (la_cap, not la_depth: the ring's actual rotation period, widened
- * by Y264_LA_BUF's extra capacity). */
+ * by Y264_LA_BUF's and the spare slots). */
         struct la_entry *dst = &e->la[(e->la_head + e->la_n) % e->la_cap];
         /* a slot popped after the launch holds one of its Bs */
-        if (e->mbta && e->mbta->busy && e->la_th->pop_seq > e->mbta->pop_seq)
+        if (e->mbta && e->mbta->busy && e->la_th->pushed + 1 - e->la_cap > e->mbta->pop_seq) {
+            if (mbt_split_env()) g_mbt_split.held += e->la_th->pop_seq - e->mbta->pop_seq <= e->mbta->rq.nb;
             TPROF(TP_MBTWARM, mbt_ahead_join(e));
+        }
         if (e->la_th)
             TPROF(TP_LAWAIT, la_th_wait(e, e->la_th->pushed + 1 - e->la_cap));
         TPROF(TP_PAD, pad_input_to(e, pic, dst->plane));
@@ -17161,7 +17167,7 @@ static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t 
             }
         }
         la_push(e);
-        if (e->la_n < e->la_cap)    /* ring (window + Y264_LA_BUF) still filling */
+        if (e->la_n < e->la_cap - e->la_spare)    /* window and lead still filling */
             return 0;
         struct la_entry *en = &e->la[e->la_head];
         e->la_head = (e->la_head + 1) % e->la_cap;
@@ -17909,8 +17915,8 @@ void yah264_encoder_close(yah264_encoder_t *e)
     {
         fprintf(stderr, "[mbt_pa_rows] %ld sources split by rows (%ld by wavefront), %ld whole\n",
                 g_mbt_split.pa_rowsplit, g_mbt_split.pa_wf, g_mbt_split.pa_whole);
-        fprintf(stderr, "[mbt_ahead] %ld of %ld launches taken\n",
-                g_mbt_split.taken, g_mbt_split.launched);
+        fprintf(stderr, "[mbt_ahead] %ld of %ld launches taken, %ld inputs held, %d spare slots\n",
+                g_mbt_split.taken, g_mbt_split.launched, g_mbt_split.held, e->la_spare);
         fprintf(stderr, "[mbt_pa] searched %ld: gpu-full %ld gpu-half %ld reuse %ld "
                 "scaled %ld | no-reuse: anchor %ld not-in-ring %ld key-mismatch %ld\n",
                 (long)(g_mbt_split.pa_gpu2 + g_mbt_split.pa_gpu1 +
