@@ -809,7 +809,7 @@ void y264_mc_build_hpel(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
 }
 
 /* --- lowres half-pel plane row (see interp.h) --- */
-void y264_lr_hp_row_c(pixel *oh, pixel *ov, pixel *oc, const pixel *r0,
+void y264_lr_hp_row_c(pixel *restrict oh, pixel *restrict ov, pixel *restrict oc, const pixel *r0,
                       const pixel *r1, const pixel *r2, int n)
 {
 #define LRA(a, b) (((a) + (b) + 1) >> 1)
