@@ -349,7 +349,8 @@ cycle, against 2.1 to 2.5 on the two x86 chips.
 | AVX2 in place of AVX-512 across the tier | A `-Davx512=false` build took 4% to 9% more wall time at one pinned vCPU on both vendors, on riverbed and pedestrian 1080p, measured while the tier still had its own SAD batches. |
 | Building the C core for x86-64-v2 or v3 | No faster. v3 vectorizes much more of the C and still gains nothing. |
 | Huge pages for heap blocks in place of separate mappings | Blocks aligned to 2 MB were as fast, but peak memory doubled over 300 encoder opens in one process. With one encoder per run, unaligned blocks took 0% to 4% less wall time, where separate mappings take 3% to 6% less. With an encoder per 10-frame GOP, the best unaligned version was as fast. |
-| gcc LTO or PGO | Under 1%. |
+| gcc LTO | At most 1.3% less CPU time in whole encodes on EPYC 9R14 and Xeon 8488C. |
+| gcc PGO | 1.3% to 3.2% less CPU time on the same machines, for a training run and a second build. |
 | clang PGO plus LTO to close the gap with arm64 | 9% to 10% faster on x86 at one thread, but 12% faster on Graviton4, so the ratio gap stays. Parity is judged with the same compiler on both. |
 
 ## Open questions
