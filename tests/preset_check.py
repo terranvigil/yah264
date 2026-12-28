@@ -46,7 +46,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - the skip and chroma screens change nothing (--dev-knobs, a build that reads
   Y264_*).
 """
-import json, math, os, random, re, shlex, subprocess, sys, tempfile
+import json, math, os, random, re, resource, shlex, subprocess, sys, tempfile
 
 WRAP = shlex.split(os.environ.get("YAH264_WRAP", ""))
 W, H = 352, 288
@@ -154,13 +154,17 @@ def psnr(a, b):
     return 10 * math.log10(255 * 255 * W * H / max(1, sum(sq[abs(x - y)] for x, y in zip(a, b))))
 
 
-def cpu(enc, src, *args):
-    """user seconds of a one-thread encode, the best of 3"""
-    best = float("inf")
+def cpu(enc, src, *runs):
+    """CPU seconds of one-thread encodes, the best of 3 each, in turns: a test on the same core then slows them all"""
+    def spent():
+        r = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return r.ru_utime + r.ru_stime
+    best = [float("inf")] * len(runs)
     for _ in range(3):
-        t0 = os.times().children_user
-        encode(enc, src, *args)
-        best = min(best, os.times().children_user - t0)
+        for i, args in enumerate(runs):
+            t0 = spent()
+            encode(enc, src, *args)
+            best[i] = min(best[i], spent() - t0)
     return best
 
 
@@ -559,9 +563,8 @@ def main():
         grain(src, [64] * 100)
         for window in "1", "3":      # both end before the next P
             sf = ("--preset", "superfast", "--rc-lookahead", window, "--b-adapt", "0")
-            hrd = cpu(enc, src, *sf, "--bitrate", "200", "--vbv-maxrate", "200", "--vbv-bufsize", "25",
-                      "--nal-hrd", "cbr")
-            plain = cpu(enc, src, *sf, "--qp", "40")
+            hrd, plain = cpu(enc, src, (*sf, "--bitrate", "200", "--vbv-maxrate", "200", "--vbv-bufsize", "25",
+                                        "--nal-hrd", "cbr"), (*sf, "--qp", "40"))
             check(hrd < 2.2 * plain, f"window {window}: --nal-hrd takes {hrd / plain:.2f}x the CPU of --qp 40")
     sys.exit(bad > 0)
 
