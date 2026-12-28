@@ -536,6 +536,12 @@ void y264_sub_dct8_blocks(dctcoef (*coef)[64], int nbw, int nbh,
         return;
     }
 #endif
+#if Y264_HAVE_AVX512
+    if (y264_asm_on(Y264_ASM_DCT) && y264_cpu_tier() >= Y264_TIER_AVX512) {
+        y264_sub_dct8_blocks_avx512(coef, nbw, nbh, src, ss, pred, ps);
+        return;
+    }
+#endif
 #if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
     Y264_X86_DCT(Y264_ASM_DCT, y264_sub_dct8_blocks,
                  (coef, nbw, nbh, src, ss, pred, ps));
@@ -886,6 +892,12 @@ void y264_quant_8x8_f64(const dctcoef coef[64], dctcoef lev[64], int qp, int f64
     if (!w && qnt_have_neon()) { quant8_fk_n(coef, lev, 1, qp, f, mf8_row(m)); return; }
 #endif
 #if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
+#if Y264_HAVE_AVX512
+    if (!w && qnt_x86_tier() >= Y264_TIER_AVX512) {
+        y264_quant_8x8_f_n_avx512(coef, lev, 1, qp, f, mf8_row(m));
+        return;
+    }
+#endif
     if (!w) Y264_X86_DCT(Y264_ASM_QUANT, y264_quant_8x8_f, (coef, lev, qp, f, mf8_row(m)));
 #endif
     if (!w) { quant8_flat(coef, lev, mf8_row(m), f, qbits); return; }
@@ -913,6 +925,12 @@ void y264_quant_8x8(const dctcoef coef[64], dctcoef lev[64], int qp, int intra,
     if (!w && qnt_have_neon()) { quant8_fk_n(coef, lev, 1, qp, f, mf8_row(m)); return; }
 #endif
 #if Y264_HAVE_SSE4 || Y264_HAVE_SSE4_10
+#if Y264_HAVE_AVX512
+    if (!w && qnt_x86_tier() >= Y264_TIER_AVX512) {
+        y264_quant_8x8_f_n_avx512(coef, lev, 1, qp, f, mf8_row(m));
+        return;
+    }
+#endif
     if (!w) Y264_X86_DCT(Y264_ASM_QUANT, y264_quant_8x8_f, (coef, lev, qp, f, mf8_row(m)));
 #endif
     if (!w) { quant8_flat(coef, lev, mf8_row(m), f, qbits); return; }
@@ -1264,6 +1282,12 @@ void y264_quant_8x8_n(const dctcoef *coef, dctcoef *lev, int n, int qp, int intr
             int qbits = 16 + qp / 6;
             int f = (1 << qbits) / (intra ? 3 : 6);
             const int *mfr = mf8_row(qp % 6);
+#if Y264_HAVE_AVX512
+            if (tier >= Y264_TIER_AVX512) {
+                y264_quant_8x8_f_n_avx512(coef, lev, n, qp, f, mfr);
+                return;
+            }
+#endif
 #if Y264_HAVE_AVX2 || Y264_HAVE_AVX2_10
             if (tier >= Y264_TIER_AVX2) {
                 y264_quant_8x8_f_n_avx2(coef, lev, n, qp, f, mfr);
@@ -1494,10 +1518,10 @@ int y264_chroma_dc420_rt(const dctcoef dc[4], dctcoef lev[4], dctcoef rdc[4], in
     int h[4] = { a + b, c + d, a - b, c - d };
     int any = 0;
     for (int i = 0; i < 4; i++) {
-        int x = h[i];
-        int q = (int)(((int64_t)(x < 0 ? -x : x) * mf + f2) >> (qbits + 1));
+        int x = h[i], neg = -(x < 0);
+        int q = (int)(((int64_t)((x ^ neg) - neg) * mf + f2) >> (qbits + 1));
         if (lev_max && q > lev_max) q = lev_max;
-        q = x < 0 ? -q : q;
+        q = (q ^ neg) - neg;
         lev[i] = (dctcoef)q;
         any |= q;
     }

@@ -463,6 +463,7 @@
 #define y264_quant_8x8_f64              y264_quant_8x8_f64_10
 #define y264_quant_8x8_f_avx2           y264_quant_8x8_f_avx2_10
 #define y264_quant_8x8_f_n_avx2         y264_quant_8x8_f_n_avx2_10
+#define y264_quant_8x8_f_n_avx512       y264_quant_8x8_f_n_avx512_10
 #define y264_quant_8x8_f_n_sse4         y264_quant_8x8_f_n_sse4_10
 #define y264_quant_8x8_f_sse4           y264_quant_8x8_f_sse4_10
 #define y264_quant_8x8_fneon            y264_quant_8x8_fneon_10
@@ -624,6 +625,7 @@
 #define y264_sub_dct4_blocks_sse4       y264_sub_dct4_blocks_sse4_10
 #define y264_sub_dct8_blocks            y264_sub_dct8_blocks_10
 #define y264_sub_dct8_blocks_avx2       y264_sub_dct8_blocks_avx2_10
+#define y264_sub_dct8_blocks_avx512     y264_sub_dct8_blocks_avx512_10
 #define y264_sub_dct8_blocks_c          y264_sub_dct8_blocks_c_10
 #define y264_sub_dct8_blocks_sse4       y264_sub_dct8_blocks_sse4_10
 #define y264_tdir_mb                    y264_tdir_mb_10

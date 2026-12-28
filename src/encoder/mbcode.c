@@ -395,28 +395,30 @@ double y264_aq_gain(double mean, double sd, int bpath, int abr)
 #define AQ_FADE_STEP 0.2
 #define AQ_FADE_N    6
 #define AQ_FADE_CUT  16.0
-static double aq_dark_env(int which)
+static double s_aqd[9] = { -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0 };
+static __attribute__((noinline)) void aq_dark_read(double *v)
 {
-    static double v[9] = { -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0 };
-    if (v[0] < 0) {
-        const char *s = y264_env("Y264_AQ_DARK"), *m = y264_env("Y264_AQ_DARK_M"),
-                   *q = y264_env("Y264_AQ_DARK_V"), *b0 = y264_env("Y264_AQ_DARK_B0"),
-                   *b1 = y264_env("Y264_AQ_DARK_B1"), *s0 = y264_env("Y264_AQ_DARK_S0"),
-                   *s1 = y264_env("Y264_AQ_DARK_S1"), *fs = y264_env("Y264_AQ_FADE"),
-                   *fn = y264_env("Y264_AQ_FADE_N");
-        v[1] = m ? atof(m) : AQ_DARK_M;
-        v[2] = q ? atof(q) : AQ_DARK_V;
-        v[3] = b0 ? atof(b0) : AQ_DARK_B0;
-        v[4] = b1 ? atof(b1) : AQ_DARK_B1;
-        v[5] = s0 ? atof(s0) : AQ_DARK_S0;
-        v[6] = s1 ? atof(s1) : AQ_DARK_S1;
-        v[7] = fs ? atof(fs) : AQ_FADE_STEP;
-        v[8] = fn ? atof(fn) : AQ_FADE_N;
-        if (v[8] < 1.0) v[8] = 1.0;
-        double d = s ? atof(s) : AQ_DARK_STR;
-        v[0] = d > 0 ? d : 0.0;
-    }
-    return v[which];
+    const char *s = y264_env("Y264_AQ_DARK"), *m = y264_env("Y264_AQ_DARK_M"),
+               *q = y264_env("Y264_AQ_DARK_V"), *b0 = y264_env("Y264_AQ_DARK_B0"),
+               *b1 = y264_env("Y264_AQ_DARK_B1"), *s0 = y264_env("Y264_AQ_DARK_S0"),
+               *s1 = y264_env("Y264_AQ_DARK_S1"), *fs = y264_env("Y264_AQ_FADE"),
+               *fn = y264_env("Y264_AQ_FADE_N");
+    v[1] = m ? atof(m) : AQ_DARK_M;
+    v[2] = q ? atof(q) : AQ_DARK_V;
+    v[3] = b0 ? atof(b0) : AQ_DARK_B0;
+    v[4] = b1 ? atof(b1) : AQ_DARK_B1;
+    v[5] = s0 ? atof(s0) : AQ_DARK_S0;
+    v[6] = s1 ? atof(s1) : AQ_DARK_S1;
+    v[7] = fs ? atof(fs) : AQ_FADE_STEP;
+    v[8] = fn ? atof(fn) : AQ_FADE_N;
+    if (v[8] < 1.0) v[8] = 1.0;
+    double d = s ? atof(s) : AQ_DARK_STR;
+    v[0] = d > 0 ? d : 0.0;
+}
+static inline double aq_dark_env(int which)
+{
+    if (s_aqd[0] < 0) aq_dark_read(s_aqd);
+    return s_aqd[which];
 }
 
 /* 1 for a macroblock the dark-cut gate counts as bright */
@@ -1490,6 +1492,17 @@ static void sub_mvp(y264_frame_t *f, int bx0, int by0, int w4, int mbx, int mby,
  * (255 at 8-bit, 1023 at 10-bit). Name kept for churn; range is bit-depth aware. */
 static inline int clip8(int v) { return v < 0 ? 0 : (v > PIXEL_MAX ? PIXEL_MAX : v); }
 
+/* a DC-only block. The local row makes each row one 4-sample store */
+static inline void add_dc_4x4(pixel *rec, int rs, const pixel *pred, int ps, int dc)
+{
+    for (int y = 0; y < 4; y++) {
+        pixel t[4];
+        for (int x = 0; x < 4; x++)
+            t[x] = (pixel)clip8(pred[y * ps + x] + dc);
+        memcpy(rec + y * rs, t, 4 * sizeof(pixel));
+    }
+}
+
 /* Implicit weighted-biprediction weights (8.4.2.3.2), derived from POC distances
  * of the used list-0 reference `l0ref` and list-1 reference 0. w0 + w1 == 64;
  * falls back to (32,32) (= the plain (a+b+1)/2 average) when the geometry is
@@ -1916,10 +1929,8 @@ static void rdoq_4x4_ctx(const y264_cabac_t *cb, const pixel *src, int ss,
             static const pixel Z16[16];
             dctcoef P[16];
             y264_sub4x4_dct(P, pred, ps, Z16, 4);
-            for (int i = 0; i < n; i++) {
-                int r = ZIGZAG[i + base];
-                psyp[i] = (coef[r] < 0 ? -P[r] : P[r]);
-            }
+            take_signs(P, coef, 16);
+            for (int i = 0; i < n; i++) psyp[i] = P[ZIGZAG[i + base]];
             psyp_p = psyp;
             psy_lo = base ? 0 : 1;
         }
@@ -1955,7 +1966,8 @@ static void rdoq_4x4_ctx(const y264_cabac_t *cb, const pixel *src, int ss,
         for (int i = 0; i < n; i++) {
             if (!qn_p[i]) continue;
             int r = ZIGZAG[i + base];
-            lev[r] = (dctcoef)(coef[r] < 0 ? -out[i] : out[i]);
+            int neg = -(coef[r] < 0);
+            lev[r] = (dctcoef)((out[i] ^ neg) - neg);
         }
         return;
     }
@@ -2125,10 +2137,8 @@ static void rdoq_8x8(const y264_cabac_t *cb, const pixel *src, int ss,
             static const pixel Z64[64];
             dctcoef P[64];
             y264_sub8x8_dct8(P, pred, ps, Z64, 8);
-            for (int i = 0; i < 64; i++) {
-                int r = ZIGZAG8[i];
-                psyp[i] = (coef[r] < 0 ? -P[r] : P[r]);
-            }
+            take_signs(P, coef, 64);
+            for (int i = 0; i < 64; i++) psyp[i] = P[ZIGZAG8[i]];
             psyp_p = psyp;
         }
         if (!w) {                               /* flat CQM: see rdoq_4x4_ctx */
@@ -2156,7 +2166,8 @@ static void rdoq_8x8(const y264_cabac_t *cb, const pixel *src, int ss,
         for (uint64_t m = smsk; m; m &= m - 1) {    /* out[i] >= 0: msk/big fold in free */
             int i = __builtin_ctzll(m);
             int r = ZIGZAG8[i];
-            lev[r] = (dctcoef)(coef[r] < 0 ? -out[i] : out[i]);
+            int neg = -(coef[r] < 0);
+            lev[r] = (dctcoef)((out[i] ^ neg) - neg);
             msk |= (uint64_t)(out[i] != 0) << i;
             big |= out[i] >= 2;
         }
@@ -2875,12 +2886,8 @@ static int encode_luma16(y264_frame_t *f, int mbx, int mby,
         for (int bx = 0; bx < 4; bx++) {
             int b = by * 4 + bx;
             if (!loc16[by][bx]) {
-                int flat = (rdc[b] + 32) >> 6;
-                for (int y = 0; y < 4; y++)
-                    for (int x = 0; x < 4; x++) {
-                        int v = best_pred[(by*4+y)*16 + bx*4+x] + flat;
-                        rec[(by*4+y)*stride_r + bx*4+x] = (pixel)clip8(v);
-                    }
+                add_dc_4x4(rec + by * 4 * stride_r + bx * 4, stride_r,
+                           best_pred + by * 4 * 16 + bx * 4, 16, (rdc[b] + 32) >> 6);
                 continue;
             }
             dctcoef coef[16];
@@ -3441,12 +3448,8 @@ static void encode_chroma(y264_frame_t *f, int mbx, int mby,
         for (int blk = 0; blk < nblk; blk++) {
             int bx = blk % cbw, by = blk / cbw;
             if (!loc[by][bx]) {
-                int flat = (rdc[by * cbw + bx] + 32) >> 6;
-                for (int y = 0; y < 4; y++)
-                    for (int x = 0; x < 4; x++) {
-                        int v = best_pred[c][(by*4+y)*cw + bx*4+x] + flat;
-                        rec[(by*4+y)*rs + bx*4+x] = (pixel)clip8(v);
-                    }
+                add_dc_4x4(rec + by * 4 * rs + bx * 4, rs, best_pred[c] + by * 4 * cw + bx * 4, cw,
+                           (rdc[by * cbw + bx] + 32) >> 6);
                 continue;
             }
             dctcoef coef[16];
@@ -4358,23 +4361,6 @@ static void write_intra_syntax(y264_bs_t *bs, y264_frame_t *f, int mbx, int mby,
     emit_intra_syntax(bs, f, mbx, mby, mbt_off, o);
 }
 
-/* Chroma residual coding for an inter macroblock: motion-compensated
- * prediction is supplied in pred[2][64]; quantisation uses the inter bias. */
-/* rec = Clip1(pred + dc) over a 4x4 block: the DC-only chroma reconstruction,
- * and at these rates it is the COMMON case -- no AC coefficient survives the
- * quantiser, so the whole block is its prediction plus a constant. Written a
- * row at a time through a local so the four samples are one fixed-length
- * store instead of four strided ones. */
-static inline void add_dc_4x4(pixel *rec, int rs, const pixel *pred, int ps, int dc)
-{
-    for (int y = 0; y < 4; y++) {
-        pixel t[4];
-        for (int x = 0; x < 4; x++)
-            t[x] = (pixel)clip8(pred[y * ps + x] + dc);
-        memcpy(rec + y * rs, t, 4 * sizeof(pixel));
-    }
-}
-
 static int dc_nb(y264_frame_t *f, int mbx, int mby, int bit, int intra);
 
 /* Inter 4:2:0 chroma DC levels at commit (Y264_CDC_RD, default 1): chosen by
@@ -4453,6 +4439,8 @@ static int chroma_dc420_rd(const y264_frame_t *f, int c, const dctcoef dc[4],
 }
 #define BSS_QPS 80              /* the zero screen's tables (bss_*) */
 static int chroma420_zero(const uint32_t ec[4], const int32_t sb[4], int cqp, int plain);
+/* Chroma residual coding for an inter macroblock: motion-compensated
+ * prediction is supplied in pred; quantisation uses the inter bias. */
 static void encode_chroma_inter(y264_frame_t *f, int mbx, int mby,
                                 pixel pred[2][256], struct chroma_result *cr)
 {
@@ -11496,7 +11484,7 @@ static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
 #define PLAIN_SKIP_S8       (8 * 5 / 6.0)
 /* [0] round-to-nearest, [1] the plain inter quantiser */
 static long bss_ly[2][BSS_QPS], bss_lc[2][BSS_QPS], bss_ac[2][BSS_QPS];
-static int32_t bss_thr[2][BSS_QPS];
+static int32_t bss_dc[2][BSS_QPS];         /* the largest |S| whose DC level is zero */
 static long bss_ldc420[BSS_QPS], bss_ldc422[BSS_QPS];
 static long bss_e8[2][BSS_QPS], bss_e4[BSS_QPS], bss_s8[BSS_QPS];   /* the PLAIN_SKIP limits; e8[1] in a reference */
 static pthread_once_t bss_once = PTHREAD_ONCE_INIT;
@@ -11570,7 +11558,7 @@ static void bss_build(void)
             bss_ly[plain][qp] = bss_plane_bound(q, 0, plain);
             bss_ac[plain][qp] = bss_ac_bound(q, plain);
             bss_lc[plain][qp] = bss_plane_bound(q, 1, plain);
-            bss_thr[plain][qp] = (int32_t)bss_level1(q, plain);
+            bss_dc[plain][qp] = (int32_t)((bss_level1(q, plain) - 1) / y264_mf4_row(q)[0]);
         }
         double step = 0.625 * pow(2.0, q / 6.0);
         bss_e8[0][qp] = (long)(PLAIN_SKIP_E8 * plain_skip_share(q, PLAIN_SKIP_QP) * step * step);
@@ -11673,34 +11661,34 @@ static int probe_strict_rest(y264_frame_t *f, int mbx, int mby, unsigned lskip, 
 static int probe_first_block(const uint32_t *e4, unsigned lskip)
 {
     if (!e4) return -1;
-    int k0 = -1;
+    /* energy over block order, so the first of equals wins and no branch reads the energies */
     uint32_t m = 0;
-    for (int k = 0; k < 16; k++)
-        if (!(lskip >> k & 1) && (k0 < 0 || e4[k] > m)) { m = e4[k]; k0 = k; }
-    return k0;
+    for (int k = 0; k < 16; k++) {
+        uint32_t key = ((e4[k] << 4 | (uint32_t)(15 - k)) + 1) & ((lskip >> k & 1) - 1u);
+        m = key > m ? key : m;
+    }
+    return m ? 15 - (int)((m - 1) & 15) : -1;
 }
 
 /* one 4:2:0 plane, from its four blocks' energies and sums */
 static int chroma420_zero(const uint32_t ec[4], const int32_t sb[4], int cqp, int plain)
 {
     pthread_once(&bss_once, bss_build);
-    long cac = bss_ac[plain][cqp];
-    for (int b = 0; b < 4; b++)
-        if (16L * ec[b] - (long)sb[b] * sb[b] > cac) return 0;
+    int32_t ac = INT32_MIN;
+    for (int b = 0; b < 4; b++) {
+        int32_t d = 16 * (int32_t)ec[b] - sb[b] * sb[b];
+        ac = d > ac ? d : ac;
+    }
+    if (ac > bss_ac[plain][cqp]) return 0;
     /* the 2x2 Hadamard of the block sums, each level zero iff
      * (|h| mf + 2f) >> (qbits + 1) is: the inter DC quantiser at the flat
      * weight (a level cap never makes a zero nonzero) */
     int32_t a0 = sb[0] + sb[1], a1 = sb[2] + sb[3];
     int32_t d0 = sb[0] - sb[1], d1 = sb[2] - sb[3];
-    int32_t h[4] = { a0 + a1, d0 + d1, a0 - a1, d0 - d1 };
-    int qb = 15 + cqp / 6, ok = 1;
+    int32_t ha = abs(a0) + abs(a1), hd = abs(d0) + abs(d1);     /* max |a0 +- a1|, |d0 +- d1| */
+    int qb = 15 + cqp / 6;
     int64_t mfc = y264_mf4_row(cqp)[0], f2 = 2 * ((1 << qb) / 6);
-    int64_t lim = (int64_t)1 << (qb + 1);
-    for (int i = 0; i < 4; i++) {
-        int64_t ah = h[i] < 0 ? -h[i] : h[i];
-        ok &= ah * mfc + f2 < lim;
-    }
-    return ok;
+    return (ha > hd ? ha : hd) * mfc + f2 < (int64_t)1 << (qb + 1);
 }
 
 /* The screen's verdict on a candidate: luma 4x4 blocks (bit by4*4+bx4) and
@@ -11718,19 +11706,25 @@ static void bss_screen(y264_frame_t *f, const struct skip_stats *st, int plain,
     int cskip = 0;
     if (qp >= 0 && qp < BSS_QPS) {
         long ly = bss_ly[plain][qp];
-        /* int32 throughout (16E and S^2 stay under 2^25, |S|*mf under 2^26),
-         * branch-free so the loop vectorises */
+        /* int32 throughout (E stays under 2^24, 16E and S^2 under 2^29),
+         * with no branch and no shift by k so the loops vectorise */
+        static const int32_t bit[16] = {
+            1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7,
+            1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 13, 1 << 14, 1 << 15
+        };
         int32_t lac = (int32_t)(bss_ac[plain][qp] < INT32_MAX ? bss_ac[plain][qp] : INT32_MAX);
-        int32_t thr = bss_thr[plain][qp], mf0 = y264_mf4_row(qp)[0];
-        uint32_t lyu = (uint32_t)(ly < (long)UINT32_MAX ? ly : (long)UINT32_MAX);
+        int32_t ldc = bss_dc[plain][qp];
+        int32_t lyi = (int32_t)(ly < INT32_MAX ? ly : INT32_MAX);
+        int32_t m = 0;
         for (int k = 0; k < 16; k++)
-            lskip |= (unsigned)(e4[k] <= lyu) << k;
-        if (lskip != 0xffffu)       /* the mean-removed proof for the rest */
+            m |= (int32_t)e4[k] <= lyi ? bit[k] : 0;
+        if (m != 0xffff)            /* the mean-removed proof for the rest */
             for (int k = 0; k < 16; k++) {
                 int32_t sk = st->s4[k], ak = sk < 0 ? -sk : sk;
                 int32_t dk = 16 * (int32_t)e4[k] - sk * sk;
-                lskip |= (unsigned)((ak * mf0 < thr) & (dk <= lac)) << k;
+                m |= ((ak <= ldc) & (dk <= lac)) ? bit[k] : 0;
             }
+        lskip = (unsigned)m;
         if (f->cf_idc == 3) {
             /* luma's proof at the chroma qp, round-to-nearest as every probe
              * tests this chroma */
@@ -12093,7 +12087,8 @@ static int probe_pskip(y264_frame_t *f, int mbx, int mby, int smvx, int smvy,
 static inline void est_ctx_snap(uint8_t *dst, const uint8_t *src, int cf_idc)
 {
     if (cf_idc == 3) memcpy(dst, src, Y264_CABAC_CTX);
-    else             memcpy(dst, src, Y264_CABAC_CTX_BASE);
+    else             /* one large copy is a slow `rep movs` from gcc */
+        for (int i = 0; i < Y264_CABAC_CTX_BASE; i += 64) memcpy(dst + i, src + i, 64);
 }
 
 /* The snapshot half of a P-inter est trial (ctx copy + every grid the walk

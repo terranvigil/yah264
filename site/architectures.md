@@ -59,7 +59,7 @@ under a frame pipeline, as the [threading](threading.md) page explains.
 | ARM with the dot-product extension: Apple M1 and later, Graviton2 and later | NEON + dot product | 3 extra | shipped, measured |
 | x86-64, anything since 2008 | SSE4.2 | 58 | shipped, checked, timed on AMD and Intel |
 | x86-64 with AVX2, most chips from the last decade | AVX2 | 58 | shipped, checked, timed on a cloud machine |
-| x86-64 with AVX-512 | AVX-512 | 8, pixel comparison and the 8x8 scan | shipped, on by default where the chip has it. Timed on AMD and Intel |
+| x86-64 with AVX-512 | AVX-512 | 9, pixel comparison and the 8x8 scan, forward transform and quant | shipped, on by default where the chip has it. Timed on AMD and Intel |
 
 The [results](results.md) page's parity tables come from the ARM tier on the
 Mac, with separate cloud readings for arm64 and x86-64. The three dot-product
@@ -93,9 +93,10 @@ Graviton4 core for core, at 1 to 4 cores and about level at 8.
 **AVX-512** is in every x86-64 build (`-Davx512=false` leaves it out) and runs
 only on chips that report it. Some chips lower the clock while it runs, which
 can make a kernel slower despite doing less work. Ours cover pixel comparison
-only. A build without them took 4% to 9% more wall time at one thread on AMD
-EPYC and Intel Xeon, measured before the SAD kernels moved to AVX2. Motion
-compensation and the transforms still run on AVX2.
+and the 8x8 scan, forward transform and quant. A build without the pixel
+kernels took 4% to 9% more wall time at one thread on AMD EPYC and Intel Xeon,
+measured before the SAD kernels moved to AVX2. Motion compensation and the
+other transforms still run on AVX2.
 
 ## What the tiers leave out
 

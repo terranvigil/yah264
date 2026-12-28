@@ -867,6 +867,11 @@ static int t_zigzag_abs4_avx2(void)
 static int t_scan_avx512(void)
 { return run_scan("scan_avx512", y264_zigzag_abs_8x8_avx512, y264_scan_mask_8x8_avx2,
                   y264_zigzag_scan_4x4_avx2); }
+static int t_sub_dct8_blocks_avx512(void)
+{ return run_sub_dct8_blocks("sub_dct8_blocks_avx512", y264_sub_dct8_blocks_avx512); }
+/* only the 8x8 quant has an AVX-512 form */
+static int t_quant_n_avx512(void)
+{ return run_quant_n("quant_n_avx512", y264_quant_4x4_f_n_avx2, y264_quant_8x8_f_n_avx512); }
 #endif
 static int t_sub_dct8_blocks_avx2(void)
 { return run_sub_dct8_blocks("sub_dct8_blocks_avx2", y264_sub_dct8_blocks_avx2); }
@@ -1172,6 +1177,8 @@ const ca_test ca_transform_tests[] = {
 #endif
 #if Y264_HAVE_AVX512
     { "scan_avx512",          "transform", Y264_CPU_AVX512_ALL, t_scan_avx512 },
+    { "sub_dct8_blocks_avx512", "transform", Y264_CPU_AVX512_ALL, t_sub_dct8_blocks_avx512 },
+    { "quant_n_avx512",       "transform", Y264_CPU_AVX512_ALL, t_quant_n_avx512 },
 #endif
 #if Y264_HAVE_SVE
     { "quant_f64_sve",        "transform", Y264_CPU_SVE, t_quant_f64_sve },

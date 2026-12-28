@@ -169,6 +169,26 @@ int main(void)
     const int far0[2] = { 4 * (PW + Y264_LUMA_BORDER), 0 }, zero[2] = { 0, 0 };
     CHECK(y264_me_satd_bi(bsrc, 16, bref[0], bref[1], BSTRIDE, PW, PH, 12, 12, far0, zero) == -1, "bi SATD past the border");
 
+    /* the first of equal costs wins, and only below the start */
+    static const int cost[5] = { 9, 7, 8, 7, 9 };
+    CHECK(first_below(cost, 5, 10) == 2, "first_below, a tie: %d", first_below(cost, 5, 10));
+    CHECK(first_below(cost, 5, 7) == 0, "first_below, equal to the start: %d", first_below(cost, 5, 7));
+    CHECK(first_below(cost, 5, 8) == 2, "first_below, one better: %d", first_below(cost, 5, 8));
+
+    /* the lookahead's quarter-pel block against the bilinear formula */
+    for (int fy = 0; fy < 4; fy++)
+        for (int fx = 0; fx < 4; fx++) {
+            pixel blk[64];
+            const pixel *p = ref + 8 * BSTRIDE + 8;
+            lr_qp_block8(blk, ref, BSTRIDE, 8, 8, fx, fy);
+            for (int i = 0; i < 64; i++) {
+                const pixel *q = p + i / 8 * BSTRIDE + i % 8;
+                int want = ((4 - fy) * ((4 - fx) * q[0] + fx * q[1])
+                            + fy * ((4 - fx) * q[BSTRIDE] + fx * q[BSTRIDE + 1]) + 8) >> 4;
+                CHECK(blk[i] == want, "lowres (%d,%d) idx %d: %d vs %d", fx, fy, i, blk[i], want);
+            }
+        }
+
     if (fails) {
         printf("test_mc: %d failure(s)\n", fails);
         return 1;

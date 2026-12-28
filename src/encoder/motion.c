@@ -1557,6 +1557,11 @@ qpel_only:
          * on its sub-pel detail */
         const int far = eff_on && sub_far() && (w < 16 || h < 16) && s_met.ref16_valid
                      && abs(bmx - s_met.ref16x) + abs(bmy - s_met.ref16y) > sub_far();
+        /* where a whole diamond reads the planes and the rate table directly */
+        const int dfast = sp != 0 && hp_metric == 0 && mc.cmv && mc.satd_avg && mc.satd_fn &&
+                          mc.sadquad_fn && mc.sadtrio_fn;
+        const int dx0 = mc.sxlo > xmin ? mc.sxlo : xmin, dx1 = mc.sxhi < xmaxf ? mc.sxhi : xmaxf;
+        const int dy0 = mc.sylo > ymin ? mc.sylo : ymin, dy1 = mc.syhi < ymax ? mc.syhi : ymax;
         for (int step = s_met.qpo ? 1 : 2; step >= 1; step--) {
             int metric = step == 2 ? hp_metric : 1;   /* qpel always SATD */
             if (step == 1 && !s_met.qpo && (s_met.noqpel || far ||
@@ -1592,6 +1597,40 @@ qpel_only:
             while (moved && sit++ < maxit) {
                 moved = 0;
                 int cbx = bmx, cby = bmy;
+                if (dfast && cbx - step >= dx0 && cbx + step <= dx1 &&
+                    cby - step >= dy0 && cby + step <= dy1 &&
+                    abs(cbx - mc.pmvx) < MVBITS_N - 2 && abs(cby - mc.pmvy) < MVBITS_N - 2) {
+                    /* the point the last step came from */
+                    int from = !havep ? -1 : pdx != cbx ? pdx < cbx : 2 + (pdy < cby);
+                    const uint16_t *tx = mc.cmv + (cbx - mc.pmvx), *ty = mc.cmv + (cby - mc.pmvy);
+                    const pixel *p1[4];
+                    int sc[4], id[4], n = 0;
+                    for (int k = 0; k < 4; k++) {
+                        if (k == from) continue;
+                        int mx = cbx + diaX[k] * step, my = cby + diaY[k] * step;
+                        int fx = mx & 3, fy = my & 3, qi = fy * 4 + fx;
+                        ptrdiff_t o = (ptrdiff_t)(by + (my >> 2)) * rs + bx + (mx >> 2);
+                        p1[n] = mc.hp[y264_qpel_plane_a[qi]] + o + (fy == 3 ? rs : 0);
+                        if ((fx | fy) & 1)
+                            sc[n] = mc.satd_avg(src, ss, p1[n],
+                                                mc.hp[y264_qpel_plane_b[qi]] + o + (fx == 3), rs);
+                        else if (metric)
+                            sc[n] = mc.satd_fn(src, ss, p1[n], rs);
+                        id[n++] = k;
+                    }
+                    NLED(probe_sub, n);
+                    if (!metric) {
+                        if (n == 4) mc.sadquad_fn(src, ss, p1[0], p1[1], p1[2], p1[3], rs, sc);
+                        else        mc.sadtrio_fn(src, ss, p1[0], p1[1], p1[2], rs, sc);
+                    }
+                    for (int t = 0; t < n; t++) {
+                        int ox = diaX[id[t]] * step, oy = diaY[id[t]] * step;
+                        int c = sc[t] + tx[ox] + ty[oy];
+                        if (c < bcost) { bcost = c; bmx = cbx + ox; bmy = cby + oy; moved = 1; }
+                    }
+                    pdx = cbx; pdy = cby; havep = 1;
+                    continue;
+                }
                 /* Gather the pattern's candidates, score them all (batched
  * x4 on the SAD-scored half-pel level when every candidate is
  * a pure plane read), then run the ordered comparisons --
