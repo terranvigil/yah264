@@ -161,8 +161,7 @@ void y264_mc_chroma_c(pixel *dst, int dstride,
 
 /* Build only output rows [ry0, ry1) (in the [-border, ph+border) row space), so
  * the build can be split across workers. `scratch` must hold (ry1-ry0+5) rows of
- * `sstride` int32 each, addressed from row ry0-2. Bit-identical to the
- * whole-frame build. */
+ * `sstride` int32 each. Bit-identical to the whole-frame build. */
 void y264_mc_build_hpel_rows(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
                              const pixel *ref, int rstride, int pw, int ph, int border,
                              int32_t *scratch, int sstride, int ry0, int ry1);

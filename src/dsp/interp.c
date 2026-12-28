@@ -561,6 +561,41 @@ void y264_mc_chroma_c(pixel *dst, int dstride,
     }
 }
 
+/* the unclipped horizontal 6-tap of an 8-bit row fits 16 bits */
+#if Y264_BIT_DEPTH > 8
+typedef int32_t hp_mid_t;
+#else
+typedef int16_t hp_mid_t;
+#endif
+
+static void hpel_h_row(pixel *restrict d, const hp_mid_t *restrict s, int n)
+{
+    for (int x = 0; x < n; x++) {
+        hp_mid_t v = (hp_mid_t)((s[x] + 16) >> 5);
+        d[x] = (pixel)(v < 0 ? 0 : (v > PIXEL_MAX ? PIXEL_MAX : v));
+    }
+}
+
+static void hpel_v_row(pixel *restrict d, const pixel *restrict r0, const pixel *restrict r1,
+                       const pixel *restrict r2, const pixel *restrict r3,
+                       const pixel *restrict r4, const pixel *restrict r5, int n)
+{
+    for (int x = 0; x < n; x++) {
+        hp_mid_t v = (hp_mid_t)((hp_mid_t)(tap6(r0[x], r1[x], r2[x], r3[x], r4[x], r5[x]) + 16) >> 5);
+        d[x] = (pixel)(v < 0 ? 0 : (v > PIXEL_MAX ? PIXEL_MAX : v));
+    }
+}
+
+static void hpel_c_row(pixel *restrict d, const hp_mid_t *restrict s0, const hp_mid_t *restrict s1,
+                       const hp_mid_t *restrict s2, const hp_mid_t *restrict s3,
+                       const hp_mid_t *restrict s4, const hp_mid_t *restrict s5, int n)
+{
+    for (int x = 0; x < n; x++) {
+        hp_mid_t e = (hp_mid_t)(s0[x] + s5[x]), f = (hp_mid_t)(s1[x] + s4[x]), g = (hp_mid_t)(s2[x] + s3[x]);
+        d[x] = (pixel)clip1((e - 5 * f + 20 * g + 512) >> 10);
+    }
+}
+
 /* Build H/V/C half-pel planes for one reference, bit-exact with the on-the-fly
  * y264_mc_luma_c 6-tap process (same clamp-to-frame reads, same rounding). The
  * horizontal-half plane and the centre plane share the unclipped horizontal
@@ -584,10 +619,11 @@ void y264_mc_build_hpel_rows(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
     if (ry0 > y0) y0 = ry0;
     if (ry1 < y1) y1 = ry1;
     if (y1 <= y0) return;
-    /* scratch holds the unclipped horizontal 6-tap for rows [y0-2, y1+3),
- * indexed scratch[(y - (y0-2)) * sstride + (x - x0)]. */
+    /* scratch holds the unclipped horizontal 6-tap of the last six rows, a
+     * ring that stays in cache; the caller sizes it for y1 - y0 + 5 rows */
     const int sy0 = y0 - 2;
-    int32_t *const sbase = scratch - (ptrdiff_t)sy0 * sstride - x0;   /* sy0 may be negative */
+    hp_mid_t *const sbase = (hp_mid_t *)scratch - x0;
+#define HPROW(y) (sbase + (ptrdiff_t)(((y) - sy0) % 6) * sstride)
 
     /* Interior columns (x-2 >= 0 and x+3 <= pw-1) need no clamp; only the border
  * columns do. Splitting out the interior avoids 6 clamps/pixel over the bulk
@@ -632,10 +668,10 @@ void y264_mc_build_hpel_rows(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
         return;
     }
 #endif
-    for (int y = sy0; y < y1 + 3; y++) {
-        int cy = y < 0 ? 0 : (y >= ph ? ph - 1 : y);   /* clamp row to frame */
+    for (int sy = sy0; sy < y1 + 3; sy++) {
+        int cy = sy < 0 ? 0 : (sy >= ph ? ph - 1 : sy);   /* clamp row to frame */
         const pixel *row = ref + (size_t)cy * rstride;
-        int32_t *srow = sbase + (ptrdiff_t)y * sstride;
+        hp_mid_t *srow = HPROW(sy);
         int x;
         /* Left of column -3 every tap clamps to column 0, and right of pw+2
  * every tap clamps to pw-1, so those columns are copies of columns -3 and
@@ -643,14 +679,14 @@ void y264_mc_build_hpel_rows(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
  * the rest (bit-identical to the per-column clamped form). */
         x = x0;
         if (x0 < -3 && xin0 >= -3) {
-            int32_t v = 32 * row[0];
+            hp_mid_t v = (hp_mid_t)(32 * row[0]);
             for (; x < -3; x++) srow[x] = v;
         }
         /* every tap clamps both ways: at x = -3 and -2 the right-hand taps
          * are still left of column 0, and a tiny frame puts them past pw-1 */
 #define HPX(v) ((v) < 0 ? 0 : (v) >= pw ? pw - 1 : (v))
         for (; x < xin0; x++)                            /* left border */
-            srow[x] = tap6(row[HPX(x-2)], row[HPX(x-1)], row[HPX(x)],
+            srow[x] = (hp_mid_t)tap6(row[HPX(x-2)], row[HPX(x-1)], row[HPX(x)],
                            row[HPX(x+1)], row[HPX(x+2)], row[HPX(x+3)]);
 #if Y264_HAVE_NEON10
         if (hpel_tier == Y264_TIER_NEON) {
@@ -671,26 +707,25 @@ void y264_mc_build_hpel_rows(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
         } else
 #endif
         for (x = xin0; x < xin1; x++)                    /* interior: no clamp */
-            srow[x] = tap6(row[x-2], row[x-1], row[x], row[x+1], row[x+2], row[x+3]);
+            srow[x] = (hp_mid_t)tap6(row[x-2], row[x-1], row[x], row[x+1], row[x+2], row[x+3]);
         int xr = x1;
         if (x1 > pw + 2 && xin1 <= pw + 2) xr = pw + 2;
         for (x = xin1; x < xr; x++)                      /* right border */
-            srow[x] = tap6(row[HPX(x-2)], row[HPX(x-1)], row[HPX(x)],
+            srow[x] = (hp_mid_t)tap6(row[HPX(x-2)], row[HPX(x-1)], row[HPX(x)],
                            row[HPX(x+1)], row[HPX(x+2)], row[HPX(x+3)]);
 #undef HPX
         if (xr < x1) {
-            int32_t v = 32 * row[pw - 1];
+            hp_mid_t v = (hp_mid_t)(32 * row[pw - 1]);
             for (x = xr; x < x1; x++) srow[x] = v;
         }
-    }
 
-    for (int y = y0; y < y1; y++) {
+        const int y = sy - 3;
+        if (y < y0) continue;
         pixel *Hr = Hp + (ptrdiff_t)y * stride;
         pixel *Vr = Vp + (ptrdiff_t)y * stride;
         pixel *Cr = Cp + (ptrdiff_t)y * stride;
-        const int32_t *s0 = sbase + (ptrdiff_t)(y - 2) * sstride;
-        const int32_t *s1 = s0 + sstride, *s2 = s1 + sstride, *s3 = s2 + sstride;
-        const int32_t *s4 = s3 + sstride, *s5 = s4 + sstride;
+        const hp_mid_t *s0 = HPROW(y - 2), *s1 = HPROW(y - 1), *s2 = HPROW(y);
+        const hp_mid_t *s3 = HPROW(y + 1), *s4 = HPROW(y + 2), *s5 = HPROW(y + 3);
         /* rows for the vertical (integer) filter, clamped to the frame */
         int ym2 = y - 2, ym1 = y - 1, y0c = y, yp1 = y + 1, yp2 = y + 2, yp3 = y + 3;
         ym2 = ym2 < 0 ? 0 : (ym2 >= ph ? ph - 1 : ym2);
@@ -732,11 +767,10 @@ void y264_mc_build_hpel_rows(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
         }
 #endif
         if (!mid && v0 < v1) {
-            for (int x = v0; x < v1; x++) {
-                Hr[x] = (pixel)clip1((s2[x] + 16) >> 5);
-                Cr[x] = (pixel)clip1((tap6(s0[x], s1[x], s2[x], s3[x], s4[x], s5[x]) + 512) >> 10);
-                Vr[x] = (pixel)clip1((tap6(r0[x], r1[x], r2[x], r3[x], r4[x], r5[x]) + 16) >> 5);
-            }
+            int n = v1 - v0;
+            hpel_h_row(Hr + v0, s2 + v0, n);
+            hpel_v_row(Vr + v0, r0 + v0, r1 + v0, r2 + v0, r3 + v0, r4 + v0, r5 + v0, n);
+            hpel_c_row(Cr + v0, s0 + v0, s1 + v0, s2 + v0, s3 + v0, s4 + v0, s5 + v0, n);
             mid = 1;
         }
         if (mid) {
@@ -762,6 +796,7 @@ void y264_mc_build_hpel_rows(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
             for (int x = chi; x < hi; x++) { Hr[x] = Hr[chi - 1]; Cr[x] = Cr[chi - 1]; Vr[x] = Vr[chi - 1]; }
         }
     }
+#undef HPROW
 }
 
 void y264_mc_build_hpel(pixel *Hp, pixel *Vp, pixel *Cp, int stride,
