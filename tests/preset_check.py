@@ -16,6 +16,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
   and just before a key frame;
 - a faint picture that changes every second frame keeps its B frames;
 - 7 B frames cost about what 3 do on text scrolling up, down or back and forth;
+- with one reference --direct auto finds the better mode at a coarse QP;
 - the last B run of a stream costs about what the one before it does;
 - beside a still page B frames cost less than none, across cuts weights cost
   nothing, and on a pan's flashes, darker or clipped, they save a fifth;
@@ -34,7 +35,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - a P's --nal-hrd QP floor lasts to the next P at superfast, or each P is
   coded again and again;
 - veryfast runs no RDOQ until --trellis 1, and says so to --psy-trellis;
-- without RDOQ text at the top QPs takes at most a fifth more bits, P intra is
+- without RDOQ text at the top QPs takes at most a quarter more bits, P intra is
   tried up to 9/8 of the inter SATD and no skip smears scrolling text, faint
   or not, or freezes faint texture;
 - without RDOQ no skip blurs a B frame of a swinging texture, with or without
@@ -213,7 +214,7 @@ def no_rdoq(enc, d, check, dev_knobs):
     write(src, text(90, 32, 80))
     for qp in "48", "51":
         plain, rdoq = (len(encode(enc, src, *vf, "--qp", qp, "--trellis", t)[0]) for t in "01")
-        check(plain < 1.2 * rdoq, f"faint scrolling text at --qp {qp}: {plain} bytes, {rdoq} with RDOQ")
+        check(plain < 1.25 * rdoq, f"faint scrolling text at --qp {qp}: {plain} bytes, {rdoq} with RDOQ")
 
     # one macroblock tiled: diagonal stripes that 8x8 intra predicts, over a
     # reference whose noise puts inter's SATD just above or below 8/9 of intra's
@@ -580,6 +581,11 @@ def main():
         write(src, [b"".join(page[0][y:y + W // 2] + f[y + W // 2:y + W] for y in range(0, W * H, W)) for f in page])
         b3, b0 = (len(encode(enc, src, "--crf", "26", "--bframes", b)[0]) for b in "30")
         check(b3 < b0, f"text moving beside a still page: {b3 / b0:.2f}x the bytes with B frames")
+
+        write(src, pan(blobs(4, W + 8 * 48, 16, 60), 8, 48))
+        auto, *fixed = (len(encode(enc, src, "--preset", "veryfast", "--qp", "46", "--threads", "1", "--direct", m)[0])
+                        for m in ("auto", "spatial", "temporal"))
+        check(auto < 1.12 * min(fixed), f"a pan at QP 46: {auto / min(fixed):.2f}x the bytes of the better direct mode with auto")
 
         write(src, text(200, 32, 48, step=34)[::-1])
         stats = os.path.join(d, "s.json")

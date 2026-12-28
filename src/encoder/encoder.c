@@ -2667,7 +2667,11 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
             }
             direct_temporal = e->direct_score[0] > e->direct_score[1];
         }
-        temporal_legal = 1;
+        /* temporal derives nothing here, which says nothing about the next slice */
+        temporal_legal = active_ref <= 0 || colp0 < 0;
+        for (int k = 0; k < active_ref && !temporal_legal; k++)
+            temporal_legal = l0poc[k] == colp0;
+        direct_temporal &= temporal_legal;
         if (y264_env("Y264_DIRECT_WHY"))
             fprintf(stderr, "dauto: poc=%d score T=%ld S=%ld -> %s%s\n", e->poc,
                     e->direct_score[0], e->direct_score[1],
@@ -2867,7 +2871,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     f.colpoc = fw->colpoc;
     f.colframepoc = e->colframepoc;
     f.direct_temporal = direct_temporal;
-    f.direct_alt_ok = temporal_legal;   /* Y264_DIRECT_SCORE=2 scorer only */
+    f.direct_alt_ok = temporal_legal;
     f.direct_auto = auto_eng;
     f.dauto_acc = fw->dauto_acc;
     f.mv_stride = e->mv_stride;
