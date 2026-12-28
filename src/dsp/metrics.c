@@ -398,15 +398,12 @@ static int sa8d_c_16x16(const pixel *p, int ps, const pixel *q, int qs)
 /* Pixel sum and sum of squares of a 16x16. */
 static void var_c_16x16(const pixel *p, int stride, uint32_t out[2])
 {
+    pixel b[256];
     uint32_t s1 = 0, s2 = 0;
-    for (int y = 0; y < 16; y++, p += stride) {
-        uint32_t r1 = 0, r2 = 0;
-        for (int x = 0; x < 16; x++) {
-            uint32_t v = p[x];
-            r1 += v; r2 += v * v;
-        }
-        s1 += r1; s2 += r2;
-    }
+    for (int y = 0; y < 16; y++) memcpy(b + 16 * y, p + y * stride, 16 * sizeof(pixel));
+    /* one loop a sum: each vectorizes at its own width */
+    for (int i = 0; i < 256; i++) s1 += b[i];
+    for (int i = 0; i < 256; i++) s2 += (uint32_t)(b[i] * b[i]);
     out[0] = s1; out[1] = s2;
 }
 
