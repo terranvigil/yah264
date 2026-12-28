@@ -3,6 +3,7 @@
  * Copyright (c) 2026, the yah264 authors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#include <string.h>
 #include <stdlib.h>
 #include "../common/env.h"
 #include <pthread.h>
@@ -1049,14 +1050,26 @@ void y264_zigzag_abs_8x8_c(int out[64], const dctcoef in[64])
     }
 }
 
+/* raster index -> frame-scan position, the inverse of y264_zigzag8 */
+static const uint8_t zigzag8_pos[64] = {
+     0,  1,  5,  6, 14, 15, 27, 28,  2,  4,  7, 13, 16, 26, 29, 42,
+     3,  8, 12, 17, 25, 30, 41, 43,  9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63
+};
+
 void y264_scan_mask_8x8_c(const dctcoef lev[64], uint64_t *omsk, int *obig)
 {
     uint64_t msk = 0;
     int big = 0;
-    for (int k = 0; k < 64; k++) {
-        int v = lev[y264_zigzag8[k]];
-        msk |= (uint64_t)(v != 0) << k;
-        big |= (unsigned)(v + 1) > 2u;
+    for (int k = 0; k < 64; k++) big |= lev[k] > 1 || lev[k] < -1;
+    for (int r = 0; r < 64; r += 8) {
+        uint64_t w[sizeof(dctcoef)], any = 0;   /* one row, eight coefficients */
+        memcpy(w, lev + r, sizeof w);
+        for (size_t i = 0; i < sizeof(dctcoef); i++) any |= w[i];
+        if (!any) continue;
+        for (int k = r; k < r + 8; k++)
+            msk |= (uint64_t)(lev[k] != 0) << zigzag8_pos[k];
     }
     *omsk = msk;
     *obig = big;
