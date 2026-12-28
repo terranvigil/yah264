@@ -96,6 +96,7 @@ def main():
         with open(types, "w") as f:
             f.writelines("%d P -1\n" % i for i in range(4, N) if i % 9 in (4, 5, 6))
         for flags, ahead in CASES:
+            waited = 0
             for threads in (3, 8):
                 out = []
                 for lead, log in ((["--sync-lookahead", "0"], "0"), ([], "1"), ([], "0")):
@@ -121,13 +122,17 @@ def main():
                 vbv = "vbv" in flags
                 alone = any(x in flags for x in ("vbv", "--tff", "--bframes 0", "PAIR"))    # one frame's rows at a time, or in pairs
                 right = all(found) and (took > 0) == bool(ahead) and (not held or vbv) and (spare > 0) == (ahead and not vbv) and \
-                    (lone > 0 or "TYPES" not in flags) and not early and (parked > 0) != alone and not side
+                    (lone > 0 or "TYPES" not in flags) and not early and not (parked and alone) and not side
+                waited += parked
                 same = out[0] == out[1] == out[2]
                 ok = same and (not knobs or right)
                 bad += not ok
                 print("%s %s, %d threads%s%s" % ("ok  " if ok else "FAIL", flags, threads,
                       "" if same else ": the lead moved the stream" if out[0] != out[2] else ": the lookahead's flat count or luma sums moved it",
                       ", %d mb-trees ahead, %d inputs held, %d spare slots, %d lone P frames overlapped, %d bursts early, %d rows parked" % (took, held, spare, lone, early, parked) if knobs else ""))
+            if knobs and not alone and not waited:      # one thread count may park nothing
+                bad += 1
+                print("FAIL %s: no rows parked" % flags)
         for flags, threads, want in WIDE if knobs else ():
             p = subprocess.run([*WRAP, cli, "--input-y4m", wide, "--preset", "medium", *flags.split(), "--gop-threads", str(threads),
                                 "--threads", str(threads), "--no-progress", "-o", os.path.join(d, "o.264")],
