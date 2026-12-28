@@ -16,7 +16,9 @@ Y264_PSY_FLAT_LOG=1 makes each slice count its flat blocks itself instead of
 taking the lookahead's count, and Y264_MBSUMS=2 leaves two slots for the
 lookahead's luma sums, so most pictures find another's and must measure their
 own. Neither may move the stream. Without a VBV no input may wait for the mb-tree
-computed ahead. The ring has spare slots only for that.
+computed ahead, and the ring has spare slots only for that. P frames with no B frames
+before them must overlap an older burst where a case has some, and no burst may start
+behind one while older B frames run.
 One encoder at a bitrate must also flush to the same bytes, wherever the clip ends.
 """
 import os, random, re, shlex, subprocess, sys, tempfile
@@ -24,13 +26,14 @@ import os, random, re, shlex, subprocess, sys, tempfile
 WRAP = shlex.split(os.environ.get("YAH264_WRAP", ""))
 W, H, N = 256, 144, 90
 
-# flags, and whether anchors can take their mb-tree from ahead
+# flags, and whether anchors can take their mb-tree from ahead. TYPES: P frames in a row between B runs
 CASES = [
     ("--preset medium --crf 24", 1),
     ("--preset medium --crf 24 --b-adapt 0", 1),
     ("--preset veryfast --crf 26 --b-adapt 0", 1),
     ("--preset veryfast --crf 26 --bframes 0", 1),
     ("--preset fast --crf 24 --bframes 7 --b-adapt 0", 1),
+    ("--preset fast --crf 24 --b-adapt 0 --qpfile TYPES", 1),
     ("--preset fast --crf 24 --keyint 24 --rc-lookahead 12", 1),
     ("--preset veryfast --crf 22 --b-adapt 0 --vbv-maxrate 600 --vbv-bufsize 1200", 1),
     ("--preset medium --crf 24 --tff", 1),
@@ -72,6 +75,9 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "s.y4m")
         clip(src)
+        types = os.path.join(d, "types")
+        with open(types, "w") as f:
+            f.writelines("%d P -1\n" % i for i in range(4, N) if i % 9 in (4, 5, 6))
         for flags, ahead in CASES:
             for threads in (3, 8):
                 out = []
@@ -82,7 +88,7 @@ def main():
                         env.update(Y264_MBT_SPLIT="1", Y264_PSY_FLAT_LOG=log)
                         if log == "1":
                             env["Y264_MBSUMS"] = "2"
-                    p = subprocess.run([*WRAP, cli, "--input-y4m", src, *flags.split(), *lead, "--gop-threads", str(threads),
+                    p = subprocess.run([*WRAP, cli, "--input-y4m", src, *flags.replace("TYPES", types).split(), *lead, "--gop-threads", str(threads),
                                         "--threads", str(threads), "--no-progress", "-o", o], env=env,
                                        capture_output=True, text=True)
                     if p.returncode:
@@ -91,16 +97,18 @@ def main():
                     with open(o, "rb") as f:
                         out.append(f.read())
                 found = [re.findall(x, p.stderr) for x in
-                         (r"\[mbt_ahead\] (\d+) of", r"(\d+) inputs held", r"(\d+) spare slots")]
-                took, held, spare = (sum(map(int, x)) for x in found)
+                         (r"\[mbt_ahead\] (\d+) of", r"(\d+) inputs held", r"(\d+) spare slots",
+                          r"\[stair\] (\d+) P", r"(\d+) bursts launched too early")]
+                took, held, spare, lone, early = (sum(map(int, x)) for x in found)
                 vbv = "vbv" in flags
-                right = all(found) and (took > 0) == bool(ahead) and (not held or vbv) and (spare > 0) == (ahead and not vbv)
+                right = all(found) and (took > 0) == bool(ahead) and (not held or vbv) and (spare > 0) == (ahead and not vbv) and \
+                    (lone > 0 or "TYPES" not in flags) and not early
                 same = out[0] == out[1] == out[2]
                 ok = same and (not knobs or right)
                 bad += not ok
                 print("%s %s, %d threads%s%s" % ("ok  " if ok else "FAIL", flags, threads,
                       "" if same else ": the lead moved the stream" if out[0] != out[2] else ": the lookahead's flat count or luma sums moved it",
-                      ", %d mb-trees ahead, %d inputs held, %d spare slots" % (took, held, spare) if knobs else ""))
+                      ", %d mb-trees ahead, %d inputs held, %d spare slots, %d lone P frames overlapped, %d bursts early" % (took, held, spare, lone, early) if knobs else ""))
         one = os.path.join(d, "one")
         with open(one, "w") as f:       # a control file keeps the CLI to one encoder
             f.write("#livectl 1\n")
