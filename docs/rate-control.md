@@ -633,7 +633,9 @@ on one type therefore propagates to the others.
 
 **Determinism.** Two runs at `--threads 1` are byte-identical. Because the lag
 is 0 there, the serial schedule is exact. Above one thread the output may vary
-with the thread count. Rate accuracy doesn't.
+with the thread count. With more than one GOP worker, one-pass ABR, VBR and CBR
+share a ledger in the order frames finish, so the bytes and the size can also
+vary between runs.
 
 ### The lookahead's role
 
