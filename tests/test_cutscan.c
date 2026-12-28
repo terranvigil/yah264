@@ -2,7 +2,8 @@
  * test_cutscan.c - the streamed cut scan returns the whole-input scan's IDR
  * map frame for frame, and the streamed shot scan returns its IDR map and
  * shot table bit for bit, at any batch size and thread count. At subme 1 the
- * encoder places its IDRs on the scan's.
+ * encoder places its IDRs on the scan's, and at the default one it keys no
+ * flash in a fast pan.
  * Copyright (c) 2026, the yah264 authors
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -74,11 +75,12 @@ static void encode_idr(const yah264_param_t *p, const void *const *luma, int n, 
         CHECK(bytes >= 0, "encode %d", i);
         for (int k = 0; k < count; k++)
             if (nal[k].type == YAH264_NAL_SLICE || nal[k].type == YAH264_NAL_SLICE_IDR) {
-                if (coded < n) idr[coded] = nal[k].type == YAH264_NAL_SLICE_IDR;
+                int spf = p->interlaced ? 2 : 1;
+                if (coded < n * spf && coded % spf == 0) idr[coded / spf] = nal[k].type == YAH264_NAL_SLICE_IDR;
                 coded++;
             }
     }
-    CHECK(coded == n, "%d of %d frames coded", coded, n);
+    CHECK(coded == n * (p->interlaced ? 2 : 1), "%d of %d frames coded", coded, n);
     yah264_encoder_close(e);
 }
 
@@ -120,6 +122,42 @@ static void run_half(int lookahead, int bframes)
     CHECK(a[40] && (!bframes || !a[70]), "the scan reads half: %d %d", a[40], a[70]);
     for (int i = 0; i < N; i++) {
         CHECK(a[i] == b[i], "rc-lookahead %d bframes %d frame %d: scan %d encoder %d", lookahead, bframes, i, a[i], b[i]);
+        free((void *)(size_t)luma[i]);
+    }
+}
+
+/* One frame in 11 of a fast pan is 70 levels brighter: the frame after
+ * a flash predicts from the one before it only with the pan of both steps.
+ * In fields the encoder has no pan vote, and the scan must have none either. */
+static void run_flash(int fields)
+{
+    enum { N = 60, CELL = 8, DX = 12, DY = 36 };
+    yah264_param_t p;
+    yah264_param_default(&p);
+    p.width = W; p.height = H; p.keyint = 250; p.keyint_min = 5; p.bframes = fields ? 0 : 3; p.interlaced = fields;
+    const int flash = fields ? 18 : 70, up = yah264_bit_depth() - 8;
+    static unsigned char grid[(H + DY * N) / CELL + 2][(W + DX * N) / CELL + 2];
+    unsigned seed = 9;
+    for (size_t i = 0; i < sizeof grid; i++) grid[i / sizeof grid[0]][i % sizeof grid[0]] = (unsigned char)(40 + rnd(&seed) % 100);
+    const void *luma[N];
+    int stride[N];
+    for (int f = 0; f < N; f++) {
+        unsigned char *b = malloc(W * H * 2);
+        unsigned short *s = (unsigned short *)(void *)b;
+        for (int i = 0; i < W * H; i++) {
+            int x = i % W + DX * f, y = i / W + DY * f, gx = x / CELL, gy = y / CELL, u = x % CELL, v = y % CELL;
+            int t = ((grid[gy][gx] * (CELL - u) + grid[gy][gx + 1] * u) * (CELL - v) +
+                     (grid[gy + 1][gx] * (CELL - u) + grid[gy + 1][gx + 1] * u) * v) / (CELL * CELL) + (f % 11 == 5 ? flash : 0);
+            if (up) s[i] = (unsigned short)(t << up); else b[i] = (unsigned char)t;
+        }
+        luma[f] = b; stride[f] = W;
+    }
+    unsigned char a[N] = { 0 }, b[N] = { 0 };
+    yah264_scan_idr_frames(&p, luma, stride, N, 1, yah264_bit_depth(), a);
+    encode_idr(&p, luma, N, b);
+    for (int i = 0; i < N; i++) {
+        CHECK(fields ? a[i] == b[i] : a[i] == !i && b[i] == !i,
+              "flash clip%s, frame %d: scan %d encoder %d", fields ? " in fields" : "", i, a[i], b[i]);
         free((void *)(size_t)luma[i]);
     }
 }
@@ -214,6 +252,8 @@ int main(void)
     run(360, 250, 3, 1);
     run_half(1, 3);
     run_half(0, 0);
+    run_flash(0);
+    run_flash(1);
     if (fails) { printf("%d failure(s)\n", fails); return 1; }
     printf("cutscan: OK\n");
     return 0;

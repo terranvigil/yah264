@@ -194,7 +194,8 @@ GOP ages. The frame's ratio then has to be at least 0.90, unless its intra cost
 more than doubled, which is a scene rising out of black. The ratio also has to
 jump by 0.10 over the largest of the three frames before it, or halve their
 remaining headroom. Last, with B frames on, a flash test clears the cut if the
-next frame predicts well from the frame before the cut. A cut inside
+next frame predicts well from the frame before the cut, with the picture's own
+motion as the starting point. A cut inside
 `--min-keyint` (auto: `keyint/10`) still becomes an I frame, only not an IDR.
 The jump test misses a cut out of noise, whose frames already read as intra.
 Without a window (`--rc-lookahead 0`) only the first test runs.
@@ -204,9 +205,16 @@ lowres cost reaches 0.77 of its intra cost. For each block that cost takes the
 cheapest of three: the forward leg against the previous frame, the backward
 leg against the next one, and intra. The frame's cost is the sum over its
 blocks. The backward leg reuses the next frame's own search of the same pair.
-On most content every run fills to `--bframes`. `--b-bias` moves the 0.77
-linearly, to 1.0 at +100 and to 0 at -100. `--b-adapt 0` codes a fixed
-cadence. [B frames](b-frames.md) covers the pyramid and the B coding itself.
+A flash ends the run on each side of it, except in field coding or at
+`--weightp 0`, because only a P frame carries the weight that predicts it. A
+flash is a frame that a brightness and contrast weight predicts closer than
+intra does. The weight takes 8% or more off its cost against the previous frame,
+and saves more than that frame saves unweighted. A cut that made no key frame
+doesn't end the run: when a shot comes back, or one black frame passes, the B
+frames predict from the picture on the far side. On most content every run fills
+to `--bframes`. `--b-bias` moves the 0.77 linearly, to 1.0 at +100 and to 0 at
+-100. `--b-adapt 0` codes a fixed cadence. [B frames](b-frames.md) covers the
+pyramid and the B coding itself.
 
 ## What we chose and why
 

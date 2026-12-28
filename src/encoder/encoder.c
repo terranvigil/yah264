@@ -4446,6 +4446,13 @@ static int la_ring_for(const yah264_param_t *param, int la_depth)
     return bf > 0 && la_depth < bf + 2 ? bf + 2 : la_depth;
 }
 
+/* the last anchor's slot is read until the next one is typed, a run and two
+ * pushes later; a shorter ring needs copies */
+static int la_ring_short(const yah264_encoder_t *e)
+{
+    return e->la_cap < brun(e->param.bframes) + 3;
+}
+
 /* the chain step, counted from a popped entry's own, after which nothing
  * writes it: its anchor's finalize fills the B pair legs */
 static int la_tail_for(const yah264_param_t *param)
@@ -6430,11 +6437,14 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
                 for (int g = 0; g < LR_NLEGS; g++)
                     e->la[i].leg[g] = y264_huge_carve(&m, lgb);
             }
-            e->la_lr_prev = malloc(lrsz * sizeof(pixel));
-            e->la_anchor_lr = malloc(lrsz * sizeof(pixel));
-            for (int k = 0; k < 3; k++)
-                e->la_anchor_hp[k] = malloc(lrsz * sizeof(pixel));
-            lr_hpreg_set(e, e->la_anchor_lr, e->la_anchor_hp);
+            if (la_ring_short(e)) {
+                e->la_prev_buf = malloc(lrsz * sizeof(pixel));
+                e->la_anchor_buf = malloc(lrsz * sizeof(pixel));
+                for (int k = 0; k < 3; k++)
+                    e->la_anchor_hp[k] = malloc(lrsz * sizeof(pixel));
+                lr_hpreg_set(e, e->la_anchor_buf, e->la_anchor_hp);
+            }
+            e->la_votes = calloc(LR_PAN_VOTES, sizeof *e->la_votes);
             e->la_anchor_mvx = malloc(nmb * sizeof(int16_t));
             e->la_anchor_mvy = malloc(nmb * sizeof(int16_t));
             e->la_anchor_mv_have = 0;
@@ -11242,6 +11252,7 @@ struct lr_fme_ctx {
     int sparse;                 /* search every other block */
     const y264_lr_blk *prev[Y264_BRUN_MAX + 1]; /* frame-to-frame fields back to the anchor */
     int nprev;
+    int psign;                  /* -1 when the leg runs forward in time */
 };
 static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my);
 /* Flipped-axis wavefront cell: (r, c) -> (my, mx) = (hmb-1-r, wmb-1-c). */
@@ -11258,18 +11269,89 @@ static void lr_fme_cell(void *ctx, int tid, int r, int c)
         lr_fme_block(fc, wmb - 1 - k, my);
 }
 
-/* Collect the frame-to-frame fields from `en` back to the previous anchor: a
- * fast pan is out of the anchor search's reach, and their sum isn't. A field
- * pair takes no P seed from the anchor leg, so it doesn't pay for one. */
-static int lr_prev_legs(const yah264_encoder_t *e, const struct la_entry *en,
+/* Collect the last `n` frame-to-frame fields up to `en`: a fast pan is out of a
+ * longer leg's reach, and their sum isn't. A field pair takes no P seed from the
+ * anchor leg, so it doesn't pay for one. */
+static int lr_prev_legs(const yah264_encoder_t *e, const struct la_entry *en, int n,
                         const y264_lr_blk **prev)
 {
-    int n = 0, eidx = (int)(en - e->la), D = (en->poc - e->la_anchor_poc) / 2;
-    for (int j = 0; !e->fields && j < D && j <= Y264_BRUN_MAX; j++) {
-        const y264_lr_blk *p = e->la[(eidx - j + e->la_cap) % e->la_cap].leg[LR_LEG_PREV];
-        if (p[0].mvx != LR_MV_INVALID) prev[n++] = p;
+    int m = 0, eidx = (int)(en - e->la);
+    for (int j = 0; !e->fields && j < n && j <= Y264_BRUN_MAX; j++) {
+        const struct la_entry *q = &e->la[(eidx - j + e->la_cap) % e->la_cap];
+        if (q->leg[LR_LEG_PREV][0].mvx == LR_MV_INVALID) continue;
+        prev[m++] = q->leg[LR_LEG_PREV];
     }
-    return n;
+    return m;
+}
+
+static int lr_pan_cell(int x, int y)
+{
+    unsigned ux = (unsigned)(x + LR_PAN_R), uy = (unsigned)(y + LR_PAN_R);
+    return (ux | uy) < LR_PAN_W ? (int)(uy * LR_PAN_W + ux) : LR_PAN_CELLS;
+}
+
+/* Vote a picture's pan out of its frame-to-frame field and give it to the
+ * blocks whose own search missed it, then a second one for a split picture. A
+ * flash or a cut keeps the last pan, which pan[] brings in. Returns what the
+ * frame's cost loses. vote[] comes in and goes out all zero. */
+static long lr_pan_vote(y264_lr_blk *p, const int32_t *d_intra, long icost, const pixel *cur,
+                        const pixel *prev, int wmb, int hmb, int64_t *vote, int pan[2])
+{
+    int lw = wmb * 8, lh = hmb * 8, px = pan[0], py = pan[1];
+    long saved = 0;
+    int64_t top = 0, left = 0;
+    int at = 0, lo = LR_PAN_CELLS, hi = 0;
+    pan[0] = pan[1] = 0;
+    for (int i = 0; i < wmb * hmb; i++) {
+        int gain = d_intra[i] - p[i].d_inter;
+        int c = lr_pan_cell(p[i].mvx, p[i].mvy);
+        if (gain <= 0 || c == LR_PAN_CELLS) continue;
+        vote[c] += gain;
+        left += gain;
+        if (vote[c] > top || (vote[c] == top && c < at)) { top = vote[c]; at = c; }
+        if (c < lo) lo = c;
+        if (c > hi) hi = c;
+    }
+    for (int k = 0; k < 2; k++) {
+        if (k) {
+            if (left * 32 < icost) break;       /* no cell can win */
+            top = at = 0;
+            for (int i = 0; i < wmb * hmb; i++) {
+                int c = lr_pan_cell(p[i].mvx, p[i].mvy);
+                if (c < LR_PAN_CELLS && (vote[c] > top || (vote[c] == top && c < at))) { top = vote[c]; at = c; }
+            }
+        }
+        if (top && top * 32 >= icost) {
+            px = at % LR_PAN_W - LR_PAN_R;
+            py = at / LR_PAN_W - LR_PAN_R;
+        } else if (k || !icost) {
+            break;
+        }
+        int won = lr_pan_cell(px, py);
+        left -= vote[won];
+        vote[won] = 0;
+        if (!pan[0] && !pan[1]) {
+            pan[0] = px;
+            pan[1] = py;
+        }
+        for (int i = 0, my = 0; (px || py) && my < hmb; my++)
+            for (int mx = 0; mx < wmb; mx++, i++) {
+                int x = mx * 8 + px, y = my * 8 + py, di = d_intra[i], old = p[i].d_inter;
+                if (old < LR_STILL_SATD || old * 2 < di || abs(p[i].mvx - px) + abs(p[i].mvy - py) <= 1 ||
+                    x < 0 || y < 0 || x > lw - 8 || y > lh - 8) continue;
+                int c = (int)blk8_satd(cur + my * 8 * lw + mx * 8, lw, prev + y * lw + x, lw);
+                if (c * 2 >= old) {
+                    if (old >= di) { p[i].mvx = (int16_t)px; p[i].mvy = (int16_t)py; }
+                    continue;
+                }
+                int from = lr_pan_cell(p[i].mvx, p[i].mvy);
+                if (!k && old < di && from < LR_PAN_CELLS) { vote[from] -= di - old; left -= di - old; }
+                p[i] = (y264_lr_blk){ c, 0, (int16_t)px, (int16_t)py };
+                saved += (di < old ? di : old) - (di < c ? di : c);
+            }
+    }
+    if (lo <= hi) memset(vote + lo, 0, (size_t)(hi - lo + 1) * sizeof *vote);
+    return saved;
 }
 
 /* Fill `fc` for one field-ME leg; when the pool path applies, also fill `sp`
@@ -11277,7 +11359,7 @@ static int lr_prev_legs(const yah264_encoder_t *e, const struct la_entry *en,
  * legs as one concurrent batch -- a lone 45x10 chunk grid caps at ~ncols/2
  * parallel, so batching the legs is where the lookahead's parallelism
  * actually comes from. Returns 0 = run it serially (small frame / no pool). */
-static int lowres_field_me_prep(yah264_encoder_t *e, const struct la_entry *en,
+static int lowres_field_me_prep(yah264_encoder_t *e, const struct la_entry *en, int np,
                                 const pixel *cur,
                                 const int32_t *d_intra, const pixel *ref,
                                 pixel *const subpel[16],
@@ -11288,9 +11370,10 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const struct la_entry *en,
 {
     *fc = (struct lr_fme_ctx){ e, cur, d_intra, ref, subpel, colx, coly,
                                colsf256, colsub, mvlambda, price, leg,
-                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1, 0, { NULL }, 0 };
+                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1, 0, { NULL }, 0,
+                               np < 0 ? -1 : 1 };
     fc->sparse = lr_sparse(e);
-    if (en) fc->nprev = lr_prev_legs(e, en, fc->prev);
+    fc->nprev = lr_prev_legs(e, en, abs(np), fc->prev);
     /* a B pair field settles early and stays whole-pel */
     if (fc->sparse || (!price && lr_quick(&e->param))) {
         fc->settle = LR_QUICK_SETTLE;
@@ -11317,7 +11400,7 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const struct la_entry *en,
  * guarantees. So the flipped grid is bit-identical to the reverse raster
  * walk. Small frames stay serial: below a few hundred blocks the launch
  * costs more than the walk. */
-static void lowres_field_me(yah264_encoder_t *e, const struct la_entry *en,
+static void lowres_field_me(yah264_encoder_t *e, const struct la_entry *en, int np,
                             const pixel *cur,
                             const int32_t *d_intra, const pixel *ref,
                             pixel *const subpel[16],
@@ -11328,7 +11411,7 @@ static void lowres_field_me(yah264_encoder_t *e, const struct la_entry *en,
     NLED_SITE(Y264_LED_SITE_LRFME);
     struct lr_fme_ctx fc;
     ntp_wf_spec_t sp;
-    int pooled = lowres_field_me_prep(e, en, cur, d_intra, ref, subpel, colx, coly,
+    int pooled = lowres_field_me_prep(e, en, np, cur, d_intra, ref, subpel, colx, coly,
                                       colsf256, colsub, mvlambda, price, leg,
                                       &fc, &sp);
     if (pooled) {
@@ -11392,14 +11475,20 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
             if (fc->nprev && satd >= LR_STILL_SATD) { /* try the summed frame-to-frame vectors */
                 int sx = 0, sy = 0;
                 for (int k = 0; k < fc->nprev; k++) {
-                    sx += fc->prev[k][i].mvx * 4;       /* whole pel to quarter pel */
-                    sy += fc->prev[k][i].mvy * 4;
+                    sx += fc->prev[k][i].mvx;
+                    sy += fc->prev[k][i].mvy;
                 }
-                sx = median3(sx, -32 * mx, 4 * (lw - 8 - mx * 8));
-                sy = median3(sy, -32 * my, 4 * (lh - 8 - my * 8));
-                long t = blk8_satd_qp(sb, lw, ref, lw, subpel, mx * 8, my * 8, sx, sy) +
-                         lowres_mvbits(sx - predx) + lowres_mvbits(sy - predy);
-                if (t * 2 < tot)        /* a small win is often a repeat of the texture */
+                sx *= 4 * fc->psign;                /* whole pel to quarter pel */
+                sy *= 4 * fc->psign;
+                int far = abs(sx - mvx) + abs(sy - mvy) > 4;
+                if (far) {
+                    sx = median3(sx, -32 * mx, 4 * (lw - 8 - mx * 8));
+                    sy = median3(sy, -32 * my, 4 * (lh - 8 - my * 8));
+                }
+                /* a small win is often a repeat of the texture */
+                if (far && abs(sx - mvx) + abs(sy - mvy) > 4 &&
+                    2 * (blk8_satd_qp(sb, lw, ref, lw, subpel, mx * 8, my * 8, sx, sy) +
+                         lowres_mvbits(sx - predx) + lowres_mvbits(sy - predy)) < tot)
                     lr_me_block(sb, lw, ref, lw, subpel, lw, lh, mx * 8, my * 8, sx, sy, NULL, 0,
                                 stage, fc->settle, fc->subgate, fc->psub, &mvx, &mvy, &satd);
             }
@@ -11454,22 +11543,23 @@ static void lr_sub_publish(yah264_encoder_t *e, int g, long push, const pixel *k
 /* The weight gate's measurement (WP_GATE_PCT), made once this anchor's field against the
  * previous anchor exists. Where the lowres frame means differ by two or more,
  * a checkerboard of blocks is searched twice against the previous anchor,
- * seeded with the field's vector and zero: once as it is, once mapped through
- * the inverse of the weight, the contrast's ratio where the picture is
- * textured, as wp_fine_pair has it, else the means'.
+ * seeded with the field's vector, the sum of the frame-to-frame ones and zero:
+ * once as it is, once mapped through the inverse of the weight, the contrast's
+ * ratio where the picture is textured, as wp_fine_pair has it, else the means'.
  * The weighted prediction is clipped and scored as the P codes it, and a block
  * costs at most its intra, except on a flat picture, where intra pays for the
  * same grain. Returns the percent the weight saves, 0 where the frame costs over
- * 1.25 times its intra with the weight, as past a cut, -1 with no shift to
- * weight. The second search is what makes it work:
+ * 1.25 times its intra with the weight, as past a cut (1.0 against the previous
+ * frame), -1 with no shift to weight. The second search is what makes it work:
  * vectors found without the weight already absorb part of the brightness change on
  * textured content, so scoring the weight at them reads a fade as a loss. A fade
  * saves 15-75%; motion that moves the frame mean saves nothing or loses. */
-static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, const pixel *ref)
+static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, const pixel *ref,
+                      uint64_t ref_sum, uint64_t ref_sum2, int field)
 {
     int lw = e->lr_w, lh = e->lr_h, wmb = e->width_in_mbs, hmb = e->height_in_mbs;
     const pixel *cur = en->lowres;
-    uint64_t sc = en->lr_sum, sr = e->la_anchor_sum, sc2 = en->lr_sum2, sr2 = e->la_anchor_sum2;
+    uint64_t sc = en->lr_sum, sr = ref_sum, sc2 = en->lr_sum2, sr2 = ref_sum2;
     int64_t N = (int64_t)lw * lh;
     if (!sr) return -1;
     if (wp_fine_on() ? llabs((int64_t)sc - (int64_t)sr) * 4 < N   /* lowres is 8-bit scale */
@@ -11487,11 +11577,14 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
     if (w < 1) w = 1;
     int64_t num = (int64_t)sc * scale - (int64_t)sr * w;
     int o = (int)((num + (num >= 0 ? N * scale / 2 : -(N * scale / 2))) / (N * scale));
-    const y264_lr_blk *leg = en->leg[LR_LEG_ANCHOR];
+    const y264_lr_blk *leg = en->leg[field];
+    int prev = field == LR_LEG_PREV, unit = prev ? 4 : 1;   /* a whole-pel field */
     int stage = lr_me_stage(e);
-    int flat = vs < 8.0;
-    int subgate = lr_sparse(e) ? LR_QUICK_WPEL : 0;     /* no half-pel planes there */
+    int flat = !prev && vs < 8.0;
+    int subgate = prev || lr_sparse(e) ? LR_QUICK_WPEL : 0;     /* no half-pel planes there */
     long sp = 0, sw = 0, si = 0, whole = 0;
+    const y264_lr_blk *hop[Y264_BRUN_MAX + 1];
+    int nhop = prev ? 0 : lr_prev_legs(e, en, (en->poc - e->la_anchor_poc) / 2, hop);
     for (int my = 0; my < hmb; my++)
         for (int mx = (my & 1); mx < wmb; mx += 2) {
             int i = my * wmb + mx;
@@ -11503,12 +11596,17 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
                     int v = ((sb[y * lw + x] - o) * scale + w / 2) / w;
                     ib[y * 8 + x] = LR_CLIP(v);     /* a lowres sample */
                 }
-            int cand[2][2] = { { b->mvx, b->mvy }, { 0, 0 } };
+            int bx = b->mvx * unit, by = b->mvy * unit;
+            int cand[3][2] = { { bx, by }, { 0, 0 }, { 0, 0 } };
+            for (int k = 0; k < nhop; k++) {
+                cand[2][0] += 4 * hop[k][i].mvx;
+                cand[2][1] += 4 * hop[k][i].mvy;
+            }
             int vx, vy; long satd_p, satd_w, di = en->d_intra[i];
             lr_me_block(sb, lw, ref, lw, (pixel *const *)e->lr_subpel[0], lw, lh, mx * 8, my * 8,
-                        b->mvx, b->mvy, (const int (*)[2])cand, 2, stage, 0, subgate, 0, &vx, &vy, &satd_p);
+                        bx, by, (const int (*)[2])cand, 3, stage, 0, subgate, 0, &vx, &vy, &satd_p);
             lr_me_block(ib, 8, ref, lw, (pixel *const *)e->lr_subpel[0], lw, lh, mx * 8, my * 8,
-                        b->mvx, b->mvy, (const int (*)[2])cand, 2, stage, 0, subgate, 0, &vx, &vy, &satd_w);
+                        bx, by, (const int (*)[2])cand, 3, stage, 0, subgate, 0, &vx, &vy, &satd_w);
             int phase = (vy & 3) << 2 | (vx & 3), px = mx * 8 + (vx >> 2), py = my * 8 + (vy >> 2);
             const pixel *pl = phase ? e->lr_subpel[0][phase] : ref;
             if (!pl) lr_qp_block8(ib, ref, lw, px, py, vx & 3, vy & 3);
@@ -11523,7 +11621,8 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
             sw += satd_w < di || flat ? satd_w : di;
         }
     if (!sp) return -1;
-    if (whole * 4 > si * 5) return 0;
+    if (whole * 4 > si * (prev ? 4 : 5)) return 0;
+    if (prev && sp - sw <= si - sp) return 0;   /* a flash saves more by the weight than without */
     int r = (int)(100 - 100 * sw / sp);
     return r < 0 ? 0 : r;
 }
@@ -11586,7 +11685,7 @@ static void lowres_anchor_me(yah264_encoder_t *e, struct la_entry *en)
             }
         }
     } else {
-        lowres_field_me(e, en, en->lowres, en->d_intra, ref, e->lr_subpel[0],
+        lowres_field_me(e, en, (en->poc - e->la_anchor_poc) / 2, en->lowres, en->d_intra, ref, e->lr_subpel[0],
                         thave ? e->la_anchor_mvx : NULL,
                         thave ? e->la_anchor_mvy : NULL, 256, 0,
                         mvlambda, price, leg);
@@ -11661,20 +11760,20 @@ static void lowres_bleg_me(yah264_encoder_t *e, struct la_entry *en, int nb,
             ns = 0;
         }
         NLED(leg_anchor, 1); NLED(leg_next, 1);
-        if (!lowres_field_me_prep(e, NULL, bn->lowres, bn->d_intra, e->la_anchor_lr,
+        if (!lowres_field_me_prep(e, bn, d0, bn->lowres, bn->d_intra, e->la_anchor_lr,
                                   e->lr_subpel[0], bcx,
                                   bcy, sf0, 0, 0.0, 0,
                                   bn->leg[LR_LEG_ANCHOR], &fcs[ns], &sps[ns]))
-            lowres_field_me(e, NULL, bn->lowres, bn->d_intra, e->la_anchor_lr,
+            lowres_field_me(e, bn, d0, bn->lowres, bn->d_intra, e->la_anchor_lr,
                             e->lr_subpel[0], bcx, bcy,
                             sf0, 0, 0.0, 0, bn->leg[LR_LEG_ANCHOR]);
         else
             ns++;
-        if (!lowres_field_me_prep(e, NULL, bn->lowres, bn->d_intra, en->lowres,
+        if (!lowres_field_me_prep(e, en, -d1, bn->lowres, bn->d_intra, en->lowres,
                                   e->lr_subpel[1], bcx,
                                   bcy, sf0, 1, 0.0, 0,
                                   bn->leg[LR_LEG_NEXT], &fcs[ns], &sps[ns]))
-            lowres_field_me(e, NULL, bn->lowres, bn->d_intra, en->lowres,
+            lowres_field_me(e, en, -d1, bn->lowres, bn->d_intra, en->lowres,
                             e->lr_subpel[1], bcx, bcy,
                             sf0, 1, 0.0, 0, bn->leg[LR_LEG_NEXT]);
         else
@@ -11716,8 +11815,26 @@ static double badapt_bias_thr(int bias)
     return t;
 }
 
+static void lr_sums(const yah264_encoder_t *e, struct la_entry *en)
+{
+    en->lr_sum = en->lr_sum2 = 0;
+    for (int y = 0; y < e->lr_h; y++) {
+        const pixel *r = en->lowres + (size_t)y * e->lr_w;
+        uint32_t a = 0, a2 = 0;
+        for (int x = 0; x < e->lr_w; x++) { a += r[x]; a2 += (uint32_t)r[x] * r[x]; }
+        en->lr_sum += a; en->lr_sum2 += a2;
+    }
+}
+
+/* a flash or its end: only a P carries the weight that predicts it */
+static int lr_flash(const yah264_encoder_t *e, struct la_entry *en, struct la_entry *prev)
+{
+    if (e->fields || !e->pps.weighted_pred_flag) return 0;
+    return lr_wp_vote(e, en, prev->lowres, prev->lr_sum, prev->lr_sum2, LR_LEG_PREV) >= WP_GATE_PCT;
+}
+
 static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
-                        const struct la_entry *nen)
+                        struct la_entry *nen)
 {
     IP_SCOPE_B(IP_LA);
     if (en->typed)
@@ -11767,14 +11884,16 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
                 }
                 const pixel *sb = nen->lowres + (my * 8) * e->lr_w + mx * 8;
                 long ii = nen->d_intra[i];
-                long pp = blk8_inter(sb, e->lr_w, e->la_fin_prev_lr, e->lr_w,
-                                     e->lr_w, e->lr_h, mx * 8, my * 8, &mvx, &mvy);
+                long pp = blk8_inter_seed(sb, e->lr_w, e->la_fin_prev_lr, e->lr_w,
+                                          e->lr_w, e->lr_h, mx * 8, my * 8,
+                                          en->pan[0] + nen->pan[0], en->pan[1] + nen->pan[1],
+                                          &mvx, &mvy);
                 ic1 += ii;
                 pc1 += last = ii < pp ? ii : pp;
             }
         if (!scenecut_decide(&sc, ic1, pc1, e->la_since_idr + 1)) {
             raw_cut = 0;
-            ((struct la_entry *)nen)->sc_cleared = 1;
+            nen->sc_cleared = 1;
         }
     }
     /* Y264_TYPE_ORACLE=<path>: MEASUREMENT ONLY. One char per frame in display
@@ -11835,12 +11954,13 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
     e->la_have_prev_fin = 1;
 
     int anchor;
+    if (nen) nen->flash = e->badapt_on && lr_flash(e, nen, en);
     if (en->is_idr) {
         anchor = 1;
     } else if (!e->badapt_on) {
         /* a forced B can take the cadence's P */
         anchor = (since % period) == 0 || e->la_brun >= e->bframes;
-    } else if (e->la_brun >= e->bframes || !nen) {
+    } else if (e->la_brun >= e->bframes || !nen || en->flash || nen->flash) {
         anchor = 1;
     } else {
         /* Demote the candidate B to an anchor when even bidirectional
@@ -11918,13 +12038,6 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
  * An open key keeps the link: the B frames before it predict from it. */
     en->aleg_have = 0;
     en->wp_vote = -1;
-    en->lr_sum = en->lr_sum2 = 0;
-    for (int y = 0; e->pps.weighted_pred_flag && y < e->lr_h; y++) {
-        const pixel *r = en->lowres + (size_t)y * e->lr_w;
-        uint32_t a = 0, a2 = 0;
-        for (int x = 0; x < e->lr_w; x++) { a += r[x]; a2 += (uint32_t)r[x] * r[x]; }
-        en->lr_sum += a; en->lr_sum2 += a2;
-    }
     if (restart || !e->la_anchor_have) {
         for (int i = 0; i < wmb * hmb; i++)
             en->leg[LR_LEG_ANCHOR][i] = (y264_lr_blk){ en->d_intra[i], 0, 0, 0 };
@@ -11938,9 +12051,12 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
         en->aleg_poc0 = e->la_anchor_poc;    /* the walk's past anchor for this source */
         en->aleg_have = 1;
         en->wp_vote = e->pps.weighted_pred_flag && !en->is_idr
-                    ? lr_wp_vote(e, en, e->la_anchor_lr) : -1;
+                    ? lr_wp_vote(e, en, e->la_anchor_lr, e->la_anchor_sum, e->la_anchor_sum2,
+                                 LR_LEG_ANCHOR) : -1;
     }
-    memcpy(e->la_anchor_lr, en->lowres, lrsz * sizeof(pixel));
+    e->la_anchor_lr = en->lowres;
+    if (e->la_anchor_buf)
+        e->la_anchor_lr = memcpy(e->la_anchor_buf, en->lowres, lrsz * sizeof(pixel));
     if (e->la_anchor_hp[0] && en->lr_hp[0] && !lr_sparse(e))
         for (int k = 0; k < 3; k++) memcpy(e->la_anchor_hp[k], en->lr_hp[k], lrsz * sizeof(pixel));
     e->la_anchor_have = 1;
@@ -12178,6 +12294,20 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
     for (int i = 0; e->la_var && i < wmb * hmb; i++)
         en->flat += mb_var256(e->la_var + 2 * i) < flat_lim;
     en->sum_icost = ic;
+    en->prev_cost = pc;
+    /* the last frame may have sat in this slot: its pan is read before this one's lands */
+    int pan[2] = { 0, 0 };
+    if (!e->fields && e->la_prev_pushed) {
+        y264_lr_blk *leg = en->leg[LR_LEG_PREV];
+        /* a search without the lowres vectors loses a scroll over a long run:
+         * its vote serves the cut tests alone */
+        if (!y264_me_hex_features(e->param.subme, e->param.me_method))
+            leg = memcpy(en->leg[LR_LEG_ANCHOR], leg, (size_t)wmb * hmb * sizeof *leg);
+        memcpy(pan, e->la_prev_pushed->pan, sizeof pan);
+        pc -= lr_pan_vote(leg, en->d_intra, ic, en->lowres, e->la_lr_prev, wmb, hmb,
+                          e->la_votes, pan);
+    }
+    memcpy(en->pan, pan, sizeof pan);
     en->sum_cost[LR_LEG_PREV] = pc;
     en->sc_cleared = 0;
     en->is_cut = 0;
@@ -12187,10 +12317,14 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
     en->is_anchor = 0;                   /* provisional until typed */
     en->typed = 0;
     en->bleg_have = 0;                   /* B pair legs not filled yet */
+    en->flash = 0;
+    if (e->pps.weighted_pred_flag) lr_sums(e, en);
     en->aleg_have = 0;                   /* set by the finalize, for anchors only: */
     en->wp_vote = -1;                    /* a B must not read the slot's last anchor */
 
-    memcpy(e->la_lr_prev, en->lowres, lrsz * sizeof(pixel));
+    e->la_lr_prev = en->lowres;
+    if (e->la_prev_buf)
+        e->la_lr_prev = memcpy(e->la_prev_buf, en->lowres, lrsz * sizeof(pixel));
     e->la_have_prev = 1;
     la_fade_note(e, en);
     la_matte_note(e, en);
@@ -15812,9 +15946,10 @@ static int open_buffers_ok(const yah264_encoder_t *e)
     if (e->mbtree_on && (!HAVE(e->mbtree_off, e->lowres_tmp, e->code_panchor_lr) || !HAVE3(e->panchor_hp)))
         return 0;
     if (e->mbtree_on && e->la_depth > 0) {
-        if (!HAVE(e->la_var, e->lr_seed_mvx, e->lr_seed_mvy, e->lr_seed_cost, e->la_lr_prev,
-                  e->la_anchor_lr, e->la_anchor_mvx, e->la_anchor_mvy, e->la_prop_a, e->la_prop_b) ||
-            !HAVE3(e->la_anchor_hp))
+        if (!HAVE(e->la_var, e->la_votes, e->lr_seed_mvx, e->lr_seed_mvy, e->lr_seed_cost,
+                  e->la_anchor_mvx, e->la_anchor_mvy, e->la_prop_a, e->la_prop_b) ||
+            (la_ring_short(e) &&
+             (!HAVE(e->la_prev_buf, e->la_anchor_buf) || !HAVE3(e->la_anchor_hp))))
             return 0;
         for (int i = 0; i < e->la_cap; i++) {
             const struct la_entry *en = &e->la[i];
@@ -17296,12 +17431,9 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
 
     /* Lowres analysis (intra/inter costs + MVs vs prev) still runs per coded
  * frame: it feeds mb-tree's own-intra term and the legacy scene-cut. On the
- * lookahead path the popped ring entry already holds the SAME field: la_push
- * ran the identical blk8_intra_dispatch + zero-seeded blk8_inter on the same
- * plane contents against the same display-order predecessor (push order ==
- * pop order == display order), so d_intra + leg[PREV] substitute
- * byte-for-byte and the whole re-search (plus the duplicate downscale) is
- * skipped. */
+ * lookahead path the popped ring entry already holds that field, against the
+ * same display-order predecessor and, with hex, the pan vote's vectors in it, so the
+ * search and the downscale are skipped. */
     e->cur_wp_vote = e->cur_la_en && e->cur_la_en->aleg_have ? e->cur_la_en->wp_vote : -1;
     if (!RCR_PLAY(e)) TPROF(TP_LOWRES, {
         struct la_entry *lren = e->cur_la_en;
@@ -18109,7 +18241,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
     for (int i = 0; i < 8; i++) {
         mbt_memo_free(&e->bmbt[i]);
     }
-    free(e->la_lr_prev); free(e->la_anchor_lr); free(e->la_var);
+    free(e->la_prev_buf); free(e->la_anchor_buf); free(e->la_var); free(e->la_votes);
     free(e->la_anchor_mvx); free(e->la_anchor_mvy);
     for (int k = 0; k < 4; k++) {
         free(e->bseed_pend[k]); free(e->bseed_cur[k]);
@@ -18209,13 +18341,14 @@ void yah264_encoder_close(yah264_encoder_t *e)
  * of samsung_720p's 18-thread wall. This scans the whole input up
  * front so the split can put a worker boundary ON each one.
  *
- * It reproduces the encoder's own decision exactly rather than approximating it.
+ * It reproduces the encoder's own decision rather than approximating it, except
+ * that the pan carries over a few frames here and without limit in the encoder.
  * la_finalize reads nothing but scenecut_decide(keyint, sum_icost,
  * sum_cost[LR_LEG_PREV], la_since_idr) plus the flash guard, and la_chain_step
  * computes both sums against the IMMEDIATELY PRECEDING display-order frame --
- * no propagation, no anchor chain, no rate state. So a whole-input scan is just
- * that arithmetic replayed, with la_since_idr carried as the state machine it
- * is. Exactness is what keeps the split honest: a boundary that is NOT where
+ * no anchor chain, no rate state, and no propagation but the pan. So a
+ * whole-input scan is just that arithmetic replayed, with la_since_idr carried
+ * as the state machine it is. Exactness is what keeps the split honest: a boundary that is NOT where
  * the encoder would have put an IDR is a spurious IDR, and spurious IDRs cost
  * real bits.
  *
@@ -18238,7 +18371,12 @@ struct sc_scan {
     const pixel *const *src;
     const int *sstride;
     long *icost, *pzero;
-    long *pex;                   /* exact previous-frame cost by slot, -1 = not computed (NULL = no cache) */
+    struct sc_prev { long pc; int pan[2]; } *pex;   /* cost and pan since the previous frame by
+                                  * slot, pc -1 = not computed */
+    y264_lr_blk *leg;            /* the field the pan is voted from */
+    int64_t *votes;              /* LR_PAN_VOTES */
+    int oldest;                  /* the first frame whose predecessor is still here */
+    int fields;
     int ipen;                    /* the lowres intra penalty (lr_intra_penalty) */
     int sparse;                  /* lr_sparse_p */
     int mask;                    /* frame i lives in slot i & mask: -1 = one slot per frame
@@ -18310,11 +18448,12 @@ static void sc_cost_task(void *ctx, int tid, int i)
     c->pzero[SCX(c, i)] = pz;
 }
 
-/* The exact sum_cost[LR_LEG_PREV] of frame `cur` against frame `ref`: the same
- * diamond la_lr_row runs, a row per task, reduced in row order (integer
- * addition regroups exactly, so the total matches the encoder's). */
+/* The cost of frame `cur` against frame `ref`: the diamond la_lr_row runs, or
+ * from a seed the one la_finalize's flash test runs, a row per task, reduced in
+ * row order (integer addition regroups exactly, so the total matches the
+ * encoder's). `leg` gets the field when set. */
 struct sc_exact { struct sc_scan *c; const pixel *cur, *ref;
-                  const int32_t *di; long *rowpc; };
+                  const int32_t *di; long *rowpc; const int *seed; y264_lr_blk *leg; };
 
 static void sc_exact_row(void *ctx, int tid, int my)
 {
@@ -18322,25 +18461,31 @@ static void sc_exact_row(void *ctx, int tid, int my)
     struct sc_scan *c = x->c;
     (void)tid;
     long pc = 0, last = 0;
+    y264_lr_blk *leg = x->leg ? x->leg + my * c->wmb : NULL;
     for (int mx = 0; mx < c->wmb; mx++) {
         if (c->sparse && lr_prev_skip(c->sparse, mx, my)) {
             pc += last;
+            if (leg) leg[mx] = leg[mx - 1];
             continue;
         }
         int mvx, mvy;
         const pixel *sb = x->cur + (size_t)(my * 8) * c->lr_w + mx * 8;
         long ii = x->di[my * c->wmb + mx];
-        long pp = blk8_inter(sb, c->lr_w, x->ref, c->lr_w,
+        long pp = x->seed
+                ? blk8_inter_seed(sb, c->lr_w, x->ref, c->lr_w, c->lr_w, c->lr_h, mx * 8, my * 8,
+                                  x->seed[0], x->seed[1], &mvx, &mvy)
+                : blk8_inter(sb, c->lr_w, x->ref, c->lr_w,
                              c->lr_w, c->lr_h, mx * 8, my * 8, &mvx, &mvy);
+        if (leg) leg[mx] = (y264_lr_blk){ (int32_t)pp, 0, (int16_t)mvx, (int16_t)mvy };
         pc += last = ii < pp ? ii : pp;
     }
     x->rowpc[my] = pc;
 }
 
 static long sc_exact_pcost(struct sc_scan *c, ntp_pool_t *pool, long *rowpc,
-                           int cur, int ref)
+                           int cur, int ref, const int *seed, y264_lr_blk *leg)
 {
-    struct sc_exact x = { c, c->lr[SCX(c, cur)], c->lr[SCX(c, ref)], c->dintra[SCX(c, cur)], rowpc };
+    struct sc_exact x = { c, c->lr[SCX(c, cur)], c->lr[SCX(c, ref)], c->dintra[SCX(c, cur)], rowpc, seed, leg };
     if (pool && ntp_pool_nthreads(pool) > 1 && c->hmb > 1)
         ntp_parallel_for(pool, c->hmb, sc_exact_row, &x);
     else
@@ -18350,18 +18495,27 @@ static long sc_exact_pcost(struct sc_scan *c, ntp_pool_t *pool, long *rowpc,
     return pc;
 }
 
-/* Frame i's exact cost against frame i-1, computed once: the jump test reads
- * it again for each of the next three frames that reach the full test. */
-static long sc_prev_pcost(struct sc_scan *c, ntp_pool_t *pool, long *rowpc, int i)
+/* Frame i's cost and pan against frame i-1 as la_chain_step has them, computed
+ * once: the jump test reads the cost again for each of the next three frames
+ * that reach the full test. */
+static const struct sc_prev *sc_prev_get(struct sc_scan *c, ntp_pool_t *pool, long *rowpc, int i)
 {
-    if (!c->pex) return sc_exact_pcost(c, pool, rowpc, i, i - 1);
-    long *v = &c->pex[SCX(c, i)];
-    if (*v < 0) *v = sc_exact_pcost(c, pool, rowpc, i, i - 1);
-    return *v;
+    struct sc_prev *v = &c->pex[SCX(c, i)];
+    if (v->pc >= 0) return v;
+    /* the encoder carries the last pan however long no frame has one of its own;
+     * this scan carries it five frames */
+    v->pan[0] = v->pan[1] = 0;
+    if (!c->fields && i > c->oldest)
+        memcpy(v->pan, sc_prev_get(c, pool, rowpc, i - 1)->pan, sizeof v->pan);
+    v->pc = sc_exact_pcost(c, pool, rowpc, i, i - 1, NULL, c->leg);
+    if (!c->fields)
+        v->pc -= lr_pan_vote(c->leg, c->dintra[SCX(c, i)], c->icost[SCX(c, i)], c->lr[SCX(c, i)],
+                             c->lr[SCX(c, i - 1)], c->wmb, c->hmb, c->votes, v->pan);
+    return v;
 }
 
 /* One frame of la_finalize's state machine, replayed: frame i's IDR decision
- * (returned) and whether it was a cut (*raw_out). Reads frames i-4..i+1 of the
+ * (returned) and whether it was a cut (*raw_out). Reads frames i-6..i+1 of the
  * scan (i+1 only when has_next), and cleared[] by slot, so the whole-input
  * scan and the streamed one run the same arithmetic on the same values. The
  * screen is the real decision run on the upper bound: scenecut_decide is
@@ -18376,16 +18530,17 @@ static int sc_step(struct sc_scan *c, ntp_pool_t *pool, long *rowpc,
 {
     int raw = 0;
     long ic = c->icost[SCX(c, i)];
+    c->oldest = i > 6 ? i - 5 : 1;
     if (!sc->off && st->have_prev_fin && !cleared[SCX(c, i)] &&
         st->since_idr >= sc->keyint_min &&
         scenecut_decide(sc, ic, c->pzero[SCX(c, i)], st->since_idr)) {
-        long pc = sc_prev_pcost(c, pool, rowpc, i);
+        long pc = sc_prev_get(c, pool, rowpc, i)->pc;
         raw = scenecut_decide(sc, ic, pc, st->since_idr);
         if (raw) {
             double rh[3]; int nh = 0;
             for (int j = 1; j <= 3 && i - j >= 1; j++)
                 if (c->icost[SCX(c, i - j)] > 0)
-                    rh[nh++] = (double)sc_prev_pcost(c, pool, rowpc, i - j)
+                    rh[nh++] = (double)sc_prev_get(c, pool, rowpc, i - j)->pc
                              / (double)c->icost[SCX(c, i - j)];
             if (!sc_jump_ok((double)pc / (double)ic, rh, nh, ic,
                             i - 1 >= 1 ? c->icost[SCX(c, i - 1)] : -1)) raw = 0;
@@ -18394,7 +18549,9 @@ static int sc_step(struct sc_scan *c, ntp_pool_t *pool, long *rowpc,
     if (raw && bframes > 0 && has_next && i >= 1) {
         /* Flash guard: does the successor still predict from the pre-cut
          * frame? Then the candidate was a flash, not a cut. */
-        long pc1 = sc_exact_pcost(c, pool, rowpc, i + 1, i - 1);
+        const int *pa = sc_prev_get(c, pool, rowpc, i)->pan, *pb = sc_prev_get(c, pool, rowpc, i + 1)->pan;
+        int pan[2] = { pa[0] + pb[0], pa[1] + pb[1] };
+        long pc1 = sc_exact_pcost(c, pool, rowpc, i + 1, i - 1, pan, NULL);
         if (!scenecut_decide(sc, c->icost[SCX(c, i + 1)], pc1, st->since_idr + 1)) {
             raw = 0;
             cleared[SCX(c, i + 1)] = 1;
@@ -18445,10 +18602,13 @@ static int scan_core(const yah264_param_t *param,
     c.icost = calloc((size_t)n, sizeof(*c.icost));
     c.pzero = calloc((size_t)n, sizeof(*c.pzero));
     c.pex = malloc((size_t)n * sizeof(*c.pex));
-    if (c.pex) for (int i = 0; i < n; i++) c.pex[i] = -1;
+    if (c.pex) for (int i = 0; i < n; i++) c.pex[i].pc = -1;
+    c.leg = malloc((size_t)nmb * sizeof(*c.leg));
+    c.votes = calloc(LR_PAN_VOTES, sizeof(*c.votes));
+    c.fields = param->interlaced;
     long *rowpc = calloc((size_t)c.hmb, sizeof(*rowpc));
     unsigned char *cleared = calloc((size_t)n, 1);
-    int ok = c.lr && c.dintra && c.icost && c.pzero && c.pex && rowpc && cleared;
+    int ok = c.lr && c.dintra && c.icost && c.pzero && c.pex && c.leg && c.votes && rowpc && cleared;
     for (int i = 0; ok && i < n; i++) {
         c.lr[i] = malloc(lrsz * sizeof(pixel));
         c.dintra[i] = malloc((size_t)nmb * sizeof(int32_t));
@@ -18491,7 +18651,7 @@ static int scan_core(const yah264_param_t *param,
         if (c.lr) free(c.lr[i]);
         if (c.dintra) free(c.dintra[i]);
     }
-    free(c.lr); free(c.dintra); free(c.icost); free(c.pzero); free(c.pex);
+    free(c.lr); free(c.dintra); free(c.icost); free(c.pzero); free(c.pex); free(c.leg); free(c.votes);
     free(rowpc); free(cleared);
     return rc;
 }
@@ -18502,7 +18662,7 @@ static int scan_core(const yah264_param_t *param,
  * frame's decision needs its successor (the flash guard), so it lands one
  * push late; flush settles the last frame. The decisions are the whole-input
  * scan's, frame for frame: same costs, same step, and the step never reads
- * further back than frame i-4 or further on than i+1. */
+ * further back than frame i-6 or further on than i+1. */
 #define SCS_RING 8
 struct yah264_cutscan {
     struct sc_scan c;
@@ -18511,7 +18671,8 @@ struct yah264_cutscan {
     int bframes, n;
     pixel *lr[SCS_RING];
     int32_t *dintra[SCS_RING];
-    long icost[SCS_RING], pzero[SCS_RING], pex[SCS_RING];
+    long icost[SCS_RING], pzero[SCS_RING];
+    struct sc_prev pex[SCS_RING];
     unsigned char cleared[SCS_RING];
     long *rowpc;
 };
@@ -18520,7 +18681,7 @@ void yah264_cutscan_close(yah264_cutscan_t *s)
 {
     if (!s) return;
     for (int i = 0; i < SCS_RING; i++) { free(s->lr[i]); free(s->dintra[i]); }
-    free(s->rowpc);
+    free(s->rowpc); free(s->c.leg); free(s->c.votes);
     free(s);
 }
 
@@ -18541,10 +18702,14 @@ yah264_cutscan_t *yah264_cutscan_open(const yah264_param_t *param, int depth)
     c->ipen = lr_intra_penalty(param);
     c->sparse = lr_sparse_p(param);
     c->mask = SCS_RING - 1;
+    c->fields = param->interlaced;
     c->lr = s->lr; c->dintra = s->dintra;
     c->icost = s->icost; c->pzero = s->pzero; c->pex = s->pex;
     size_t lrsz = (size_t)c->lr_w * c->lr_h, nmb = (size_t)c->wmb * c->hmb;
-    int ok = (s->rowpc = calloc((size_t)c->hmb, sizeof(long))) != NULL;
+    s->rowpc = calloc((size_t)c->hmb, sizeof(long));
+    c->leg = malloc(nmb * sizeof(*c->leg));
+    c->votes = calloc(LR_PAN_VOTES, sizeof(*c->votes));
+    int ok = s->rowpc && c->leg && c->votes;
     for (int i = 0; ok && i < SCS_RING; i++) {
         s->lr[i] = malloc(lrsz * sizeof(pixel));
         s->dintra[i] = malloc(nmb * sizeof(int32_t));
@@ -18564,7 +18729,7 @@ int yah264_cutscan_push(yah264_cutscan_t *s, const void *luma, int stride)
                  s->c.w, s->c.h);
     sc_cost_task(&s->c, 0, i);
     s->cleared[SCX(&s->c, i)] = 0;
-    s->pex[SCX(&s->c, i)] = -1;
+    s->pex[SCX(&s->c, i)].pc = -1;
     s->n = i + 1;
     if (i == 0) return -1;
     int raw;
@@ -18625,7 +18790,7 @@ void yah264_shotscan_close(yah264_shotscan_t *s)
         if (s->c.lr) free(s->c.lr[i]);
         if (s->c.dintra) free(s->c.dintra[i]);
     }
-    free(s->c.lr); free(s->c.dintra); free(s->c.icost); free(s->c.pzero); free(s->c.pex);
+    free(s->c.lr); free(s->c.dintra); free(s->c.icost); free(s->c.pzero); free(s->c.pex); free(s->c.leg); free(s->c.votes);
     free(s->rowpc); free(s->cleared); free(s->idr); free(s->shots);
     free(s);
 }
@@ -18648,7 +18813,8 @@ yah264_shotscan_t *yah264_shotscan_open(const yah264_param_t *param, int depth,
     c->lr_h = c->hmb * 16 / 2;
     c->ipen = lr_intra_penalty(param);
     c->sparse = lr_sparse_p(param);
-    /* the step reads back to frame i-4 and on to i+1, and a push lands a
+    c->fields = param->interlaced;
+    /* the step reads back to frame i-6 and on to i+1, and a push lands a
      * whole batch before stepping the frame ahead of it */
     int ring = 8;
     while (ring < max_batch + 8) ring <<= 1;
@@ -18659,10 +18825,12 @@ yah264_shotscan_t *yah264_shotscan_open(const yah264_param_t *param, int depth,
     c->dintra = calloc((size_t)ring, sizeof(*c->dintra));
     c->icost = calloc((size_t)ring, sizeof(long));
     c->pzero = calloc((size_t)ring, sizeof(long));
-    c->pex = calloc((size_t)ring, sizeof(long));
+    c->pex = calloc((size_t)ring, sizeof(*c->pex));
+    c->leg = malloc(nmb * sizeof(*c->leg));
+    c->votes = calloc(LR_PAN_VOTES, sizeof(*c->votes));
     s->cleared = calloc((size_t)ring, 1);
     s->rowpc = calloc((size_t)c->hmb, sizeof(long));
-    int ok = c->lr && c->dintra && c->icost && c->pzero && c->pex && s->cleared && s->rowpc;
+    int ok = c->lr && c->dintra && c->icost && c->pzero && c->pex && c->leg && c->votes && s->cleared && s->rowpc;
     for (int i = 0; ok && i < ring; i++) {
         c->lr[i] = malloc(lrsz * sizeof(pixel));
         c->dintra[i] = malloc(nmb * sizeof(int32_t));
@@ -18752,7 +18920,7 @@ int yah264_shotscan_push(yah264_shotscan_t *s, const void *const *luma,
     int base = s->n;
     for (int j = 0; j < k; j++) {
         s->cleared[SCX(&s->c, base + j)] = 0;
-        s->c.pex[SCX(&s->c, base + j)] = -1;
+        s->c.pex[SCX(&s->c, base + j)].pc = -1;
     }
     s->n = base + k;
     /* every frame with a successor in hand is decidable now */
@@ -18812,7 +18980,7 @@ int yah264_shotscan_signature(const yah264_param_t *param, char *buf, int cap)
                      sc.off ? "off" : "on", ss_dbl(th, sizeof th, sc.thresh_max),
                      param->bframes > 0, ss_dbl(ju, sizeof ju, SC_JUMP),
                      ss_dbl(fl, sizeof fl, SC_FLOOR), 1,
-                     LR_I10_MODE, lr_intra_penalty(param), 1);
+                     LR_I10_MODE, lr_intra_penalty(param), 2);
     /* Above 8 bits the scan's costs are read off 8-bit lowres samples, which
      * moves its cuts; the field keeps a scan saved by a build that costed
      * 10-bit samples from being reused. 8-bit lines are left as they were. */
@@ -18821,6 +18989,9 @@ int yah264_shotscan_signature(const yah264_param_t *param, char *buf, int cap)
     /* costs from part of the blocks place other cuts */
     if (lr_sparse_p(param) && n >= 0 && n < cap)
         n += snprintf(buf + n, (size_t)(cap - n), " lr-blocks=1/%d", lr_sparse_p(param));
+    /* field coding votes no pan */
+    if (param->interlaced && n >= 0 && n < cap)
+        n += snprintf(buf + n, (size_t)(cap - n), " fields=1");
     return n < 0 || n >= cap ? -1 : n;
 }
 
@@ -18957,10 +19128,10 @@ const char *yah264_encoder_backend(const yah264_encoder_t *e)
 
 /* Our scene-cut, applied causally to the hardware path (docs/hardware-mode.md
  * step 2, item 4; --no-scenecut turns it off). The same
- * lowres intra / zero-motion / exact-diamond costs and the same decision rule
- * as the lookahead and the pre-scan, run on each frame as it arrives against
- * the previous one, so a cut at frame N forces an IDR at N with no added
- * latency. What it cannot do without a frame of lookahead is the flash guard
+ * lowres intra / zero-motion / exact-diamond costs, without the pan vote, and the
+ * same decision rule as the lookahead and the pre-scan, run on each frame as it
+ * arrives against the previous one, so a cut at frame N forces an IDR at N with
+ * no added latency. What it cannot do without a frame of lookahead is the flash guard
  * (the pre-scan checks that N+1 still predicts badly from N-1), so a one-frame
  * flash costs an extra IDR here; the hardware's own keyint remains the
  * backstop for the interval. */
@@ -19010,7 +19181,7 @@ static int hw_scenecut_probe(yah264_encoder_t *e, const yah264_picture_t *pic)
         if (h->since_idr >= h->cfg.keyint) force = 1;
         else if (!h->cfg.off && h->since_idr >= h->cfg.keyint_min &&
                  scenecut_decide(&h->cfg, ic, pz, h->since_idr)) {
-            long pc = sc_exact_pcost(&h->c, NULL, h->rowpc, cur, prev);
+            long pc = sc_exact_pcost(&h->c, NULL, h->rowpc, cur, prev, NULL, NULL);
             force = scenecut_decide(&h->cfg, ic, pc, h->since_idr);
         }
     }

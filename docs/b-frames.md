@@ -20,9 +20,9 @@ SATD-folding rows are on VMAF-NEG (earlier metric).
 
 With `--b-adapt 1` the lookahead decides frame by frame. A candidate stays a B
 while the sum of its 8x8 lowres blocks' cheapest costs (inter from either
-neighbor, or intra) is under 0.77 of its total intra cost. `--bframes`, the
-key-frame interval and scene cuts are hard limits. `--b-adapt 0` codes a
-fixed cadence.
+neighbor, or intra) is under 0.77 of its total intra cost. A flash ends the run,
+except in field coding or at `--weightp 0`. `--bframes`, the key-frame interval
+and scene cuts are hard limits. `--b-adapt 0` codes a fixed cadence.
 
 With `--bframes 2` or more, `--b-pyramid normal` makes the middle B a
 reference that the leaves on either side read.

@@ -2587,7 +2587,7 @@ static double rf2_open_cme(const yah264_encoder_t *e, int *nusable)
     int nwin = rf2_window(e);
     for (int i = 0; i < e->la_n && i < nwin && n < (int)(sizeof v / sizeof v[0]); i++) {
         const struct la_entry *en = &e->la[(e->la_head + i) % e->la_cap];
-        if (en->sum_cost[LR_LEG_PREV] > 0) v[n++] = (double)en->sum_cost[LR_LEG_PREV];
+        if (en->prev_cost > 0) v[n++] = (double)en->prev_cost;
     }
     *nusable = n;
     if (n < 2) return -1.0;
@@ -2605,8 +2605,8 @@ static double rf2_open_iratio(const yah264_encoder_t *e)
     int nwin = rf2_window(e);
     for (int i = 0; i < e->la_n && i < nwin && n < 32; i++) {
         const struct la_entry *en = &e->la[(e->la_head + i) % e->la_cap];
-        if (en->sum_cost[LR_LEG_PREV] > 0 && en->sum_icost > 0)
-            v[n++] = (double)en->sum_cost[LR_LEG_PREV] / (double)en->sum_icost;
+        if (en->prev_cost > 0 && en->sum_icost > 0)
+            v[n++] = (double)en->prev_cost / (double)en->sum_icost;
     }
     if (n < 2) return 0.0;
     for (int i = 1; i < n; i++) { double t = v[i]; int j = i; while (j > 0 && v[j-1] > t) { v[j] = v[j-1]; j--; } v[j] = t; }

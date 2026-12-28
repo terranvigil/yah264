@@ -1282,12 +1282,14 @@ YAH264_EXPORT int yah264_lookahead_delay(const yah264_param_t *param);
  *
  * Given the whole input's luma planes in display order, writes into idr[0..n) a
  * 1 for every frame this encoder's own lookahead would code as an IDR -- a
- * scene cut, or keyint frames since the last one -- and returns how many.
+ * scene cut, or keyint frames since the last one -- and returns how many. A
+ * scroll the search loses two or more frames in a row can place them elsewhere.
  * Returns -1 on bad arguments or allocation failure.
  *
  * Analysis only: it opens no encoder and emits no bits. The answer depends on
- * the input, the width/height and keyint/bframes alone, so it is the same at
- * any `nthreads`; nthreads only says how much of the machine to scan with. */
+ * the input and the settings yah264_shotscan_signature names, so it is the
+ * same at any `nthreads`; nthreads only says how much of the machine to scan
+ * with. */
 /* A shot, from the pre-scan: frames [first, last] between two scene cuts,
  * with the lowres intra cost (mean, peak) and the zero-motion inter cost
  * (mean, from the second frame) over it, and their ratio (low = static,

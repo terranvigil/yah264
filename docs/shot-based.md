@@ -15,8 +15,10 @@ What didn't work, which is on VMAF-NEG (earlier metric).
 
 **The pre-scan.** The shot detector is the lookahead's own scene-cut decision
 run ahead of the encode. Because it replays the same state machine, flash guard
-included, the keyframes it reports are exactly the ones the encode places. The
-scan runs in parallel and codes nothing. From a file it's a pass of its own
+included, the keyframes it reports are the ones the encode places. The one
+exception can be a scroll the search loses two or more frames in a row, because
+the scan traces the picture's motion back only a few frames. The scan runs in
+parallel and codes nothing. From a file it's a pass of its own
 that reads each frame's luma, keeps a byte per frame and drops the picture. The
 encode then rewinds and streams as usual, so memory stays at what a plain
 encode uses. Because a pipe can't be read twice, the shot modes hold piped
