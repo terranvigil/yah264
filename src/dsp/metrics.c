@@ -10,6 +10,7 @@
 #include "transform.h"
 #include "../common/ledger.h"
 #include <stdlib.h>
+#include <string.h>
 
 const uint8_t y264_pu_width[Y264_PU_COUNT]  = { 16, 16, 8, 8, 8, 4, 4 };
 const uint8_t y264_pu_height[Y264_PU_COUNT] = { 16,  8, 16, 8, 4, 8, 4 };
@@ -111,16 +112,6 @@ typedef int16_t  y264_sum_signed_t;
 typedef uint32_t y264_sum2_t;
 #define Y264_BPS 16
 #endif
-static inline y264_sum2_t satd_abs2(y264_sum2_t a)
-{
-    y264_sum2_t s = ((a >> (Y264_BPS - 1)) & (((y264_sum2_t)1 << Y264_BPS) + 1)) * (y264_sum_t)-1;
-    return (a + s) ^ s;
-}
-#define Y264_HADAMARD4(d0,d1,d2,d3,s0,s1,s2,s3) do {              \
-    y264_sum2_t t0 = (s0)+(s1), t1 = (s0)-(s1);                  \
-    y264_sum2_t t2 = (s2)+(s3), t3 = (s2)-(s3);                  \
-    (d0)=t0+t2; (d2)=t0-t2; (d1)=t1+t3; (d3)=t1-t3; } while (0)
-
 /* Recover one packed word's two lanes and return |lo| + |hi|.
  *
  * A lane holds a signed value, and a negative low lane borrows from the high
@@ -173,24 +164,69 @@ static inline int satd4x4_core(const pixel *a, int as, const pixel *b, int bs)
     return sum;
 }
 
-/* One 8x4 SATD (SWAR, two 4-wide column groups packed) = the two constituent 4x4
- * SATDs summed, at ~half the ops of two satd4x4 calls. */
-static inline int satd8x4_core(const pixel *a, int as, const pixel *b, int bs)
+#if Y264_BIT_DEPTH > 8
+typedef int32_t tex_coef_t;
+#else
+typedef int16_t tex_coef_t;
+#endif
+#if defined(__SSE2__) && Y264_BIT_DEPTH == 8
+static inline void zip64(tex_coef_t o[64], const tex_coef_t v[64])
 {
-    NLED(satd_call, 1); NLED(satd_pix, 32); NLED_SATD(32);
-    y264_sum2_t tmp[4][4], a0, a1, a2, a3, sum = 0;
-    for (int i = 0; i < 4; i++, a += as, b += bs) {
-        a0 = (y264_sum2_t)(a[0] - b[0]) + ((y264_sum2_t)(a[4] - b[4]) << Y264_BPS);
-        a1 = (y264_sum2_t)(a[1] - b[1]) + ((y264_sum2_t)(a[5] - b[5]) << Y264_BPS);
-        a2 = (y264_sum2_t)(a[2] - b[2]) + ((y264_sum2_t)(a[6] - b[6]) << Y264_BPS);
-        a3 = (y264_sum2_t)(a[3] - b[3]) + ((y264_sum2_t)(a[7] - b[7]) << Y264_BPS);
-        Y264_HADAMARD4(tmp[i][0], tmp[i][1], tmp[i][2], tmp[i][3], a0, a1, a2, a3);
+    for (int i = 0; i < 32; i++) { o[2 * i] = v[i]; o[2 * i + 1] = v[32 + i]; }
+}
+#endif
+/* One 8x8 SATD as four 4x4 tiles side by side, sixteen lanes a row, so every
+ * loop vectorizes. The last butterfly is |a+b| + |a-b| = 2*max(|a|,|b|). At
+ * 8 bits the 32 maxima are at most 2040 each and their sum fits 16 bits. */
+static int satd8x8_core(const pixel *a, int as, const pixel *b, int bs)
+{
+    NLED(satd_call, 2); NLED(satd_pix, 64); NLED_SATD(32); NLED_SATD(32);
+    pixel pa[64], pb[64];
+    tex_coef_t d[64], v[64], h[64];
+    for (int y = 0; y < 8; y++) {
+        int o = (y & 3) * 16 + (y >> 2) * 8;
+        memcpy(pa + o, a + y * as, 8 * sizeof(pixel));
+        memcpy(pb + o, b + y * bs, 8 * sizeof(pixel));
     }
-    for (int i = 0; i < 4; i++) {
-        Y264_HADAMARD4(a0, a1, a2, a3, tmp[0][i], tmp[1][i], tmp[2][i], tmp[3][i]);
-        sum += satd_abs2(a0) + satd_abs2(a1) + satd_abs2(a2) + satd_abs2(a3);
+    for (int i = 0; i < 64; i++) d[i] = (tex_coef_t)(pa[i] - pb[i]);
+    for (int x = 0; x < 16; x++) {
+        int s01 = d[x] + d[16 + x], d01 = d[x] - d[16 + x];
+        int s23 = d[32 + x] + d[48 + x], d23 = d[32 + x] - d[48 + x];
+        v[x]      = (tex_coef_t)(s01 + s23);
+        v[16 + x] = (tex_coef_t)(s01 - s23);
+        v[32 + x] = (tex_coef_t)(d01 + d23);
+        v[48 + x] = (tex_coef_t)(d01 - d23);
     }
-    return (int)(((y264_sum_t)sum) + (sum >> Y264_BPS));
+    y264_sum_t sum = 0;
+#if defined(__SSE2__) && Y264_BIT_DEPTH == 8
+    /* splitting neighbors costs SSE2 three shuffles a vector: interleave the
+     * halves until neighbors sit 16 and 8 lanes apart */
+    zip64(h, v); zip64(v, h); zip64(h, v);
+    for (int k = 0; k < 64; k += 32)
+        for (int i = k; i < k + 16; i++) {
+            v[i]      = (tex_coef_t)(h[i] + h[16 + i]);
+            v[16 + i] = (tex_coef_t)(h[i] - h[16 + i]);
+        }
+    for (int k = 0; k < 64; k += 16)
+        for (int i = k; i < k + 8; i++) {
+            tex_coef_t p = v[i], q = v[8 + i];
+            p = (tex_coef_t)(p < 0 ? -p : p);
+            q = (tex_coef_t)(q < 0 ? -q : q);
+            sum = (y264_sum_t)(sum + (p > q ? p : q));
+        }
+#else
+    for (int i = 0; i < 32; i++) {
+        h[i]      = (tex_coef_t)(v[2 * i] + v[2 * i + 1]);
+        h[32 + i] = (tex_coef_t)(v[2 * i] - v[2 * i + 1]);
+    }
+    for (int i = 0; i < 32; i++) {
+        tex_coef_t p = h[2 * i], q = h[2 * i + 1];
+        p = (tex_coef_t)(p < 0 ? -p : p);
+        q = (tex_coef_t)(q < 0 ? -q : q);
+        sum = (y264_sum_t)(sum + (p > q ? p : q));
+    }
+#endif
+    return 2 * (int)sum;
 }
 
 /* SATD: sum of absolute values of the 4x4 Hadamard transform of the residual. */
@@ -199,11 +235,9 @@ static int satd_c_4x4(const pixel *a, int as, const pixel *b, int bs)
     return satd4x4_core(a, as, b, bs);
 }
 
-/* Fused 8x8 / 16x16 SATD from the 8-wide 8x4 kernel (two/eight tiles). */
 static int satd_c_8x8(const pixel *a, int as, const pixel *b, int bs)
 {
-    return satd8x4_core(a, as, b, bs)
-         + satd8x4_core(a + 4*as, as, b + 4*bs, bs);
+    return satd8x8_core(a, as, b, bs);
 }
 
 /* The x4 reference: four single SATDs, so the scores are exact by construction
@@ -222,11 +256,9 @@ static void satd_quad_c_8x8(const pixel *src, int ss,
 
 static int satd_c_16x16(const pixel *a, int as, const pixel *b, int bs)
 {
-    int s = 0;
-    for (int by = 0; by < 16; by += 4)
-        for (int bx = 0; bx < 16; bx += 8)
-            s += satd8x4_core(a + by*as + bx, as, b + by*bs + bx, bs);
-    return s;
+    return satd8x8_core(a, as, b, bs) + satd8x8_core(a + 8, as, b + 8, bs)
+         + satd8x8_core(a + 8*as, as, b + 8*bs, bs)
+         + satd8x8_core(a + 8*as + 8, as, b + 8*bs + 8, bs);
 }
 
 /* Both psy-RD texture terms of one 16x16 in one pass over the pixels.
@@ -248,11 +280,6 @@ static int satd_c_16x16(const pixel *a, int as, const pixel *b, int bs)
  *
  * Range: a 4x4 coefficient is at most 16 samples and an 8x8 one 64, so 8-bit
  * coefficients fit int16 (64 * 255 < 2^15) and deeper ones take int32. */
-#if Y264_BIT_DEPTH > 8
-typedef int32_t tex_coef_t;
-#else
-typedef int16_t tex_coef_t;
-#endif
 static void texture_ac48_c_16x16(const pixel *p, int stride, long out[2])
 {
     /* v: per band, the four vertical frequencies x sixteen columns.
@@ -371,15 +398,12 @@ static int sa8d_c_16x16(const pixel *p, int ps, const pixel *q, int qs)
 /* Pixel sum and sum of squares of a 16x16. */
 static void var_c_16x16(const pixel *p, int stride, uint32_t out[2])
 {
+    pixel b[256];
     uint32_t s1 = 0, s2 = 0;
-    for (int y = 0; y < 16; y++, p += stride) {
-        uint32_t r1 = 0, r2 = 0;
-        for (int x = 0; x < 16; x++) {
-            uint32_t v = p[x];
-            r1 += v; r2 += v * v;
-        }
-        s1 += r1; s2 += r2;
-    }
+    for (int y = 0; y < 16; y++) memcpy(b + 16 * y, p + y * stride, 16 * sizeof(pixel));
+    /* one loop a sum: each vectorizes at its own width */
+    for (int i = 0; i < 256; i++) s1 += b[i];
+    for (int i = 0; i < 256; i++) s2 += (uint32_t)(b[i] * b[i]);
     out[0] = s1; out[1] = s2;
 }
 
