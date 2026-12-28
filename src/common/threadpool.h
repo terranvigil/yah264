@@ -32,6 +32,10 @@ int         ntp_pool_nthreads(const ntp_pool_t *p);
 void        ntp_pool_overlap(ntp_pool_t *p);
 /* How many times a stalled row left its worker. */
 long        ntp_pool_parks(ntp_pool_t *p);
+/* Rows of wavefronts without ntp_park_hint start at least `cells` behind the row above,
+ * or half the row where that's less. */
+void        ntp_pool_side_lead(ntp_pool_t *p, int cells);
+int         ntp_pool_side_lead_get(const ntp_pool_t *p);
 /* Milliseconds the pool has spent with no live job, sampled lock-free so a
  * driver stage can be charged for the idleness it causes. 0 unless the pool
  * profiler (Y264_NTP_PROF) is on. */

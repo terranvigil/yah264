@@ -380,15 +380,18 @@ static void lead_cell(void *ctx, int t, int r, int c)
 }
 static int test_lead(void)
 {
-    static const struct { int threads, ncols, want; } k[] = {
-        { 2, 120, 16 }, { 4, 120, 15 }, { 8, 120, 7 }, { 16, 120, 3 }, { 24, 120, 2 },
-        { 4, 80, 10 }, { 8, 80, 5 }, { 8, 22, 2 }, { 8, 3, 2 }, { 4, 1, 1 },
+    static const struct { int threads, ncols, want, side, hint; } k[] = {
+        { 2, 120, 16, 0, 0 }, { 4, 120, 15, 0, 0 }, { 8, 120, 7, 0, 0 }, { 16, 120, 3, 0, 0 }, { 24, 120, 2, 0, 0 },
+        { 4, 80, 10, 0, 0 }, { 8, 80, 5, 0, 0 }, { 8, 22, 2, 0, 0 }, { 8, 3, 2, 0, 0 }, { 4, 1, 1, 0, 0 },
+        { 16, 120, 15, 15, 0 }, { 16, 15, 7, 15, 0 }, { 16, 8, 4, 15, 0 }, { 16, 120, 3, 15, 1 },
     };
     int fail = 0;
     for (size_t i = 0; i < sizeof k / sizeof k[0] && !fail; i++) {
         ntp_pool_t *p = ntp_pool_create(k[i].threads);
+        ntp_pool_side_lead(p, k[i].side);
         for (int rep = 0; rep < 5 && !fail; rep++) {
             struct lead w = { .want = k[i].want };
+            if (k[i].hint) ntp_park_hint();
             ntp_wavefront(p, 3, k[i].ncols, NULL, lead_cell, &w);
             if (atomic_load(&w.early) || atomic_load(&w.stuck)) {
                 fprintf(stderr, "row start at %d threads, %d columns: %s cell %d\n", k[i].threads,

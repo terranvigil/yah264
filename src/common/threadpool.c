@@ -420,6 +420,7 @@ struct ntp_pool {
     int              shared;                  /* the last verdict of cpus_shared */
     int              overlap;                 /* ntp_pool_overlap */
     long             parks;                   /* rows parked so far (pool mutex) */
+    int              side_lead;               /* ntp_pool_side_lead */
     _Atomic uint64_t ran_ns, off_ns;          /* sampled row time; its off-CPU part */
     int              shutdown;
     unsigned         seq_next;                /* job registration counter */
@@ -519,11 +520,13 @@ static void wake_all(struct ntp_pool *p)
  * needs 2 (or ncols); waiting for more keeps the row from stalling on every
  * cell behind a slightly slower row above. The whole pool's rows, one lead
  * apart, still span at most half the grid, so the wait never idles a worker
- * that the wavefront could feed. */
-static int start_lead(const struct ntp_pool *p, int ncols)
+ * that the wavefront could feed. side = not a frame's rows (ntp_pool_side_lead). */
+static int start_lead(const struct ntp_pool *p, int ncols, int side)
 {
     int n = p->lead ? p->lead : ncols / (2 * p->nthreads);
     if (!p->lead && n > NTP_LEAD_MAX) n = NTP_LEAD_MAX;
+    if (!p->lead && side && n < p->side_lead)       /* past half, rows run one by one */
+        n = p->side_lead < ncols / 2 ? p->side_lead : ncols / 2;
     if (n < 2) n = 2;
     return n < ncols ? n : ncols;
 }
@@ -1906,6 +1909,16 @@ long ntp_pool_parks(ntp_pool_t *p)
     return n;
 }
 
+void ntp_pool_side_lead(ntp_pool_t *p, int cells)
+{
+    p->side_lead = cells;
+}
+
+int ntp_pool_side_lead_get(const ntp_pool_t *p)
+{
+    return p->side_lead;
+}
+
 int ntp_pool_nthreads(const ntp_pool_t *p)
 {
     return p ? p->nthreads : 0;
@@ -2047,7 +2060,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
     j->kind = kind;
     j->nrows = nrows;
     j->ncols = ncols;
-    j->start_need = start_lead(p, ncols);
+    j->start_need = start_lead(p, ncols, !j->hinted);
     j->thread_init = thread_init;
     j->cell_fn = cell_fn;
     j->for_fn = for_fn;

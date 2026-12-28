@@ -66,6 +66,8 @@
 #define ntp_pool_kick                   ntp_pool_kick_10
 #define ntp_pool_nthreads               ntp_pool_nthreads_10
 #define ntp_pool_overlap                ntp_pool_overlap_10
+#define ntp_pool_side_lead              ntp_pool_side_lead_10
+#define ntp_pool_side_lead_get          ntp_pool_side_lead_get_10
 #define ntp_pool_slot                   ntp_pool_slot_10
 #define ntp_prio_hint                   ntp_prio_hint_10
 #define ntp_home_hint                   ntp_home_hint_10

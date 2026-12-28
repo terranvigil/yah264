@@ -101,6 +101,13 @@ with 16. With the minimum of 2, a row would stall whenever the row above ran a
 little slower. The leads of all the workers' rows add up to at most half the
 picture width, unless the minimum applies.
 
+In pictures wider than 2560, the rows of the lookahead and the mb-tree start 15
+columns behind, or half the row where that's less. A column there is 8 or 16
+macroblocks. An mb-tree row at 3840 has 15 columns, so its lead is 7. The same
+lead applies where a whole frame is deblocked at once and to I frames with CAVLC.
+All of that needs at most 16 threads and frames that can overlap: no VBV, and
+B-pyramid.
+
 A row can still catch up with the row above. Its worker waits up to 25
 microseconds, then sleeps until that row moves on. Without a VBV, and while rows
 of another frame are in flight, it waits about 2 microseconds, or 25 when nothing
@@ -514,7 +521,8 @@ bound yet).
 | two bursts at once under capped CRF | With one burst at a time the pool had no work at all for 15% to 22% of an 8-thread encode, and workers were busy 50% to 61% of the time against 66% to 77% without the cap. | At veryfast through ffmpeg, with the row above and the wider reference window: 2% to 5% less wall with 2 threads, 7% to 9% with 4 and 12% to 15% with 8. It takes about 120 MB more memory at 1080p |
 | a published row wakes one worker | Waking every idle worker for one ready row sends the rest back to sleep, on CPUs the running rows need. | At veryfast on the EPYC and Graviton4, 4% less wall with 16 threads and 6% to 9% less with 24. No gain with 8, or on the Xeon with 16 |
 | rows claimed in pairs when workers lose CPU time to other threads | A preempted worker stalls every row below it, and pairs halve the handoffs between threads. | Two 8-thread encodes on the same 8 CPUs: 1.2% to 2.1% less wall. One beside a process on half of its 8 CPUs: 3.7% to 4.7% less |
-| a stalled row leaves its worker | Workers slept in the middle of a row while rows of other frames were ready. | At medium with 16 threads, uncapped CRF: up to 5% less wall on the EPYC at 720p and 1080p, and 1% to 6% less on Graviton4. Four 8-thread encodes on the same 8 CPUs claim their rows in pairs, so nothing changes there |
+| a stalled row leaves its worker | Workers slept in the middle of a row while rows of other frames were ready. | At medium with 16 threads, uncapped CRF: up to 5% less wall on the EPYC at 720p and 1080p, and 1% to 5% less on Graviton4. Four 8-thread encodes on the same 8 CPUs claim their rows in pairs, so nothing changes there |
+| the lookahead's and mb-tree's rows start up to 15 columns behind at 4K | With 16 threads they started 2 columns behind the row above. | Three 4K clips at medium with 16 threads: up to 2.4% less wall on the EPYC and 1% to 3% less on Graviton4. With 24 and 32 threads it took up to 4% more on the EPYC, so it's off above 16 |
 | the next anchor's mb-tree computed while the current burst is coded | The thread that launches the bursts spent 12% to 19% of a capped encode on it with 8 and 16 threads, while most of the pool was idle. | Games at 1080p, veryfast, capped CRF, EPYC and Graviton4: 11% to 12% less wall with 8 threads and 16% to 19% less with 16. Without a cap, riverbed took 2% to 3% less with 8 threads and games changed by 2% at most. With 16 threads on the EPYC, veryfast took 1% to 3% more |
 | one B run of spare slots in the lookahead ring | The mb-tree computed ahead reads frames the encoder has popped. Without spare slots each new input waited for it. | At medium with 16 threads on the EPYC: 3% less wall on a static 720p clip and on one 4K clip, 2% on riverbed, and within 1% on six others. Within 1% on Graviton4. It takes 20 to 50 MB more memory at 720p, 25 to 65 MB at 1080p and up to 170 MB at 4K. Under a VBV the ring has none |
 | a thread that submits bands to the pool runs some of them | The workers come only when they finish a row. | At veryfast without a cap, up to 2% less wall with 16 threads. Under a cap, 1% more on the EPYC with 16 and no change elsewhere |
@@ -547,6 +555,7 @@ bound yet).
 | a fixed start lead of 8 macroblocks | 3% to 7% more wall at 16 threads, where eight macroblocks per row no longer fit the picture. |
 | deblocking and publishing inside a row's last macroblock | The row below waits for that macroblock. At veryfast with 16 threads it took 8% more wall than doing the work after it. |
 | paired rows on every frame | An encode alone on its CPUs took 1% to 3% more wall at medium with 8 threads, and up to 6% on riverbed. It gained nothing at veryfast. |
+| 15 columns of start lead for the lookahead below 4K, or with one frame in flight | With 16 threads at medium on Graviton4, riverbed at 1080p took 4% more wall. A 4K clip with `--bframes 0` took 6% more. |
 | pairing only while no worker is idle, or only the top of the frame | Up to 4% more wall and 7% more CPU than pairing every row, likely because a single row below a pair keeps catching up with it. |
 | leaving a stalled row under a VBV, or only when no worker is idle | With a VBV, medium and 32 threads, a 4K clip took 3% more wall on the EPYC and Graviton4, though a 1080p clip took 1% less. Leaving only when no worker is idle took 3% to 4% more at 4K. |
 | mb-tree split over the pool by rows and bands below 2160p | No less wall at 1080p on Graviton4 with 8 or 16 threads, for 1% more CPU. |

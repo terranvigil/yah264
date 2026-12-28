@@ -58,9 +58,9 @@ The three tiers mean this:
 | `Y264_MBT_PAIR_SCALE` | 1 | src/encoder/encoder.c:8441 |
 | `Y264_ME_AGREE` | 1 | src/encoder/motion.c:212 |
 | `Y264_ME_MINW` | 1920 | src/encoder/motion.c:210 |
-| `Y264_NTP_LEAD` | = the start-lead rule | src/common/threadpool.c:1567 |
-| `Y264_NTP_PAIR` | -1 | src/common/threadpool.c:1569 |
-| `Y264_NTP_PARK` | 1 | src/common/threadpool.c:1571 |
+| `Y264_NTP_LEAD` | = the start-lead rule | src/common/threadpool.c:1569 |
+| `Y264_NTP_PAIR` | -1 | src/common/threadpool.c:1571 |
+| `Y264_NTP_PARK` | 1 | src/common/threadpool.c:1573 |
 | `Y264_PART_EARLYTERM` | 4 | src/encoder/mbcode.c:6180 |
 | `Y264_PSY_DARK` | 5.0 | src/encoder/mbcode.c:935 |
 | `Y264_P_INTRA_CABAC` | 1 | src/encoder/mbcode.c:12523 |
