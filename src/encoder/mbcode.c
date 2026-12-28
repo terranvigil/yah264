@@ -13032,11 +13032,11 @@ static void icavlc_wf_cell(void *ctx, int idx, int r, int c)
 #define P_WF_SNAP (16 * 16 + 2 * 16 * 16)
 struct p_wf {
     y264_frame_t *base;
-    y264_frame_t *fc;                       /* [2 * nthreads] private frame copies */
+    y264_frame_t *fc;                       /* [3 * nthreads] private frame copies */
     struct p_mb  *recs;
     int           wmb, mlam;
     long          lam;
-    pixel       (*snap_skip)[P_WF_SNAP];    /* [2 * nthreads] per-worker scratch */
+    pixel       (*snap_skip)[P_WF_SNAP];    /* [3 * nthreads] per-worker scratch */
     pixel       (*snap_inter)[P_WF_SNAP];
     int8_t      (*nzbuf)[16 + 32];
     /* staircase (row_done set): per-row true-QPY-chain resolve state. rowqc[r]
@@ -13105,7 +13105,7 @@ static void p_wf_cell(void *ctx, int idx, int r, int c)
 /* Run P pass-1a on the pool; returns 1 on success, 0 to fall back to serial. */
 static int p_wf_run(y264_frame_t *f, struct p_mb *recs, int mlam, long lam, int wt)
 {
-    wt *= 2;                    /* ntp_pair_hint */
+    wt *= 3;                    /* ntp_park_hint */
     ntp_pool_t *pool = (ntp_pool_t *)f->pool;
     struct p_wf w = { f, ntp_pool_slot(pool, 0, (size_t)wt * sizeof(y264_frame_t)),
                       recs, f->wmb, mlam, lam,
@@ -13118,7 +13118,7 @@ static int p_wf_run(y264_frame_t *f, struct p_mb *recs, int mlam, long lam, int 
     int ok = w.fc && w.snap_skip && w.snap_inter && w.nzbuf  && w.rowqc;
     if (ok) {
         ntp_prof_tag("analyze_P");
-        ntp_pair_hint();
+        ntp_park_hint();
         if (f->row_done) ntp_tail_hint(f->row_tail, f->row_done_ctx);
         ntp_wavefront_gated(pool, f->hmb, f->wmb, p_wf_init,
                             p_wf_cell, &w, f->row_ready, f->row_gate_ctx);
@@ -13179,7 +13179,7 @@ static void b_wf_cell(void *ctx, int idx, int r, int c)
 }
 static int b_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam, int wt)
 {
-    wt *= 2;                    /* ntp_pair_hint */
+    wt *= 3;                    /* ntp_park_hint */
     ntp_pool_t *pool = (ntp_pool_t *)f->pool;
     struct b_wf w = { f, ntp_pool_slot(pool, 0, (size_t)wt * sizeof(y264_frame_t)),
                       recs, f->wmb, mlam, lam,
@@ -13191,7 +13191,7 @@ static int b_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam, int
     int ok = w.fc && w.nzbuf  && w.snap_best && w.rowqc;
     if (ok) {
         ntp_prof_tag("analyze_B");
-        ntp_pair_hint();
+        ntp_park_hint();
         if (f->row_done) ntp_tail_hint(f->row_tail, f->row_done_ctx);
         ntp_wavefront_gated(pool, f->hmb, f->wmb, b_wf_init,
                             b_wf_cell, &w, f->row_ready, f->row_gate_ctx);
@@ -13206,8 +13206,8 @@ static int b_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam, int
  * serial WPP estimator, so bit-exact to it. */
 struct pcb_wf {
     y264_frame_t *base;
-    y264_frame_t *fc;                       /* [2 * nthreads] private frame copies */
-    y264_cabac_t *cb;                       /* [2 * nthreads] private cabac (ctx/est_ctx) */
+    y264_frame_t *fc;                       /* [3 * nthreads] private frame copies */
+    y264_cabac_t *cb;                       /* [3 * nthreads] private cabac (ctx/est_ctx) */
     struct p_mb  *recs;
     int           wmb, mlam;
     long          lam;
@@ -13283,7 +13283,7 @@ static void pcb_wf_cell(void *ctx, int idx, int r, int c)
 static int pcb_wf_run(y264_frame_t *f, struct p_mb *recs, int mlam, long lam,
                       int wt, const uint8_t *slice_ctx)
 {
-    wt *= 2;                    /* ntp_pair_hint */
+    wt *= 3;                    /* ntp_park_hint */
     ntp_pool_t *pool = (ntp_pool_t *)f->pool;
     uint8_t (*wpp)[Y264_CABAC_CTX] = ntp_pool_slot(pool, 6, (size_t)f->hmb * WPP_ROWS * sizeof *wpp);
     struct pcb_wf w = { f, ntp_pool_slot(pool, 0, (size_t)wt * sizeof(y264_frame_t)),
@@ -13299,7 +13299,7 @@ static int pcb_wf_run(y264_frame_t *f, struct p_mb *recs, int mlam, long lam,
              w.rowqc;
     if (ok) {
         ntp_prof_tag("analyze_Pcb");
-        ntp_pair_hint();
+        ntp_park_hint();
         if (f->row_done) ntp_tail_hint(f->row_tail, f->row_done_ctx);
         ntp_wavefront_gated(pool, f->hmb, f->wmb, pcb_wf_init,
                             pcb_wf_cell, &w, f->row_ready, f->row_gate_ctx);
@@ -13379,7 +13379,7 @@ static void bcb_wf_cell(void *ctx, int idx, int r, int c)
 static int bcb_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam,
                       int wt, const uint8_t *slice_ctx)
 {
-    wt *= 2;                    /* ntp_pair_hint */
+    wt *= 3;                    /* ntp_park_hint */
     ntp_pool_t *pool = (ntp_pool_t *)f->pool;
     uint8_t (*wpp)[Y264_CABAC_CTX] = ntp_pool_slot(pool, 6, (size_t)f->hmb * WPP_ROWS * sizeof *wpp);
     struct bcb_wf w = { f, ntp_pool_slot(pool, 0, (size_t)wt * sizeof(y264_frame_t)),
@@ -13393,7 +13393,7 @@ static int bcb_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam,
     int ok = wpp && w.fc && w.cb && w.nzbuf  && w.snap_best && w.rowqc;
     if (ok) {
         ntp_prof_tag("analyze_Bcb");
-        ntp_pair_hint();
+        ntp_park_hint();
         if (f->row_done) ntp_tail_hint(f->row_tail, f->row_done_ctx);
         ntp_wavefront_gated(pool, f->hmb, f->wmb, bcb_wf_init,
                             bcb_wf_cell, &w, f->row_ready, f->row_gate_ctx);
@@ -13415,8 +13415,8 @@ static int bcb_wf_run(y264_frame_t *f, struct b_rec *recs, int mlam, long lam,
  * no cut carry one IDR and see a fifth of that. */
 struct icb_wf {
     y264_frame_t    *base;
-    y264_frame_t    *fc;                    /* [2 * nthreads] private frame copies */
-    y264_cabac_t    *cb;                    /* [2 * nthreads] private cabac */
+    y264_frame_t    *fc;                    /* [3 * nthreads] private frame copies */
+    y264_cabac_t    *cb;                    /* [3 * nthreads] private cabac */
     struct intra_mb *recs;
     int              wmb;
     uint8_t        (*wpp)[Y264_CABAC_CTX];  /* [hmb] per-row est_ctx at the snapshot column (wpp_snap_col) */
@@ -13458,7 +13458,7 @@ static void icb_wf_cell(void *ctx, int idx, int r, int c)
 static int icb_wf_run(y264_frame_t *f, struct intra_mb *recs, int wt,
                       const uint8_t *slice_ctx)
 {
-    wt *= 2;                    /* ntp_pair_hint */
+    wt *= 3;                    /* ntp_park_hint */
     ntp_pool_t *pool = (ntp_pool_t *)f->pool;
     uint8_t (*wpp)[Y264_CABAC_CTX] = ntp_pool_slot(pool, 6, (size_t)f->hmb * WPP_ROWS * sizeof *wpp);
     struct icb_wf w = { f, ntp_pool_slot(pool, 0, (size_t)wt * sizeof(y264_frame_t)),
@@ -13467,7 +13467,7 @@ static int icb_wf_run(y264_frame_t *f, struct intra_mb *recs, int wt,
     int ok = wpp && w.fc && w.cb;
     if (ok) {
         ntp_prof_tag("analyze_Icb");
-        ntp_pair_hint();
+        ntp_park_hint();
         ntp_wavefront_gated(pool, f->hmb, f->wmb, icb_wf_init,
                             icb_wf_cell, &w, f->row_ready, f->row_gate_ctx);
     }

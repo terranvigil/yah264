@@ -101,10 +101,22 @@ with 16. With the minimum of 2, a row would stall whenever the row above ran a
 little slower. The leads of all the workers' rows add up to at most half the
 picture width, unless the minimum applies.
 
+A row can still catch up with the row above. Its worker waits up to 25
+microseconds, then sleeps until that row moves on. Without a VBV, and while rows
+of another frame are in flight, it waits about 2 microseconds, or 25 when nothing
+else is ready. Then it leaves the row (`ntp_park_hint`) and takes other work: a
+row of another frame, or an older row that can go on. It also does so while any
+other row is left waiting, because a worker asleep below that row couldn't take it
+up. Any worker takes the row up again once the row above is 8 macroblocks ahead,
+or a start lead if that's longer.
+The row's private state moves with it, so the pool has a state for each started
+row, up to two per worker.
+
 When the workers lose much of their CPU time to other threads, they claim rows
-in pairs. The worker that claims row r also runs row r+1, one macroblock
-behind. Half of the handoffs between rows then stay on one thread. A worker
-takes row r alone when row r+1 is still held back by a reference frame.
+in pairs, and a stalled row keeps its worker. The worker that claims row r also
+runs row r+1, one macroblock behind. Half of the handoffs between rows then stay
+on one thread. A worker takes row r alone when row r+1 is still held back by a
+reference frame.
 
 The pool decides this for each frame. Workers time every claim that covers a
 fourth row: a quarter of the rows when they're claimed singly, about half when
@@ -116,8 +128,8 @@ few threads beside the pool, and on few CPUs those count too. In our veryfast
 runs an encode alone on 2 CPUs had a median of 9% to 11%, so about half of its
 readings were over the limit. Alone on 4 CPUs the median was 7%, and on 8 it
 stayed under 10% nearly all the time. Two 8-thread encodes on the same 8 CPUs
-were usually over it. The timing only decides which worker runs a row. It never
-changes the output.
+were usually over it. None of this changes the output. It only decides which
+worker runs a row.
 
 The pool is `ntp_` in `src/common/threadpool.c`. It sees geometry, counters and
 opaque tasks, never codec state. It has no progress getters, because a task
@@ -502,6 +514,7 @@ bound yet).
 | two bursts at once under capped CRF | With one burst at a time the pool had no work at all for 15% to 22% of an 8-thread encode, and workers were busy 50% to 61% of the time against 66% to 77% without the cap. | At veryfast through ffmpeg, with the row above and the wider reference window: 2% to 5% less wall with 2 threads, 7% to 9% with 4 and 12% to 15% with 8. It takes about 120 MB more memory at 1080p |
 | a published row wakes one worker | Waking every idle worker for one ready row sends the rest back to sleep, on CPUs the running rows need. | At veryfast on the EPYC and Graviton4, 4% less wall with 16 threads and 6% to 9% less with 24. No gain with 8, or on the Xeon with 16 |
 | rows claimed in pairs when workers lose CPU time to other threads | A preempted worker stalls every row below it, and pairs halve the handoffs between threads. | Two 8-thread encodes on the same 8 CPUs: 1.2% to 2.1% less wall. One beside a process on half of its 8 CPUs: 3.7% to 4.7% less |
+| a stalled row leaves its worker | Workers slept in the middle of a row while rows of other frames were ready. | At medium with 16 threads, uncapped CRF: up to 5% less wall on the EPYC at 720p and 1080p, and 1% to 6% less on Graviton4. Four 8-thread encodes on the same 8 CPUs claim their rows in pairs, so nothing changes there |
 | the next anchor's mb-tree computed while the current burst is coded | The thread that launches the bursts spent 12% to 19% of a capped encode on it with 8 and 16 threads, while most of the pool was idle. | Games at 1080p, veryfast, capped CRF, EPYC and Graviton4: 11% to 12% less wall with 8 threads and 16% to 19% less with 16. Without a cap, riverbed took 2% to 3% less with 8 threads and games changed by 2% at most. With 16 threads on the EPYC, veryfast took 1% to 3% more |
 | one B run of spare slots in the lookahead ring | The mb-tree computed ahead reads frames the encoder has popped. Without spare slots each new input waited for it. | At medium with 16 threads on the EPYC: 3% less wall on a static 720p clip and on one 4K clip, 2% on riverbed, and within 1% on six others. Within 1% on Graviton4. It takes 20 to 50 MB more memory at 720p, 25 to 65 MB at 1080p and up to 170 MB at 4K. Under a VBV the ring has none |
 | a thread that submits bands to the pool runs some of them | The workers come only when they finish a row. | At veryfast without a cap, up to 2% less wall with 16 threads. Under a cap, 1% more on the EPYC with 16 and no change elsewhere |
@@ -535,6 +548,7 @@ bound yet).
 | deblocking and publishing inside a row's last macroblock | The row below waits for that macroblock. At veryfast with 16 threads it took 8% more wall than doing the work after it. |
 | paired rows on every frame | An encode alone on its CPUs took 1% to 3% more wall at medium with 8 threads, and up to 6% on riverbed. It gained nothing at veryfast. |
 | pairing only while no worker is idle, or only the top of the frame | Up to 4% more wall and 7% more CPU than pairing every row, likely because a single row below a pair keeps catching up with it. |
+| leaving a stalled row under a VBV, or only when no worker is idle | With a VBV, medium and 32 threads, a 4K clip took 3% more wall on the EPYC and Graviton4, though a 1080p clip took 1% less. Leaving only when no worker is idle took 3% to 4% more at 4K. |
 | mb-tree split over the pool by rows and bands below 2160p | No less wall at 1080p on Graviton4 with 8 or 16 threads, for 1% more CPU. |
 | the lookahead's quarter-pel planes built in bands on the pool | No less wall at veryfast, for 1% to 2% more CPU on the EPYC. |
 | storing a reference's co-located motion in chunks on the pool | About 1% less wall on riverbed at medium with 16 threads on Graviton4, and inside the noise everywhere else. |
@@ -581,7 +595,7 @@ bound yet).
   home, and whether a narrow pool kept its binding.
 - **`Y264_NTP_LEAD=N` fixes the start lead** in dev_knobs builds. 2 is the
   earliest start. `Y264_NTP_PAIR` is 0 for single rows and 1 for pairs on every
-  frame.
+  frame. `Y264_NTP_PARK=0` makes a stalled row keep its worker.
 - Daytime speed work is judged by instruction counts and CPU-seconds
   (`scripts/instr-ratio.sh`). `scripts/stress_threads.py` and
   `scripts/tsan_catch.sh` are the hang and race gates.

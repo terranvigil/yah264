@@ -112,6 +112,7 @@ DEFAULT_OVERRIDES = {
     # overrides of a public param or CLI flag: unset follows the param
     "Y264_MBTREE_OFF": "= param", "Y264_MBT_DEPFLOOR": "= param", "Y264_ABR_TOL": "= param",
     "Y264_NTP_LEAD": "= the start-lead rule",
+    "Y264_NTP_PARK": "1",
     "Y264_DARK_SKIPLIFT_P": "= Y264_DARK_SKIPLIFT / 2",
 }
 

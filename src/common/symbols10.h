@@ -65,13 +65,15 @@
 #define ntp_pool_empty_ms               ntp_pool_empty_ms_10
 #define ntp_pool_kick                   ntp_pool_kick_10
 #define ntp_pool_nthreads               ntp_pool_nthreads_10
+#define ntp_pool_overlap                ntp_pool_overlap_10
 #define ntp_pool_slot                   ntp_pool_slot_10
 #define ntp_prio_hint                   ntp_prio_hint_10
 #define ntp_home_hint                   ntp_home_hint_10
 #define ntp_help_hint                   ntp_help_hint_10
-#define ntp_pair_hint                   ntp_pair_hint_10
+#define ntp_park_hint                   ntp_park_hint_10
 #define ntp_tail_hint                   ntp_tail_hint_10
 #define ntp_pool_home_bind              ntp_pool_home_bind_10
+#define ntp_pool_parks                  ntp_pool_parks_10
 #define ntp_prof_tag                    ntp_prof_tag_10
 #define ntp_wavefront                   ntp_wavefront_10
 #define ntp_wavefront_batch             ntp_wavefront_batch_10

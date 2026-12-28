@@ -6634,6 +6634,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * so this is byte-identical by construction. */
     {
         if (e->wf_width > 1) e->pool = ntp_pool_create(e->wf_width);
+        if (e->pool && !e->vbv_on) ntp_pool_overlap(e->pool);
         /* gpq (Y264_GPU_PHASEA): per-push Phase-A legs. Needs the lookahead
  * ring (the chain is the submitter and push order the key). */
         e->gpq = e->la_cap > 0 && e->la_depth > 0
@@ -17932,6 +17933,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
                 g_mbt_split.taken, g_mbt_split.launched, g_mbt_split.held, e->la_spare);
         fprintf(stderr, "[stair] %ld P frames with no B frames before them overlapped an older burst, %ld bursts launched too early behind one\n",
                 g_mbt_split.lone, g_mbt_split.early);
+        fprintf(stderr, "[pool] %ld rows parked\n", e->pool ? ntp_pool_parks(e->pool) : 0);
         fprintf(stderr, "[mbt_pa] searched %ld: gpu-full %ld gpu-half %ld reuse %ld "
                 "scaled %ld | no-reuse: anchor %ld not-in-ring %ld key-mismatch %ld\n",
                 (long)(g_mbt_split.pa_gpu2 + g_mbt_split.pa_gpu1 +
