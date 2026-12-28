@@ -1711,17 +1711,17 @@ static void rcp_retire_head(yah264_encoder_t *e)
 }
 
 /* Retire every entry that has its bits, oldest first, regardless of the pop
- * bound: the zero-lag anchor prologue, the burst gate and flush. */
+ * bound: an ABR or zero-lag anchor, the burst gate and flush. */
 static void rcp_commit_filled(yah264_encoder_t *e)
 {
     while (e->rcp_n > 0 && e->rcp[e->rcp_head].filled)
         rcp_retire_head(e);
 }
 
-/* Pop every filled entry decided BEFORE the pop bound, oldest first. This is
- * the whole determinism argument: pops land between the anchor's decision and
- * the next decide on every path (serial, W2, stair sync/async), so decides
- * always see the same ledger + pending mix. */
+/* Pop every filled entry decided BEFORE the pop bound, oldest first. Pops
+ * land between the anchor's decision and the next decide on every path (serial,
+ * W2, stair sync/async), so decides always see the same ledger + pending mix.
+ * An ABR anchor pops past the bound, in rcp_decide. */
 static void rcp_pop_ready(yah264_encoder_t *e)
 {
     unsigned bound = rcp_pop_bound(e);
@@ -2762,12 +2762,10 @@ void rcp_decide(yah264_encoder_t *e, int type, int is_ref,
  * anchor schedule and costs only the anchor-vs-burst-tail overlap the v4
  * window metric already showed was ~0.5-2 ms/anchor.
  *
- * Under Y264_RCP_LAG this loop is exactly what must NOT run. "Everything
- * filled" is a statement about which chains have finished, and on the
- * serial path that is everything -- so it silently restores zero lag at
- * t1 while t8 keeps the burst, and the bits move with the thread count.
- * The seq bound in rcp_pop_ready carries the lag instead, on every path. */
-    if (type != 2 && e->rcp_lag == 0)
+ * Under Y264_RCP_LAG an ABR anchor takes whatever has its bits: the pop
+ * bound alone kept a coded burst out of the decide that needed it. Fills come
+ * at fixed joins, so timing doesn't enter. Two-pass keeps to the bound. */
+    if (type != 2 && (e->rcp_lag == 0 || e->abr_on))
         rcp_commit_filled(e);
     /* the second field of a frame, which a group never starts at */
     int f2 = e->fields && e->rcp_last_disp == e->cur_disp && e->rcp_seq > 0;
@@ -2786,9 +2784,11 @@ void rcp_decide(yah264_encoder_t *e, int type, int is_ref,
      * above what a black frame spends, and the factor drifts before the actuals
      * land. */
     int rf2_inflight = e->abr_on && e->abr_rf2;
+    double pend_mv = 0.0;
     double rf2_mean = e->rfm_owed > 0 ? e->rfm_work / (e->rfm_owed / e->abr_target_bpf) : 0.0;
     for (int i = 0; i < e->rcp_n; i++) {
         const struct rcp_pend *p = &e->rcp[(e->rcp_head + i) % RCP_MAX];
+        pend_mv += p->slew_mv;
         if (rf2_inflight) {
             /* A5b: the frame's own complexity when its type is calibrated,
  * the type mean until then. Bits at its decided QP follow from the
@@ -2981,6 +2981,11 @@ void rcp_decide(yah264_encoder_t *e, int type, int is_ref,
                         if (rc_rt_slew_open(e, wanted) && sl < e->rck.rfm_slew_fb)
                             sl = e->rck.rfm_slew_fb;
                         qp_lim = rfm_slew_qp(e, qp_led, e->slew_ref[1], sl);
+                        /* at most a step under the last QP whose bits are in: a few
+                         * QP can multiply what a frame costs */
+                        double lo = e->slew_ref[1] - pend_mv - e->rck.rfm_slew_fb * e->qp_step;
+                        if (np > 0 && qp_lim < lo)
+                            qp_lim = lo < e->slew_ref[1] ? lo : e->slew_ref[1];
                         /* the miss only lifts the opening slew, never the ordinary one */
                         if (open_win && qp_led > qp_lim && rfm_open_miss(e, L_cplx, L_wanted, shared))
                             qp_lim = qp_led;
@@ -2988,6 +2993,7 @@ void rcp_decide(yah264_encoder_t *e, int type, int is_ref,
                             qp_lim = qp_led;
                         e->rfm_rec_jump = 0;
                     }
+                    if (!first) en.slew_mv = (float)(qp_lim - e->slew_ref[1]);
                     e->slew_ref[1] = qp_lim;
                     e->slew_set[1] = 1;
                     qp = qp_lim + fb;

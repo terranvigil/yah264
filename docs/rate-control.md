@@ -528,21 +528,26 @@ are captured on the API thread.
 (`rcp_decide`). Their state splits into a committed ledger that advances only on
 actual bits in coding order and a FIFO of decided-but-unaccounted frames with
 their predicted bits. A decide reads the ledger plus those pending predictions.
-When a frame is coded, a fill stores its actual bits. A pop moves them into the
-ledger once a later non-B frame has been decided. Configuration and input fix
-the decide and pop order, never timing.
+When a frame is coded, a fill stores its actual bits. Each anchor's decide first
+moves the sizes that have arrived into the ledger. Two-pass with the lag leaves
+its newest burst out. Configuration and input fix the decide and pop order,
+never timing.
 
-- **Anchors decide at zero lag by default.** Every driver drains prior actuals
-  before a non-B decide. Only B frames decide on their own burst's predictions,
-  corrected at the next anchor. Burst-lagged anchors doubled the rate deviation.
+- **Anchors decide at zero lag at one thread and under a VBV.** Every driver
+  drains prior actuals before a non-B decide. Only B frames decide on their own
+  burst's predictions, corrected at the next anchor. Burst-lagged anchors
+  doubled the rate deviation.
 - **`Y264_RCP_LAG` 1** lets an anchor decide one burst ahead of its actuals.
   It's read only in a dev_knobs build. Bursts can then overlap under ABR the way
   they do under CRF. It's granted only where the wide staircase can engage:
   B-pyramid, no VBV and a pool of at least `Y264_MT_POOL_MIN` threads. That
-  minimum is 2. The lag is 0 at `--threads 1`. In-flight frames are predicted
-  from their own complexity instead of their type's mean. On the ABR board at
-  twelve threads it bought 7-10% of wall on 720p and 1080p cells. Its quality
-  cost on VMAF v1 is in the table after this list.
+  minimum is 2. The lag is 0 at `--threads 1`. Under ABR the anchor reads every
+  size that has arrived. The ledger QP may fall at most one `--qpstep` below that
+  of the last anchor whose own bits are counted, because a few QP can multiply
+  what a B frame costs. In-flight frames are predicted from their own complexity
+  instead of their type's mean. On the ABR board at twelve threads it bought
+  7-10% of wall on 720p and 1080p cells. Its quality cost on VMAF v1 is in the
+  table after this list.
 - **Split anchor drain.** The anchor waits for the predecessor anchor's bits
   because the decide needs them. It leaves that burst's B frames flying. It buys
   1.04-1.11x where it engages. It costs nothing we can measure. On the older
@@ -554,19 +559,19 @@ the decide and pop order, never timing.
   domain.
 
 The table prices lag 1 against lag 0 under one-pass ABR at three threads. Each
-clip ran four rates over 120 frames. The null column is a near-inert arm on
-the same rungs. A lag reading inside it says nothing. Negative favors the lag.
+clip ran four rates over 120 frames. Negative favors the lag.
 
-| clip | lag 1 | null |
-|---|---:|---:|
-| sintel_720p | -1.5% | -0.2% |
-| foreman_cif | -1.0% | +0.4% |
-| riverbed_1080p | 0.0% | -0.1% |
-| park_joy_720p | +0.1% | 0.0% |
-| ducks_720p | +0.2% | 0.0% |
-| crowd_run_1080p | +0.5% | -0.3% |
-| samsung_720p | +1.3% | 0.0% |
-| stockholm_720p | +2.1% | +1.3% |
+| clip | VMAF v1 |
+|---|---:|
+| riverbed_1080p | -0.1% |
+| sintel_1080p | +0.1% |
+| tears_of_steel_1080p | +0.1% |
+| park_joy_720p | +0.2% |
+| ducks_720p | +0.2% |
+| crowd_run_1080p | +0.4% |
+| shields_720p | +0.7% |
+| foreman_cif | +1.0% |
+| stockholm_720p | +2.4% |
 
 Under a VBV the buffer law is the safety-critical part. The pipeline adds a
 fallback gate for it. At each anchor's arrival, `rcp_vbv_gate` drains
@@ -628,7 +633,9 @@ on one type therefore propagates to the others.
 
 **Determinism.** Two runs at `--threads 1` are byte-identical. Because the lag
 is 0 there, the serial schedule is exact. Above one thread the output may vary
-with the thread count. Rate accuracy doesn't.
+with the thread count. With more than one GOP worker, one-pass ABR, VBR and CBR
+share a ledger in the order frames finish, so the bytes and the size can also
+vary between runs.
 
 ### The lookahead's role
 
@@ -688,7 +695,7 @@ A `- 1` bound would then admit it. Byte-identity caught that at every lead on
 | Capped CRF acts only near its reserve | a level to return to raises the QP of content that would have refilled the buffer by itself |
 | Three-quarter handoff for capped-CRF segments | a parallel GOP can't see that the buffer is full before it, and at half it had too little for the key of a static scene |
 | Zero-lag anchors | burst-lagged anchors doubled the rate deviation |
-| Lag 1 above one thread | 7-10% of wall on 720p/1080p ABR at twelve threads. On VMAF v1 it's within 1% of lag 0 on five of eight clips and sintel favors it. samsung and stockholm go the other way (see the table under frame threading) |
+| Lag 1 above one thread | 7-10% of wall on 720p/1080p ABR at twelve threads. On VMAF v1 it costs 1.0% or less on eight of nine clips and 2.4% on stockholm (see the table under frame threading) |
 | Two-pass offline plan always on | without the plan the I frame got the highest QP in its GOP, at 2.7x a B frame's bytes against 18x with it. On VMAF v1 over 120 frames, two-pass beats one-pass ABR on only three of seven corpus clips, from -2.8% (samsung) to +7.3% (sintel) |
 | Shared ABR ledger across GOP workers | without it, six workers on a 1080p title came in 9.5% under target and read VMAF v1 92.96 against 93.71 with one worker (older build, see the ledger table above) |
 | Buffer charged slice payload plus framing | payload alone drifted 30 kbit over a few hundred CBR pictures |

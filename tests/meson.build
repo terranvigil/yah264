@@ -125,6 +125,9 @@ if rc_python.found()
   test('flash', rc_python,
     args : [files('flash_check.py'), yah264_cli_exe],
     timeout : 120)
+  test('abr_lag', rc_python,
+    args : [files('abr_lag_check.py'), yah264_cli_exe],
+    timeout : 120)
 endif
 
 # narrow and short pictures (one or two macroblocks wide, one row tall): the
