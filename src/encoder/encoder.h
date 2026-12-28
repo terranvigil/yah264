@@ -1157,6 +1157,7 @@ struct yah264_encoder {
         int     fqp;            /* coded QP at decide (accounting model input) */
         int     casc;           /* the frame type's offset in fqp */
         int     base_qp;        /* e->qp at decide (predecided-fallback restore) */
+        float   slew_mv;        /* RF2: how far this anchor's decide moved slew_ref[1] */
         double  dcq;            /* the frame-DC term inside base_qp (abr_dc_on), 0 otherwise */
         double  acc_qp;         /* RF2 accounting base: the P-domain QP the decide
  * was current at (an anchored I: the last P base,
