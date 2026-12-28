@@ -28,6 +28,14 @@ void        ntp_pool_destroy(ntp_pool_t *p);
  * the lanes are exhausted -- fall back to the serial path. */
 void       *ntp_pool_slot(ntp_pool_t *p, int i, size_t bytes);
 int         ntp_pool_nthreads(const ntp_pool_t *p);
+/* Say that rows of several frames will run at once (see ntp_park_hint). */
+void        ntp_pool_overlap(ntp_pool_t *p);
+/* How many times a stalled row left its worker. */
+long        ntp_pool_parks(ntp_pool_t *p);
+/* Rows of wavefronts without ntp_park_hint start at least `cells` behind the row above,
+ * or half the row where that's less. */
+void        ntp_pool_side_lead(ntp_pool_t *p, int cells);
+int         ntp_pool_side_lead_get(const ntp_pool_t *p);
 /* Milliseconds the pool has spent with no live job, sampled lock-free so a
  * driver stage can be charged for the idleness it causes. 0 unless the pool
  * profiler (Y264_NTP_PROF) is on. */
@@ -66,8 +74,9 @@ void ntp_wavefront(ntp_pool_t *p, int nrows, int ncols,
  * job that has one (drain order bounds latency), so a stalled frame never
  * holds a worker another frame could use. With a single registered job this
  * reduces exactly to the classic wavefront above. A claimed row runs to its
- * end on one worker; thread_init runs whenever a worker starts a row of a
- * job other than the one it last ran, and all row state re-seeds there.
+ * end on one worker (except after ntp_park_hint); thread_init runs whenever a
+ * worker starts a row of a job other than the one it last ran, and all row state
+ * re-seeds there.
  *
  * ntp_wavefront_gated additionally takes an external per-row claim gate: row
  * `r` is only claimed once row_ready(gate_ctx, r) returns nonzero. The
@@ -128,13 +137,16 @@ void ntp_home_hint(void);
  * after every call returned. */
 void ntp_tail_hint(void (*fn)(void *ctx), void *ctx);
 
-/* Let the next wavefront's rows be claimed in pairs (one-shot): one worker
- * runs row r and, one cell behind it, row r + 1, so every other row handoff
- * stays on one thread. The pool pairs when its workers lose much of their CPU
- * time to other threads (Y264_NTP_PAIR=0/1 forces it). The lower row's
- * thread_init and cells get thread_idx + nthreads: size per-worker state for
- * 2 * nthreads. Scheduling-only. */
-void ntp_pair_hint(void);
+/* Let the pool move the next wavefront's rows between threads (one-shot): size
+ * per-worker state for 3 * nthreads. Scheduling-only.
+ * - After ntp_pool_overlap, with another hinted wavefront live or any row parked, a
+ *   stalled row leaves its worker, and any worker takes it up again once the row above
+ *   is far enough ahead. A row keeps its thread_idx to the end.
+ * - When the workers lose much of their CPU time to other threads, one worker runs
+ *   row r and, one cell behind it, row r + 1, with thread_idx + nthreads
+ *   (Y264_NTP_PAIR=0/1 forces it). Neither row leaves it.
+ * thread_init also runs to set up a thread's own state. */
+void ntp_park_hint(void);
 
 /* The thread that submits the next ntp_parallel_for runs units of it too
  * (one-shot), with thread_idx = nthreads. For short jobs on a busy pool, whose

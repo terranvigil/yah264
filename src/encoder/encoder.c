@@ -170,7 +170,7 @@ static _Thread_local int s_la_chain_tls;    /* set for the la thread only */
  * of a chain output blocks on the producing step first:
  * - slot reuse at pad: step s-la_cap (the recycled slot's own analysis
  * is the only chain read of en->plane; la_cap is the ring's rotation
- * period, la_ring + Y264_LA_BUF's extra capacity);
+ * period, la_ring plus Y264_LA_BUF's and the spare slots);
  * - pop (flags, stash_lr_seed, the lr-reuse copy): step pop+bframes+1,
  * the popped entry's last chain writer (its future anchor's finalize
  * fills the B pair legs at most bframes+1 pushes after it);
@@ -621,11 +621,11 @@ static int direct_may_be_temporal(const yah264_encoder_t *e)
  * repeat-identical under load at 12 and 18 threads, and TSan clean, after the
  * uninitialised direct-MV seed that produced the 14/32 reading was fixed.
  * The wall with temporal allowed is identical to spatial-only. */
-/* How far behind its own seq a launch folds the auto-rule counts: bursts
- * <= n - 2, WAITING at launch for burst n - 2's chain end, where its counts
+/* How far behind its own bseq a burst's chain folds the auto-rule counts: bursts
+ * <= n - 2, WAITING for burst n - 2's chain end, where its counts
  * are final; the wait makes the fold set a function of n alone. The wait
  * blocks on a condition variable (a sched_yield spin cost 6-8% of the
- * instructions at three threads, since the launch waited on every burst).
+ * instructions at three threads, since every burst waited).
  * The structural bound alone, bursts <= n - K - 1, is four bursts stale at
  * K = 3: blue_sky decided temporal on 6 slices at twelve threads against 24
  * at one. */
@@ -1938,7 +1938,7 @@ static void hpel_build_ref(yah264_encoder_t *e, pixel *H, pixel *V, pixel *C,
 struct frame_work {
     /* Y264_DIRECT_AUTO plumbing. dauto_acc is where the frame's skippability
  * counts accumulate. dauto_valid says the owning stair burst already decided
- * the slice's direct mode (dauto_temporal) at its launch, from a score that
+ * the slice's direct mode (dauto_temporal), from a score that
  * is a pure function of the launch sequence; without it a threaded frame
  * leaves param.direct standing. */
     long            *dauto_acc;
@@ -2618,8 +2618,8 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
  * a pair prepped back to back before either analyses and joined before the
  * next prep. The pending pair is therefore the counts of every frame whose
  * analysis is complete, in coding order, on every thread count, and the
- * per-frame adds are atomic. The stair (Y264_STAIR_TDIR=1) decides at its
- * launch instead and hands the mode in through fw->dauto_valid. */
+ * per-frame adds are atomic. The stair (Y264_STAIR_TDIR=1) decides once
+ * per burst instead and hands the mode in through fw->dauto_valid. */
     int auto_eng = auto_ok;
     static int auto_said = 0;
     if (direct_auto_wanted(e) && !auto_ok && !auto_said) {
@@ -2650,7 +2650,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     int tl_illegal = active_ref > 0 && colp0 >= 0 && colp0 != l0poc[0];
     if (type == 2 && auto_eng) {
         if (fw->dauto_valid) {
-            direct_temporal = fw->dauto_temporal;     /* decided at burst launch */
+            direct_temporal = fw->dauto_temporal;     /* decided per burst */
         } else {
             long mbs = (long)e->width_in_mbs * e->height_in_mbs;
             e->direct_score[0] += e->dauto_pending[0];
@@ -6320,6 +6320,13 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         e->mbtree_on = (e->param.bframes > 0) || e->la_depth > 0;
         { const char *v = y264_env("Y264_MBTREE_OFF");
           e->mbtree_skip = v ? atoi(v) != 0 : e->param.no_mbtree != 0; }
+        e->bframes = brun(e->param.bframes);
+        if (mbt_ahead_on(e) && !e->vbv_on) {
+            e->la_spare = la_tail_for(&e->param);
+            if (e->la_spare > Y264_LA_CAP_MAX - e->la_cap)
+                e->la_spare = Y264_LA_CAP_MAX - e->la_cap;
+            e->la_cap += e->la_spare;
+        }
         /* fitted for mb-tree, and kept without it when there are B frames */
         e->mbtree_rate = e->param.bframes > 0 || (e->mbtree_on && !e->mbtree_skip);
         e->abr_rf2 = 0;
@@ -6438,10 +6445,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         }
     }
 
-    e->bframes = e->param.bframes;
-    if (e->bframes < 0) e->bframes = 0;
     e->lr_intra_pen = lr_intra_penalty(&e->param);
-    if (e->bframes > Y264_BRUN_MAX) e->bframes = Y264_BRUN_MAX;
     e->nbuf = 0;
     e->ref1[0] = plane_alloc(e->padded_w, e->padded_h, Y264_LUMA_BORDER, e->pvmul);                      /* always allocated: uniform */
     e->ref1[1] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);                    /* reorder logic uses it even */
@@ -6630,6 +6634,10 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
  * so this is byte-identical by construction. */
     {
         if (e->wf_width > 1) e->pool = ntp_pool_create(e->wf_width);
+        if (e->pool && !e->vbv_on) ntp_pool_overlap(e->pool);
+        /* at 4K: lookahead, mb-tree, whole-frame deblocking and CAVLC I frames */
+        if (e->pool && !e->vbv_on && e->b_pyramid && e->width > 2560 && e->wf_width <= 16)
+            ntp_pool_side_lead(e->pool, 15);
         /* gpq (Y264_GPU_PHASEA): per-push Phase-A legs. Needs the lookahead
  * ring (the chain is the submitter and push order the key). */
         e->gpq = e->la_cap > 0 && e->la_depth > 0
@@ -8302,7 +8310,7 @@ static int mbt_ensure_ws(yah264_encoder_t *e, int nws)
  * here because Phase A, above the probe's other users, records its reuse
  * coverage into it. */
 static struct { double invq, bind, pa, pb, fin; long calls, srcs, misses;
-                long launched, taken, mfresh, mpast, mfut; long mpos[64];
+                long launched, taken, held, lone, early, mfresh, mpast, mfut; long mpos[64];
                 /* Phase-A REUSE COVERAGE: of the sources that actually run a
  * search, how many took the lookahead's pair fields instead.
  * `anc` and `noring` are
@@ -13825,8 +13833,9 @@ struct stair_burst {
     uint8_t      *mbqp;
     y264_hpel_ref_t hpel_ctx[17];   /* private half-pel registry */
 
+    unsigned bseq;                  /* its number among the bursts with B frames, 0 without */
     long     dauto[2];              /* Y264_DIRECT_AUTO: this burst's frames' counts */
-    int      dauto_temporal;        /* ...and the mode its launch decided for them */
+    int      dauto_temporal;        /* ...and the mode for its B frames */
     int      joined;                /* runner synced; burst is serial now */
     _Atomic int live;               /* launched, not yet drained: this slot's
  * readset is part of the eviction union.
@@ -14016,15 +14025,13 @@ struct stair_ctx {
     int      depth;                 /* slots in use (stair_depth) */
     int      cur;                   /* slot of the most recent launch */
     unsigned seq;                   /* launch counter; stamped into B->seq */
-    /* Y264_DIRECT_AUTO under the stair. A drain records its burst's counts by
- * seq; a launch folds every recorded burst up to seq - K - 1 into the score
- * before deciding. Launches take slots in order and a slot is free only once
- * its burst drained, so at launch n every burst <= n - K - 1 IS drained, and
- * the score burst n reads is a function of n alone, never of chain timing. */
+    unsigned bseq;                  /* the same for B->bseq */
+    /* --direct auto under the stair: each burst's counts by bseq, and the last one
+ * folded into the score (stair_dauto_decide) */
     unsigned dauto_folded;
     long     dauto_fifo[2 * Y264_STAIR_K][2];
-    _Atomic unsigned dauto_ready[2 * Y264_STAIR_K];   /* seq whose counts sit in that fifo slot (chain end) */
-    /* The launch fold BLOCKS on these rather than spinning: a sched_yield
+    _Atomic unsigned dauto_ready[2 * Y264_STAIR_K];   /* bseq whose counts sit in that fifo slot (chain end) */
+    /* The fold BLOCKS on these rather than spinning: a sched_yield
  * loop here burned a core for every launch (35 of 35 launches waited,
  * 0.9 s on a 150-frame 1080p encode at three threads, 1.9 s at 4K). */
     pthread_mutex_t dauto_mx; pthread_cond_t dauto_cv;
@@ -15216,7 +15223,7 @@ static int stair_prep_b(yah264_encoder_t *e, struct stair_burst *B,
     fw.bseed_valid = B->bseed_valid;
     fw.bseed_poc0 = B->bseed_poc0;
     fw.bseed_poc1 = B->bseed_poc1;
-    fw.dauto_acc = B->dauto;                 /* the burst's counts, decided at launch */
+    fw.dauto_acc = B->dauto;                 /* the burst's counts */
     fw.dauto_valid = direct_auto_armed(e);
     fw.dauto_temporal = B->dauto_temporal;
     build_slice_prep(e, 2, 0, is_ref, B->bplane[m], L->g.rbsp, e->rbsp_cap, &fw,
@@ -15823,6 +15830,38 @@ static void dpbp_open(yah264_encoder_t *e, size_t mvcount)
     }
 }
 
+/* --direct auto: fold the bursts this one is allowed to see and decide the mode
+ * for its B frames. In launch order, since a launch waits for the chain before
+ * it to pass this point. The P doesn't need the mode, so it doesn't wait. */
+static void stair_dauto_decide(yah264_encoder_t *e, struct stair_burst *B)
+{
+    struct stair_ctx *st = e->st;
+    unsigned n = B->bseq;
+    if (!n) return;             /* no B frames to decide for */
+    long mbs = (long)e->width_in_mbs * e->height_in_mbs;
+    while (st->dauto_folded + 1 < n && st->dauto_folded + 1 + DAUTO_FOLD_LAG <= n) {
+        unsigned sq = st->dauto_folded + 1;
+        _Atomic unsigned *rd = &st->dauto_ready[sq % (2 * Y264_STAIR_K)];
+        if (atomic_load_explicit(rd, memory_order_acquire) != sq) {
+            pthread_mutex_lock(&st->dauto_mx);
+            while (atomic_load_explicit(rd, memory_order_acquire) != sq)
+                pthread_cond_wait(&st->dauto_cv, &st->dauto_mx);
+            pthread_mutex_unlock(&st->dauto_mx);
+        }
+        long *c = st->dauto_fifo[sq % (2 * Y264_STAIR_K)];
+        st->dauto_folded = sq;
+        e->direct_score[0] += c[0]; e->direct_score[1] += c[1];
+        c[0] = c[1] = 0;
+    }
+    while (e->direct_score[0] + e->direct_score[1] > mbs / y264_mb_dauto_stride()) {
+        e->direct_score[0] = e->direct_score[0] * 9 / 10;
+        e->direct_score[1] = e->direct_score[1] * 9 / 10;
+    }
+    B->dauto_temporal = e->direct_score[0] > e->direct_score[1];
+    if (y264_env("Y264_DIRECT_WHY"))
+        fprintf(stderr, "dfold n=%u folded=%u score=%ld,%ld\n", n, st->dauto_folded, e->direct_score[0], e->direct_score[1]);
+}
+
 /* The burst's B chain + tail: every B of the burst (serial preps in coding
  * order, gated analyzes as jobs on the shared pool, trailing emits), then the
  * anchor join and the burst-end colmv restore. Runs on the API thread
@@ -15890,6 +15929,7 @@ static void stair_chain(yah264_encoder_t *e, struct stair_burst *B)
  * all of it. */
     if (B->prev_P && !stair_unsafe_no_prevpwait())
         stair_pub_wait_all(B->prev_P, B->prev_P->hmb);
+    stair_dauto_decide(e, B);
     if (B->async) {
         /* Phase 1: the serial preps, coding order, one leaf per plan entry
  * (the ring outlives the burst: every leaf's recon is pinned by a
@@ -15972,9 +16012,10 @@ static void stair_chain(yah264_encoder_t *e, struct stair_burst *B)
     }
     if (stair_join_compute(e, B) < 0 || rb < 0) /* always join (even on error) */
         B->err = 1;
-    {   /* the burst's auto-rule counts are final here (every analyze joined):
- * publish them for the launch fold (DAUTO_FOLD_LAG) */
-        unsigned sq = atomic_load(&B->seq);
+    if (B->bseq) {
+        /* the burst's auto-rule counts are final here (every analyze joined):
+ * publish them for stair_dauto_decide */
+        unsigned sq = B->bseq;
         long *c = e->st->dauto_fifo[sq % (2 * Y264_STAIR_K)];
         c[0] = B->dauto[0]; c[1] = B->dauto[1];
         pthread_mutex_lock(&e->st->dauto_mx);
@@ -16399,47 +16440,8 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
             pthread_mutex_unlock(&F->P.pmx);
         }
     }
+    B->dauto[0] = B->dauto[1] = 0;
     int deblock;
-    /* Y264_DIRECT_AUTO: fold the bursts this launch is allowed to see and
- * decide the mode for every frame of this burst. Serial with the launches. */
-    {
-        unsigned n = st->seq + 1;               /* this burst's seq, stamped below */
-        long mbs = (long)e->width_in_mbs * e->height_in_mbs;
-        /* Bursts <= n - K - 1: the launches before this one each needed a free
- * slot, so those bursts drained (their counts recorded before `live`
- * dropped, which the slot pick acquires). n - K may still be draining
- * below this point; one more burst of lag keeps the fold ahead of it. */
-        {
-            const unsigned lag = DAUTO_FOLD_LAG;
-            while (st->dauto_folded + 1 < n) {                  /* never this burst */
-                unsigned sq = st->dauto_folded + 1;
-                _Atomic unsigned *rd = &st->dauto_ready[sq % (2 * Y264_STAIR_K)];
-                if (sq + lag > n)                               /* past the bound */
-                    break;
-                if (atomic_load_explicit(rd, memory_order_acquire) != sq) {   /* wait for its chain end */
-                    pthread_mutex_lock(&st->dauto_mx);
-                    while (atomic_load_explicit(rd, memory_order_acquire) != sq)
-                        pthread_cond_wait(&st->dauto_cv, &st->dauto_mx);
-                    pthread_mutex_unlock(&st->dauto_mx);
-                }
-                long *c = st->dauto_fifo[sq % (2 * Y264_STAIR_K)];
-                st->dauto_folded = sq;
-                e->direct_score[0] += c[0]; e->direct_score[1] += c[1];
-                c[0] = c[1] = 0;
-            }
-        }
-        while (e->direct_score[0] + e->direct_score[1] > mbs / y264_mb_dauto_stride()) {
-            e->direct_score[0] = e->direct_score[0] * 9 / 10;
-            e->direct_score[1] = e->direct_score[1] * 9 / 10;
-        }
-        B->dauto[0] = B->dauto[1] = 0;
-        B->dauto_temporal = e->direct_score[0] > e->direct_score[1];
-        if (y264_env("Y264_DIRECT_WHY"))
-            fprintf(stderr, "dfold n=%u folded=%u score=%ld,%ld\n", n, st->dauto_folded, e->direct_score[0], e->direct_score[1]);
-        fw.dauto_acc = B->dauto;
-        fw.dauto_valid = direct_auto_armed(e);
-        fw.dauto_temporal = B->dauto_temporal;
-    }
     TPROF(TP_PREP, build_slice_prep(e, 1, 0, 1, asrc, B->g.rbsp, e->rbsp_cap, &fw,
                      &B->bs, &B->f, &B->fqp, &deblock, &B->hdr));
     (void)deblock;                          /* always on; the trailing rows run it */
@@ -16553,6 +16555,7 @@ static struct stair_burst *stair_launch(yah264_encoder_t *e, pixel *const src[3]
  * this one. The total order seq_cst gives makes "saw refb_done == 0" imply
  * "sees the new seq". */
     atomic_store(&B->seq, ++st->seq);
+    B->bseq = B->nbuf ? ++st->bseq : 0;
     atomic_store(&B->refb_done, 0);
     atomic_store_explicit(&B->live, 1, memory_order_release);
                                             /* from here its readset pins refs */
@@ -16575,6 +16578,14 @@ static void stair_chain_arm(struct stair_ctx *st, struct stair_burst *B)
     C->nrprog = 0;
     for (int k = 0; k < C->nleaf; k++)  /* defensive: no stale pending commit */
         if (C->leaf[k]) C->leaf[k]->commit_slot = NULL;
+}
+
+static int stair_live_b(const struct stair_ctx *st)
+{
+    for (int b = 0; b < Y264_STAIR_K; b++)
+        if (atomic_load_explicit(&st->bur[b].live, memory_order_acquire) && st->bur[b].nbuf)
+            return 1;
+    return 0;
 }
 
 /* Encode one mini-GOP burst (P anchor + its buffered B's) via the staircase:
@@ -16655,6 +16666,16 @@ static int stair_run_burst(yah264_encoder_t *e, size_t *off,
     while (wide && st->nlive >= st->depth)
         if (stair_drain(e, off) < 0)
             return -2;
+    /* Behind a P with no B frames this anchor reads e->col* itself, which an older
+     * burst's drain still has to write. */
+    if (st->fly && !st->fly->nbuf)
+        while (stair_live_b(st))
+            if (stair_drain(e, off) < 0)
+                return -2;
+    if (mbt_split_env()) {
+        g_mbt_split.lone += !e->nbuf && st->nlive > 0;
+        g_mbt_split.early += st->fly && !st->fly->nbuf && stair_live_b(st);
+    }
     struct stair_burst *B = stair_launch(e, src, poc, async, wide);
     if (!B) {
         /* Not engaged (alias defense; nothing was submitted). Retire any fly
@@ -17141,11 +17162,13 @@ static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t 
  * claimed in strictly increasing ring order, so the slot of push s
  * last hosted push s-la_cap -- wait for that step before padding
  * (la_cap, not la_depth: the ring's actual rotation period, widened
- * by Y264_LA_BUF's extra capacity). */
+ * by Y264_LA_BUF's and the spare slots). */
         struct la_entry *dst = &e->la[(e->la_head + e->la_n) % e->la_cap];
         /* a slot popped after the launch holds one of its Bs */
-        if (e->mbta && e->mbta->busy && e->la_th->pop_seq > e->mbta->pop_seq)
+        if (e->mbta && e->mbta->busy && e->la_th->pushed + 1 - e->la_cap > e->mbta->pop_seq) {
+            if (mbt_split_env()) g_mbt_split.held += e->la_th->pop_seq - e->mbta->pop_seq <= e->mbta->rq.nb;
             TPROF(TP_MBTWARM, mbt_ahead_join(e));
+        }
         if (e->la_th)
             TPROF(TP_LAWAIT, la_th_wait(e, e->la_th->pushed + 1 - e->la_cap));
         TPROF(TP_PAD, pad_input_to(e, pic, dst->plane));
@@ -17161,7 +17184,7 @@ static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t 
             }
         }
         la_push(e);
-        if (e->la_n < e->la_cap)    /* ring (window + Y264_LA_BUF) still filling */
+        if (e->la_n < e->la_cap - e->la_spare)    /* window and lead still filling */
             return 0;
         struct la_entry *en = &e->la[e->la_head];
         e->la_head = (e->la_head + 1) % e->la_cap;
@@ -17469,7 +17492,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * or a non-pipelining shape) retires the burst fully first: coding order
  * and the burst-end colmv restore precede any serial coding. */
     if (e->st && e->st->nlive) {
-        int pipelining = e->b_pyramid && !is_key && e->nbuf > 0 &&
+        int pipelining = e->b_pyramid && !is_key && (e->nbuf > 0 || !e->vbv_on) &&
                          stair_ready(e);
         if (pipelining)
             stair_serial_wait(e);
@@ -17590,13 +17613,13 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
                             plane_stat_sub(e->bplane[i][0], e->width, e->height, e->pstride[0], 0, &refbst[k]);
                     }
         }
-        /* Staircase: a P anchor with buffered B's is the mini-GOP shape the
+        /* Staircase: a P anchor and its buffered B's, if any, is the shape the
  * pipeline overlaps. Not engaged (-1) falls through to the serial
  * path, whose prep idempotently redoes the aborted attempt's writes. */
         /* The burst's anchor prep is a P prep, so the open key takes the
  * serial path below -- one picture per keyint, and the B's behind it
  * are still coded by code_b_hier. */
-        if (!is_key && e->nbuf > 0 && stair_ready(e)) {
+        if (!is_key && (e->nbuf > 0 || !e->vbv_on) && stair_ready(e)) {
             int sr = stair_run_burst(e, &off, src_planes, poc);
             if (sr == -2)
                 return -1;
@@ -17909,8 +17932,12 @@ void yah264_encoder_close(yah264_encoder_t *e)
     {
         fprintf(stderr, "[mbt_pa_rows] %ld sources split by rows (%ld by wavefront), %ld whole\n",
                 g_mbt_split.pa_rowsplit, g_mbt_split.pa_wf, g_mbt_split.pa_whole);
-        fprintf(stderr, "[mbt_ahead] %ld of %ld launches taken\n",
-                g_mbt_split.taken, g_mbt_split.launched);
+        fprintf(stderr, "[mbt_ahead] %ld of %ld launches taken, %ld inputs held, %d spare slots\n",
+                g_mbt_split.taken, g_mbt_split.launched, g_mbt_split.held, e->la_spare);
+        fprintf(stderr, "[stair] %ld P frames with no B frames before them overlapped an older burst, %ld bursts launched too early behind one\n",
+                g_mbt_split.lone, g_mbt_split.early);
+        fprintf(stderr, "[pool] %ld rows parked, side lead %d\n", e->pool ? ntp_pool_parks(e->pool) : 0,
+                e->pool ? ntp_pool_side_lead_get(e->pool) : 0);
         fprintf(stderr, "[mbt_pa] searched %ld: gpu-full %ld gpu-half %ld reuse %ld "
                 "scaled %ld | no-reuse: anchor %ld not-in-ring %ld key-mismatch %ld\n",
                 (long)(g_mbt_split.pa_gpu2 + g_mbt_split.pa_gpu1 +

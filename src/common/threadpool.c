@@ -12,10 +12,10 @@
  * affinity and L3 preferences in pick_fresh -- a row
  * is ready when its external gate is open and the row above is a few cells
  * ahead (start_lead) -- so frames drain oldest-first and a gate-blocked frame never
- * holds a worker that another frame could use. A claimed row runs to the end
- * on the worker that claimed it: the analyze run functions keep row-carried
- * per-worker state (the CABAC est_ctx advances across a row in the worker's
- * private engine copy).
+ * holds a worker that another frame could use. A claimed row keeps its thread
+ * index to the end: the analyze run functions keep row-carried state under it
+ * (the CABAC est_ctx advances across a row in a private engine copy). It stays
+ * on its worker too, except after ntp_park_hint, when a stalled one may park.
  *
  * Within a job, rows are claimed in increasing order and processed
  * left-to-right; before cell (r,c) the worker waits until row r-1 has
@@ -168,15 +168,15 @@ static _Thread_local void (*ntp_tls_tail)(void *);
 static _Thread_local void *ntp_tls_tail_ctx;
 void ntp_tail_hint(void (*fn)(void *), void *ctx) { ntp_tls_tail = fn; ntp_tls_tail_ctx = ctx; }
 
-static _Thread_local int ntp_tls_pair;
-void ntp_pair_hint(void) { ntp_tls_pair = 1; }
+static _Thread_local int ntp_tls_park;
+void ntp_park_hint(void) { ntp_tls_park = 1; }
 
 static _Thread_local int ntp_tls_help;
 void ntp_help_hint(void) { ntp_tls_help = 1; }
 
 static void hints_clear(void)
 {
-    ntp_tls_prio = ntp_tls_home = ntp_tls_pair = 0;
+    ntp_tls_prio = ntp_tls_home = ntp_tls_park = 0;
     ntp_tls_tail = NULL;
 }
 
@@ -212,6 +212,8 @@ static _Atomic long     st_bg_syncs;
  * either costs 13-15% of wall and RAISES CPU as absorbed stalls turn back
  * into condvar traffic). */
 #define NTP_SPIN_NS 25000
+#define NTP_PARK_SPIN_NS 2000   /* the same while other work is ready: the row parks then */
+#define NTP_RESUME_LEAD 8       /* columns a parked row waits for, or start_need if more */
 
 #if defined(__aarch64__)
 # define NTP_PAUSE() __asm__ __volatile__("isb" ::: "memory")
@@ -304,7 +306,7 @@ struct ntp_job {
     int    home;                /* L3 domain preferred for every unit (ntp_home_hint), -1 = none */
     void (*tail)(void *);       /* runs after each claim's rows (ntp_tail_hint) */
     void  *tail_ctx;
-    int    pairable, pair;      /* ntp_pair_hint; the rows are claimed in pairs */
+    int    hinted, pair, parks; /* ntp_park_hint; the rows are claimed in pairs, or may park */
     int      tag_idx;           /* prof: tag-table slot, -1 = untagged */
     uint64_t t_reg;             /* prof: registration timestamp */
     _Atomic int next_row;       /* next unclaimed row (kind 0; kind!=0 claims
@@ -331,6 +333,7 @@ struct ntp_job {
  * is a rows_done overcount, which the
  * incarnation traps catch downstream */
     _Atomic signed char *cdom;  /* L3 domain that claimed each row */
+    _Atomic int *pneed;         /* cells the row above needs before a parked row goes on, 0 = not parked */
     int    progress_cap;
 };
 
@@ -341,12 +344,22 @@ struct ntp_lane {
     size_t      scap[8];
 };
 
+/* A started row of a job that parks. Any worker can take up a parked one, so context
+ * nthreads + k belongs to row slot k and not to a worker. */
+struct ntp_row {
+    int             used;       /* 0 = free, 1 = running, 2 = parked */
+    unsigned        seq;        /* the job its context is set up for */
+    struct ntp_job *j;
+    int             r, c;
+};
+
 /* Worker-local, no locking. */
 struct ntp_wctx {
     int      dom;               /* L3 domain, -1 without domains */
     int      fd;                /* own schedstat, -1 = not open */
     int      freed;             /* back on the whole mask */
     uint64_t t_chk, run, wait;  /* the last sample */
+    int      row;               /* the ntp_row it ran last */
     unsigned cur_seq;           /* job seq of the last unit run (thread-local
  * state -- ME hpel -- currently installed) */
 };
@@ -354,6 +367,10 @@ struct ntp_wctx {
 struct ntp_pool {
     int              nthreads;
     pthread_t       *threads;
+    struct ntp_row  *row;                     /* [2 * nthreads], NULL with Y264_NTP_PARK=0 */
+    int              nrow;                    /* rows not free */
+    _Atomic int      nparked;
+    _Atomic int      nwave;                   /* live hinted jobs */
 
     pthread_mutex_t  mtx;
     pthread_cond_t   slot_cv;                 /* submitters wait for a job slot */
@@ -401,6 +418,9 @@ struct ntp_pool {
     int              lead;                    /* Y264_NTP_LEAD, 0 = start_lead's rule */
     int              pair;                    /* Y264_NTP_PAIR, -1 = when CPUs are shared */
     int              shared;                  /* the last verdict of cpus_shared */
+    int              overlap;                 /* ntp_pool_overlap */
+    long             parks;                   /* rows parked so far (pool mutex) */
+    int              side_lead;               /* ntp_pool_side_lead */
     _Atomic uint64_t ran_ns, off_ns;          /* sampled row time; its off-CPU part */
     int              shutdown;
     unsigned         seq_next;                /* job registration counter */
@@ -500,11 +520,13 @@ static void wake_all(struct ntp_pool *p)
  * needs 2 (or ncols); waiting for more keeps the row from stalling on every
  * cell behind a slightly slower row above. The whole pool's rows, one lead
  * apart, still span at most half the grid, so the wait never idles a worker
- * that the wavefront could feed. */
-static int start_lead(const struct ntp_pool *p, int ncols)
+ * that the wavefront could feed. side = not a frame's rows (ntp_pool_side_lead). */
+static int start_lead(const struct ntp_pool *p, int ncols, int side)
 {
     int n = p->lead ? p->lead : ncols / (2 * p->nthreads);
     if (!p->lead && n > NTP_LEAD_MAX) n = NTP_LEAD_MAX;
+    if (!p->lead && side && n < p->side_lead)       /* past half, rows run one by one */
+        n = p->side_lead < ncols / 2 ? p->side_lead : ncols / 2;
     if (n < 2) n = 2;
     return n < ncols ? n : ncols;
 }
@@ -592,13 +614,15 @@ static inline int job_rows_claimed(const struct ntp_job *j)
 }
 
 /* Is job j's next unclaimed row ready to start right now? (pool mutex held) */
-static int job_next_ready(struct ntp_job *j)
+static int job_next_ready(const struct ntp_pool *p, struct ntp_job *j)
 {
     if (!j->used || j->done || job_rows_claimed(j) >= j->nrows)
         return 0;
     if (j->kind == 1)
         return 1;                             /* parallel-for: always ready */
     int r = atomic_load_explicit(&j->next_row, memory_order_relaxed);
+    if (j->parks && p->nrow == 2 * p->nthreads)
+        return 0;
     if (j->row_ready && !j->row_ready(j->gate_ctx, r))
         return 0;
     if (r == 0)
@@ -658,7 +682,7 @@ static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
     int steer = w && atomic_load_explicit(&p->l3_steer, memory_order_relaxed), aff_ok = 0;
     for (int i = 0; i < NTP_MAX_JOBS; i++) {
         struct ntp_job *j = &p->job[i];
-        if (!job_next_ready(j))
+        if (!job_next_ready(p, j))
             continue;
         if (w && j->home >= 0 && j->home != w->dom) {
             if (!far || j->seq == aseq || (far->seq != aseq && j->seq < far->seq))
@@ -689,6 +713,25 @@ static struct ntp_job *pick_fresh(struct ntp_pool *p, const struct ntp_wctx *w)
     return hi ? hi : (aff && aff_ok) ? aff : near ? near : aff ? aff : best ? best : far;
 }
 
+/* The oldest parked row that can go on, one of this domain first. (pool mutex held) */
+static struct ntp_row *pick_parked(struct ntp_pool *p, int dom)
+{
+    struct ntp_row *best = NULL;
+    int bd = 0;
+    if (atomic_load_explicit(&p->nparked, memory_order_relaxed) == 0)
+        return NULL;
+    for (int i = 0; i < 2 * p->nthreads; i++) {
+        struct ntp_row *w = &p->row[i];
+        if (w->used != 2 || atomic_load_explicit(&w->j->progress[w->r - 1], memory_order_acquire) <
+                            atomic_load_explicit(&w->j->pneed[w->r], memory_order_relaxed))
+            continue;
+        int d = dom < 0 || dom_ok(p, w->j, w->r, dom);
+        if (!best || d > bd || (d == bd && (w->j->seq < best->j->seq || (w->j == best->j && w->r < best->r))))
+            best = w, bd = d;
+    }
+    return best;
+}
+
 /* Record the claiming domain of row r; prof counts the cross-domain claims. */
 static void note_claim_dom(struct ntp_pool *p, struct ntp_job *j, int idx, int r)
 {
@@ -711,15 +754,15 @@ static inline void note_home(struct ntp_pool *p, int home, int idx, int dom)
     }
 }
 
-static inline void run_cell(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int c)
+static inline void run_cell(struct ntp_pool *p, struct ntp_job *j, int idx, int ctx, int r, int c)
 {
     if (p->prof < 2) {
-        j->cell_fn(j->ctx, idx, r, c);
+        j->cell_fn(j->ctx, ctx, r, c);
     } else {                        /* deep mode: is a stalled dependency a
  * slow CELL or an off-CPU producer? */
         uint64_t t0 = prof_now();
-        j->cell_fn(j->ctx, idx, r, c);
-        p->wprof[idx % p->nthreads].hcell[hbucket(prof_now() - t0)]++;
+        j->cell_fn(j->ctx, ctx, r, c);
+        p->wprof[idx].hcell[hbucket(prof_now() - t0)]++;
     }
 }
 
@@ -750,26 +793,53 @@ static inline void row_publish(struct ntp_pool *p, struct ntp_job *j, int idx, i
  * sleeping, so either we see it here or its re-scan sees our progress
  * store. */
     if (atomic_load_explicit(&p->idlers, memory_order_relaxed) > 0 &&
-        done == j->start_need) {
+        (done == j->start_need || (j->parks && r + 1 < j->nrows &&
+          atomic_load_explicit(&j->pneed[r + 1], memory_order_relaxed) == done))) {
         pthread_mutex_lock(&p->mtx);
         wake_dom(p, p->ndom > 1 ? p->wdom[idx] : -1);
         pthread_mutex_unlock(&p->mtx);
     }
 }
 
+static int work_ready(struct ntp_pool *p)
+{
+    pthread_mutex_lock(&p->mtx);
+    int any = pick_parked(p, -1) || pick_fresh(p, NULL);
+    pthread_mutex_unlock(&p->mtx);
+    return any;
+}
+
+/* Leave a row at cell c until the row above is well ahead again. */
+static void park_row(struct ntp_pool *p, struct ntp_row *row, int c)
+{
+    struct ntp_job *j = row->j;
+    int need = c + (j->start_need > NTP_RESUME_LEAD ? j->start_need : NTP_RESUME_LEAD);
+    pthread_mutex_lock(&p->mtx);
+    row->c = c;
+    row->used = 2;
+    p->parks++;
+    atomic_store_explicit(&j->pneed[row->r], need < j->ncols ? need : j->ncols, memory_order_relaxed);
+    atomic_fetch_add_explicit(&p->nparked, 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);      /* pairs with row_publish's */
+    pthread_mutex_unlock(&p->mtx);
+}
+
 /* Run row r of job j to the end, and with n == 2 row r + 1 one cell behind
  * it under thread index idx + nthreads. A stall on the row above spins, then
- * sleeps on the row's wake slot. Returns the time slept. */
-static uint64_t run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n)
+ * parks the row (returns 0) or sleeps on its wake slot. A row that may park
+ * sleeps only in the last wavefront, and only while no row is parked. */
+static int run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n,
+                   struct ntp_row *row, uint64_t *slept)
 {
+    int ctx = row ? p->nthreads + (int)(row - p->row) : idx;
     int ncols = j->ncols;
     int ji = (int)(j - p->job);
     unsigned seq0 = j->seq;                 /* incarnation at entry (trap) */
     NTP_CHECK(p, j, seq0, "row-entry", idx, r, 0);
     struct ntp_wprof *wp = p->prof ? &p->wprof[idx] : NULL;
-    uint64_t t_row = wp ? prof_now() : 0, stall_ns = 0, slept = 0;
+    uint64_t t_row = wp ? prof_now() : 0, stall_ns = 0;
     int nstall = 0;             /* prof: stalls so far in this row */
-    for (int c = 0; c < ncols; c++) {
+    for (int c = row ? row->c : 0; c < ncols; c++) {
         NTP_CHECK(p, j, seq0, "cell", idx, r, c);
         if (r > 0) {
             /* need the top-right neighbour (r-1, c+1) done, i.e. progress[r-1] >=
@@ -787,11 +857,17 @@ static uint64_t run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, i
                     ss->deficit[defbucket(need -
                         atomic_load_explicit(&j->progress[r - 1],
                                              memory_order_relaxed))]++;
+                /* never sleep while a row is parked: it may be above, with no worker left for it */
+                int leave = row && (atomic_load_explicit(&p->nwave, memory_order_relaxed) > 1 ||
+                                    atomic_load_explicit(&p->nparked, memory_order_relaxed) > 0);
                 {                           /* poll the dependency before sleeping */
                     int _sat = 0;
-                    NTP_SPIN_WAIT(NTP_SPIN_NS,
+                    NTP_SPIN_WAIT(leave ? NTP_PARK_SPIN_NS : NTP_SPIN_NS,
                         atomic_load_explicit(&j->progress[r - 1],
                                              memory_order_acquire) >= need);
+                    if (!_sat && leave && !work_ready(p))
+                        NTP_SPIN_WAIT(NTP_SPIN_NS, atomic_load_explicit(&j->progress[r - 1],
+                                                                        memory_order_acquire) >= need);
                     if (_sat) {
                         if (wp) {
                             uint64_t d = prof_now() - t_st;
@@ -802,6 +878,21 @@ static uint64_t run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, i
                         goto satisfied;
                     }
                     /* spin burn stays inside the midrow stall accounting */
+                }
+                if (leave) {
+                    int tag = j->tag_idx;       /* the job may end once the row is parked */
+                    park_row(p, row, c);
+                    if (wp) {
+                        uint64_t spun = prof_now() - t_st, busy = t_st - t_row - stall_ns;
+                        wp->busy_ns += busy;
+                        wp->midrow_ns += stall_ns + spun;
+                        ss->spin_ns += spun;
+                        if (tag >= 0) {
+                            atomic_fetch_add_explicit(&p->tag[tag].busy_ns, busy, memory_order_relaxed);
+                            atomic_fetch_add_explicit(&p->tag[tag].midrow_ns, stall_ns + spun, memory_order_relaxed);
+                        }
+                    }
+                    return 0;
                 }
                 pthread_mutex_lock(&p->mtx);
                 if (atomic_load_explicit(&j->progress[r - 1],
@@ -833,7 +924,7 @@ static uint64_t run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, i
                                             memory_order_acquire) < need)
                     pthread_cond_wait(&p->prog_cv[slot], &p->mtx);
                 atomic_fetch_sub_explicit(&p->wslot[slot], 1, memory_order_relaxed);
-                slept += prof_now() - t_sl;
+                *slept += prof_now() - t_sl;
                 /* read the producer's signal stamp while still under the mutex
  * it stamped it under */
                 uint64_t t_sig = wp ? atomic_load_explicit(&p->wsig[slot],
@@ -855,17 +946,17 @@ static uint64_t run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, i
             }
         }
 satisfied:
-        run_cell(p, j, idx, r, c);
+        run_cell(p, j, idx, ctx, r, c);
         if (n == 1) {
             row_publish(p, j, idx, r, c + 1);
         } else if (c > 0) {
-            run_cell(p, j, idx + p->nthreads, r + 1, c - 1);
+            run_cell(p, j, idx, idx + p->nthreads, r + 1, c - 1);
             row_publish(p, j, idx, r + 1, c);
         }
     }
     if (n == 2) {
         atomic_store_explicit(&j->progress[r], ncols, memory_order_relaxed);
-        run_cell(p, j, idx + p->nthreads, r + 1, ncols - 1);
+        run_cell(p, j, idx, idx + p->nthreads, r + 1, ncols - 1);
         row_publish(p, j, idx, r + 1, ncols);
     }
     if (wp) {
@@ -882,7 +973,7 @@ satisfied:
                                       memory_order_relaxed);
         }
     }
-    return slept;
+    return 1;
 }
 
 /* 0 = no thread clock */
@@ -897,23 +988,22 @@ static uint64_t thread_cpu_now(void)
 }
 
 /* Run a claim: its rows, sampled for cpus_shared, then the job's tail. The
- * claim is still uncounted, so the job and its contexts are alive. */
-static void run_claim(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n)
+ * claim is still uncounted, so the job and its contexts are alive. 0 = parked. */
+static int run_claim(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n, struct ntp_row *row)
 {
-    if (j->pairable && (-r & 3) < n) {          /* covers a fourth row */
-        uint64_t t0 = prof_now(), c0 = thread_cpu_now();
-        uint64_t slept = run_row(p, j, idx, r, n);
+    int sample = j->hinted && (-r & 3) < n;     /* covers a fourth row */
+    uint64_t slept = 0, t0 = sample ? prof_now() : 0, c0 = sample ? thread_cpu_now() : 0;
+    int whole = run_row(p, j, idx, r, n, row, &slept);
+    if (sample) {
         uint64_t c1 = thread_cpu_now(), ran = prof_now() - t0 - slept;
         atomic_fetch_add_explicit(&p->ran_ns, ran, memory_order_relaxed);
         if (c0 && c1 && ran > c1 - c0)      /* without a clock: not shared */
             atomic_fetch_add_explicit(&p->off_ns, ran - (c1 - c0), memory_order_relaxed);
-    } else {
-        run_row(p, j, idx, r, n);
     }
-    if (j->tail)
+    if (whole && j->tail)
         j->tail(j->tail_ctx);
+    return whole;
 }
-
 
 /* Name the calling thread so a profile attributes by role (E4: unnamed
  * threads made the per-thread counter split useless). Best effort, no
@@ -1041,6 +1131,7 @@ static void tag_unit(struct ntp_pool *p, const struct ntp_job *j, uint64_t dt)
 static void job_finish(struct ntp_pool *p, struct ntp_job *j)
 {
     j->done = 1;
+    if (j->hinted) atomic_fetch_sub_explicit(&p->nwave, 1, memory_order_relaxed);
     if (p->prof) {
         uint64_t now = prof_now();
         if (j->tag_idx >= 0) {
@@ -1071,6 +1162,7 @@ static void *worker_main(void *arg)
 #endif
     struct ntp_wctx w = { .fd = -1 };
     w.dom = p->ndom > 1 ? p->wdom[idx] : -1;
+    w.row = idx;
 
     pthread_mutex_lock(&p->mtx);
     for (;;) {
@@ -1079,7 +1171,17 @@ static void *worker_main(void *arg)
         /* Iterations that reach the run below never slept (every idle path
  * `continue`s), so this measures the pure claim-scan hold. */
         uint64_t t_it = p->prof ? prof_now() : 0;
+        struct ntp_row *row = pick_parked(p, w.dom);
         j = pick_fresh(p, &w);
+        if (row && !(j && j->prio)) {
+            row->used = 1;
+            j = row->j; r = row->r;
+            w.row = (int)(row - p->row);
+            atomic_store_explicit(&j->pneed[r], 0, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&p->nparked, 1, memory_order_relaxed);
+            goto claimed;
+        }
+        row = NULL;
         if (!j) {
             if (p->shutdown)
                 break;
@@ -1094,7 +1196,7 @@ static void *worker_main(void *arg)
             p->idle_stack[p->nidle_stack++] = idx;
             p->in_stack[idx] = 1;
             atomic_thread_fence(memory_order_seq_cst);
-            if (!(j = pick_fresh(p, &w))) {
+            if (!(j = pick_fresh(p, &w)) && !pick_parked(p, -1)) {
                 int cls = 0;
                 uint64_t t_idle = 0, e0 = 0;
                 if (p->prof) {
@@ -1126,6 +1228,8 @@ static void *worker_main(void *arg)
             }
             stack_remove(p, idx);          /* found work: withdraw */
             atomic_fetch_sub_explicit(&p->idlers, 1, memory_order_relaxed);
+            if (!j)
+                continue;
         }
         if (j->kind != 0) {
             r = job_claim_pfor(j, j->seq, j->nrows);
@@ -1137,7 +1241,7 @@ static void *worker_main(void *arg)
  * so re-validate and claim atomically; on any change, rescan (the
  * same "lost the row to a lock-free claimer" rule as kind!=0). */
             int r0 = atomic_load_explicit(&j->next_row, memory_order_relaxed);
-            if (!job_next_ready(j))
+            if (!job_next_ready(p, j))
                 continue;
             n = claim_span(j, r0);
             if (!atomic_compare_exchange_strong_explicit(&j->next_row, &r0, r0 + n,
@@ -1152,6 +1256,13 @@ static void *worker_main(void *arg)
                     atomic_load_explicit(&j->progress[r - 1],
                                          memory_order_relaxed))]++;
         }
+        if (j->parks) {
+            for (int i = 0; p->row[w.row].used; i++) w.row = i;
+            row = &p->row[w.row];
+            row->used = 1; row->j = j; row->r = r; row->c = 0;
+            p->nrow++;
+        }
+claimed:
         for (int k = 0; j->kind == 0 && k < n; k++)
             note_claim_dom(p, j, idx, r + k);
         note_home(p, j->home, idx, w.dom);
@@ -1160,8 +1271,11 @@ static void *worker_main(void *arg)
  * work + idle worker => a wakeup is in flight" through multi-row
  * events (job registration, a kick opening several rows). */
         if (atomic_load_explicit(&p->idlers, memory_order_relaxed) > 0) {
-            struct ntp_job *n = pick_fresh(p, NULL);
-            if (n)
+            struct ntp_row *k = pick_parked(p, -1);
+            struct ntp_job *n = k ? NULL : pick_fresh(p, NULL);
+            if (k)
+                wake_dom(p, row_dom(p, k->j, k->r));
+            else if (n)
                 wake_dom(p, row_dom(p, n, atomic_load_explicit(&n->next_row,
                                                                memory_order_relaxed)));
         }
@@ -1184,9 +1298,12 @@ static void *worker_main(void *arg)
         if (j->kind == 0) {
             /* Row after a job switch: (re)run thread_init -- safe, all
  * row-carried state re-seeds at the row start. */
-            if (w.cur_seq != j->seq) {
+            if (w.cur_seq != j->seq || (row && row->seq != j->seq)) {
                 uint64_t t0 = p->prof ? prof_now() : 0;
-                if (j->thread_init) j->thread_init(j->ctx, idx);
+                /* a row taken up keeps its context: the worker's own sets up only this thread */
+                int k = row && row->seq != j->seq ? p->nthreads + w.row : idx;
+                if (j->thread_init) j->thread_init(j->ctx, k);
+                if (k != idx) row->seq = j->seq;
                 if (j->thread_init && j->pair) j->thread_init(j->ctx, idx + p->nthreads);
                 w.cur_seq = j->seq;
                 if (p->prof) {
@@ -1194,7 +1311,7 @@ static void *worker_main(void *arg)
                     p->wprof[idx].init_n++;
                 }
             }
-            run_claim(p, j, idx, r, n);
+            int whole = run_claim(p, j, idx, r, n, row);
             /* Row fast path: after a wavefront row completes, claim the SAME job's next
  * row lock-free when it is already runnable (its row above is far enough
  * along and the external row gate passes), no worker is idle (so no cascade
@@ -1218,8 +1335,9 @@ static void *worker_main(void *arg)
  * this loop still read it (a 1-in-12 segfault at 18 threads). Other
  * jobs are consulted by plain flags only, never through their
  * arrays. */
-            while (j->seq == run_seq &&
-                   atomic_load_explicit(&p->idlers, memory_order_relaxed) == 0) {
+            while (whole && j->seq == run_seq &&
+                   atomic_load_explicit(&p->idlers, memory_order_relaxed) == 0 &&
+                   atomic_load_explicit(&p->nparked, memory_order_relaxed) == 0) {
                 int prio_live = 0;
                 for (int i = 0; i < NTP_MAX_JOBS; i++) {
                     const struct ntp_job *o = &p->job[i];
@@ -1261,7 +1379,12 @@ static void *worker_main(void *arg)
                 note_home(p, j->home, idx, w.dom);
                 r = r2;
                 NTP_CHECK(p, j, run_seq, "dispatch-fast", idx, r, 0);
-                run_claim(p, j, idx, r, n);
+                if (row) row->r = r, row->c = 0;
+                whole = run_claim(p, j, idx, r, n, row);
+            }
+            if (!whole) {
+                pthread_mutex_lock(&p->mtx);
+                continue;
             }
         } else {
             /* Parallel-for units: run, then complete AND claim the next unit
@@ -1313,6 +1436,10 @@ static void *worker_main(void *arg)
             uint64_t t0 = prof_now();
             pthread_mutex_lock(&p->mtx);
             p->wprof[idx].lock_ns += prof_now() - t0;
+        }
+        if (row) {
+            row->used = 0;
+            p->nrow--;
         }
         /* Double-count trap: rows_done reaching nrows with workers still
  * mid-cell means some row completed twice. Mark each kind-0 row's
@@ -1453,13 +1580,16 @@ ntp_pool_t *ntp_pool_create(int nthreads)
     p->lead = lead ? atoi(lead) : 0;
     const char *pair = y264_env("Y264_NTP_PAIR");
     p->pair = pair ? atoi(pair) : -1;
+    const char *park = y264_env("Y264_NTP_PARK");
+    if (!park || atoi(park))
+        p->row = calloc((size_t)nthreads * 2, sizeof *p->row);     /* without it stalled rows sleep */
     p->threads = calloc((size_t)nthreads, sizeof *p->threads);
     p->worker_cv = calloc((size_t)nthreads, sizeof *p->worker_cv);
     p->idle_stack = calloc((size_t)nthreads, sizeof *p->idle_stack);
     p->in_stack = calloc((size_t)nthreads, sizeof *p->in_stack);
     if (!p->threads || !p->worker_cv || !p->idle_stack || !p->in_stack) {
         free(p->threads); free(p->worker_cv); free(p->idle_stack);
-        free(p->in_stack); free(p);
+        free(p->in_stack); free(p->row); free(p);
         return NULL;
     }
     l3_setup(p);
@@ -1486,7 +1616,7 @@ ntp_pool_t *ntp_pool_create(int nthreads)
             for (int k = 0; k < NTP_CV_SLOTS; k++) pthread_cond_destroy(&p->prog_cv[k]);
             for (int k = 0; k < NTP_MAX_JOBS; k++) pthread_cond_destroy(&p->job[k].done_cv);
             free(p->threads); free(p->worker_cv); free(p->idle_stack);
-            free(p->in_stack); free(p->wprof); free(p->wdom);
+            free(p->in_stack); free(p->row); free(p->wprof); free(p->wdom);
             if (p->l3_counted) atomic_fetch_sub(&l3_live, 1);
             free(p);
             return NULL;
@@ -1751,6 +1881,7 @@ void ntp_pool_destroy(ntp_pool_t *p)
         free(p->job[i].progress);
         free(p->job[i].counted);
         free(p->job[i].cdom);
+        free(p->job[i].pneed);
     }
     for (int k = 0; k < NTP_LANES; k++)
         for (int i = 0; i < 8; i++)
@@ -1759,9 +1890,33 @@ void ntp_pool_destroy(ntp_pool_t *p)
     free(p->worker_cv);
     free(p->idle_stack);
     free(p->in_stack);
+    free(p->row);
     free(p->wdom);
     if (p->l3_counted) atomic_fetch_sub(&l3_live, 1);
     free(p);
+}
+
+void ntp_pool_overlap(ntp_pool_t *p)
+{
+    p->overlap = 1;
+}
+
+long ntp_pool_parks(ntp_pool_t *p)
+{
+    pthread_mutex_lock(&p->mtx);
+    long n = p->parks;
+    pthread_mutex_unlock(&p->mtx);
+    return n;
+}
+
+void ntp_pool_side_lead(ntp_pool_t *p, int cells)
+{
+    p->side_lead = cells;
+}
+
+int ntp_pool_side_lead_get(const ntp_pool_t *p)
+{
+    return p->side_lead;
 }
 
 int ntp_pool_nthreads(const ntp_pool_t *p)
@@ -1849,10 +2004,12 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
             _Atomic int *np = realloc(j->progress, (size_t)nrows * sizeof *np);
             _Atomic uint8_t *ct = realloc(j->counted, (size_t)nrows);
             _Atomic signed char *cd = realloc(j->cdom, (size_t)nrows);
+            _Atomic int *pn = realloc(j->pneed, (size_t)nrows * sizeof *pn);
+            if (pn) j->pneed = pn;
             if (np) j->progress = np;
             if (ct) j->counted = ct;
             if (cd) j->cdom = cd;
-            if (!np || !ct || !cd) { /* leave old buffers; caller must retry serial */
+            if (!np || !ct || !cd || !pn) { /* leave old buffers; caller must retry serial */
                 hints_clear();
                 pthread_mutex_unlock(&p->mtx);
                 return NULL;
@@ -1863,13 +2020,16 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
             atomic_store_explicit(&j->progress[r], 0, memory_order_relaxed);
             j->counted[r] = 0;
             j->cdom[r] = -1;
+            atomic_store_explicit(&j->pneed[r], 0, memory_order_relaxed);
         }
     }
     __atomic_store_n(&j->prio, ntp_tls_prio, __ATOMIC_RELAXED);   /* E3 peeks unlocked */
     int homed = ntp_tls_home && atomic_load_explicit(&p->l3_home, memory_order_relaxed);
     __atomic_store_n(&j->home, homed ? p->home_dom : -1, __ATOMIC_RELAXED);
-    j->pairable = kind == 0 && ntp_tls_pair;
-    j->pair = j->pairable && (p->pair < 0 ? cpus_shared(p) : p->pair);
+    j->hinted = kind == 0 && ntp_tls_park;
+    j->pair = j->hinted && (p->pair < 0 ? cpus_shared(p) : p->pair);
+    j->parks = j->hinted && !j->pair && p->overlap && p->row;
+    if (j->hinted) atomic_fetch_add_explicit(&p->nwave, 1, memory_order_relaxed);
     j->tail = ntp_tls_tail;
     j->tail_ctx = ntp_tls_tail_ctx;
     hints_clear();
@@ -1900,7 +2060,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
     j->kind = kind;
     j->nrows = nrows;
     j->ncols = ncols;
-    j->start_need = start_lead(p, ncols);
+    j->start_need = start_lead(p, ncols, !j->hinted);
     j->thread_init = thread_init;
     j->cell_fn = cell_fn;
     j->for_fn = for_fn;

@@ -31,7 +31,7 @@ typedef struct y264_lr_blk {
  * la_thread.q[]): la_depth's own clamp (64) plus headroom for Y264_LA_BUF's
  * extra input buffering (docs/rate-control.md). la_depth itself --
  * the WINDOW a given mb-tree/scene-cut walk is capped at -- never grows past
- * 64; only ring CAPACITY (la_cap = la_ring + la_buf) uses the extra room. */
+ * 64; only ring CAPACITY (la_cap = la_ring + la_buf + la_spare) uses the extra room. */
 #define Y264_LA_CAP_MAX 80
 
 /* One frame's mb-tree Phase A result against one pair of bracketing anchors. */
@@ -710,8 +710,10 @@ struct yah264_encoder {
  * ahead of the window (0 = no extra buffering) */
     int      la_ring;           /* the ring at a lead of 0: la_depth, or a
  * whole B run when the window is shorter */
-    int      la_cap;            /* ring capacity = la_ring + la_buf; only
- * used for slot indices / wraparound / fill
+    int      la_spare;          /* slots kept empty, so a popped frame stays
+ * readable for that many more pushes */
+    int      la_cap;            /* ring capacity = la_ring + la_buf + la_spare;
+ * only used for slot indices / wraparound / fill
  * threshold, never for a window walk bound */
     int      la_n, la_head;     /* buffered count, ring index of the oldest */
     long     la_push_seq;       /* pushes so far (assigns la_entry.push_idx) */

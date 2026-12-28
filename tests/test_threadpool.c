@@ -126,7 +126,7 @@ static int test_bg(void)
 struct pairs {
     struct grid g;
     int nt, nap, gated;                 /* nap 1: every cell, 2: once, in unsampled row 3, 3: spin */
-    _Atomic int idx[NR], init[2 * 64], tails, bad;
+    _Atomic int idx[NR], init[3 * 64], tails, bad;
 };
 static void pair_init(void *ctx, int t)
 {
@@ -157,15 +157,15 @@ static int pair_run(ntp_pool_t *p, const char *what, int hint, int nap, int gate
     static struct pairs w;
     memset(&w, 0, sizeof w);
     w.nt = ntp_pool_nthreads(p); w.nap = nap; w.gated = gated;
-    if (hint) ntp_pair_hint();
+    if (hint) ntp_park_hint();
     ntp_tail_hint(pair_tail, &w);
     ntp_wavefront_gated(p, NR, NC, pair_init, pair_cell, &w, pair_gate, &w);
     int ok = !atomic_load(&w.bad) && !atomic_load(&w.g.order_fail) &&
              atomic_load(&w.g.calls) == (long)NR * NC &&
              atomic_load(&w.tails) == (want ? (NR + 1) / 2 : NR);
-    for (int r = 0; r < NR; r++)
-        if (atomic_load(&w.idx[r]) != (want && (r & 1) ? atomic_load(&w.idx[r - 1]) + w.nt
-                                                       : atomic_load(&w.idx[r]) % w.nt))
+    for (int r = 0; r < NR && want; r++)
+        if (atomic_load(&w.idx[r]) != (r & 1 ? atomic_load(&w.idx[r - 1]) + w.nt
+                                             : atomic_load(&w.idx[r]) % w.nt))
             ok = 0;
     if (!ok) fprintf(stderr, "paired rows: %s at %d threads\n", what, w.nt);
     return !ok;
@@ -180,6 +180,184 @@ static int test_pairs(int nthreads)
     fail |= pair_run(p, "no hint", 0, 0, 0, 0);
     ntp_pool_destroy(p);
     return fail;
+}
+
+/* Parked rows: beside another hinted wavefront, a row keeps one context, no other row has it
+ * meanwhile, and any worker runs it. With two workers row 0 holds one: row 1 must leave the
+ * other for another job to run, and only row 0's progress brings row 1 back. */
+struct park {
+    struct grid g;
+    ntp_pool_t *p;
+    int nt, hint, hold;
+    _Atomic int idx[NR], owner[3 * 64], init[3 * 64], tails, bad, live, last, other;
+};
+static void park_init(void *ctx, int t) { atomic_store(&((struct park *)ctx)->init[t], 1); }
+static void park_tail(void *ctx) { atomic_fetch_add(&((struct park *)ctx)->tails, 1); }
+static int park_gate(void *ctx, int r)
+{
+    (void)r;
+    atomic_store(&((struct park *)ctx)->live, 1);
+    return atomic_load(&((struct park *)ctx)->last);
+}
+static void park_beside_cell(void *ctx, int t, int r, int c) { (void)ctx, (void)t, (void)r, (void)c; }
+static void park_beside(void *ctx)
+{
+    ntp_park_hint();
+    ntp_wavefront_gated(((struct park *)ctx)->p, 1, 1, NULL, park_beside_cell, NULL, park_gate, ctx);
+}
+static void park_unit(void *ctx, int t, int i)
+{
+    (void)t, (void)i;
+    atomic_store(&((struct park *)ctx)->other, 1);
+}
+static void park_other(void *ctx)
+{
+    struct park *w = ctx;
+    while (!atomic_load(&w->g.done[1][0])) nap_ms(1);
+    ntp_parallel_for(w->p, 2, park_unit, w);
+}
+static void park_wait(struct park *w, _Atomic int *flag)
+{
+    for (int i = 0; i < 10000 && !atomic_load(flag); i++) nap_ms(1);
+    if (!atomic_load(flag)) atomic_store(&w->bad, 1);
+}
+static void park_cell(void *ctx, int t, int r, int c)
+{
+    struct park *w = ctx;
+    if (c == 0) atomic_store(&w->idx[r], t), atomic_store(&w->owner[t], r);
+    if (atomic_load(&w->idx[r]) != t || atomic_load(&w->owner[t]) != r ||
+        !atomic_load(&w->init[t]) || (t >= w->nt) != w->hint) atomic_store(&w->bad, 1);
+    if (w->hold && r == 0 && c == NC / 2) park_wait(w, &w->other), nap_ms(5);   /* now the other worker sleeps */
+    if (w->hold && r == 0 && c == NC - 2) park_wait(w, &w->g.done[1][NC / 2]);
+    if ((r * 7 + c) % 11 == 0) spin_ns(30000);          /* uneven rows: they stall */
+    if (r == NR - 1 && c == 0) {
+        atomic_store(&w->last, 1);
+        ntp_pool_kick(w->p);
+    }
+    cell(&w->g, t, r, c);
+}
+static int test_park(int nthreads)
+{
+    static struct park w;
+    ntp_bg_t *b = ntp_bg_create(), *b2 = ntp_bg_create();
+    int fail = 0;
+    for (int k = 0; k < 12 && !fail; k++) {
+        ntp_pool_t *p = ntp_pool_create(nthreads);      /* a new one each run: a pool on a busy machine goes over to pairs */
+        ntp_pool_overlap(p);
+        memset(&w, 0, sizeof w);
+        w.p = p; w.nt = nthreads; w.hint = k % 3 != 2; w.hold = w.hint && nthreads == 2;
+        ntp_bg_submit(b, park_beside, &w);
+        park_wait(&w, &w.live);
+        ntp_bg_submit(b2, park_other, &w);
+        if (w.hint) ntp_park_hint();
+        ntp_tail_hint(park_tail, &w);
+        ntp_wavefront(p, NR, NC, park_init, park_cell, &w);
+        ntp_bg_sync(b);
+        ntp_bg_sync(b2);
+        if (atomic_load(&w.bad) || atomic_load(&w.g.order_fail) ||
+            atomic_load(&w.g.calls) != (long)NR * NC || atomic_load(&w.tails) != NR) {
+            fprintf(stderr, "parked rows: run %d at %d threads\n", k, nthreads);
+            fail = 1;
+        }
+        ntp_pool_destroy(p);
+    }
+    ntp_bg_destroy(b);
+    ntp_bg_destroy(b2);
+    return fail;
+}
+
+/* A parked row that becomes ready after a worker's scan and before the worker counts as
+ * idle: only the scan before the sleep finds it. The shut gate runs inside the first scan,
+ * and row 0 waits there until row 1 is taken up. */
+struct rescan { struct park k; _Atomic int go, past, again; };
+static _Thread_local int rescan_looks;
+static int rescan_gate(void *ctx, int r)
+{
+    struct rescan *w = ctx;
+    (void)r;
+    atomic_store(&w->k.live, 1);
+    if (rescan_looks && ++rescan_looks == 3) {      /* 2: before the row parks */
+        atomic_store(&w->go, 1);
+        park_wait(&w->k, &w->past);
+    }
+    return atomic_load(&w->k.last);
+}
+static void rescan_beside(void *ctx)
+{
+    struct rescan *w = ctx;
+    ntp_park_hint();
+    ntp_wavefront_gated(w->k.p, 1, 1, NULL, park_beside_cell, NULL, rescan_gate, w);
+}
+static void rescan_cell(void *ctx, int t, int r, int c)
+{
+    struct rescan *w = ctx;
+    (void)t;
+    if (r == 0 && c == 10) park_wait(&w->k, &w->go);
+    if (r == 0 && c == 24) atomic_store(&w->past, 1), park_wait(&w->k, &w->again);
+    if (r == 1) rescan_looks = c < 9;
+    if (r == 1 && c == 9) atomic_store(&w->again, 1);
+    if (r == 1 && c == 31) {
+        atomic_store(&w->k.last, 1);
+        ntp_pool_kick(w->k.p);
+    }
+}
+static int test_rescan(void)
+{
+    ntp_pool_t *p = ntp_pool_create(2);
+    ntp_pool_overlap(p);
+    ntp_bg_t *b = ntp_bg_create();
+    static struct rescan w;
+    w.k.p = p;
+    ntp_bg_submit(b, rescan_beside, &w);
+    park_wait(&w.k, &w.k.live);
+    ntp_park_hint();
+    ntp_wavefront(p, 2, 32, NULL, rescan_cell, &w);
+    ntp_bg_sync(b);
+    if (atomic_load(&w.k.bad)) fprintf(stderr, "a parked row was ready, and its worker went to sleep\n");
+    ntp_bg_destroy(b);
+    ntp_pool_destroy(p);
+    return atomic_load(&w.k.bad);
+}
+
+/* A row that stalls below a parked one parks too, even when its wavefront is the only one
+ * left. If it slept, all workers could sleep below a parked row. */
+struct below { struct park k; _Atomic int gone; };
+static int below_gate(void *ctx, int r) { return r < 2 || atomic_load(&((struct below *)ctx)->gone); }
+static void below_beside(void *ctx)
+{
+    struct below *w = ctx;
+    park_beside(&w->k);
+    atomic_store(&w->gone, 1);
+    ntp_pool_kick(w->k.p);
+}
+static void below_cell(void *ctx, int t, int r, int c)
+{
+    struct below *w = ctx;
+    (void)t;
+    if (r != 0 || c != 10) return;
+    for (int n = 1; n <= 2; n++) {          /* row 1 parks, the other wavefront ends, row 2 parks */
+        for (int i = 0; i < 3000 && ntp_pool_parks(w->k.p) < n; i++) nap_ms(1);
+        if (ntp_pool_parks(w->k.p) < n) atomic_store(&w->k.bad, 1);
+        atomic_store(&w->k.last, 1);
+        ntp_pool_kick(w->k.p);
+    }
+}
+static int test_below(void)
+{
+    ntp_pool_t *p = ntp_pool_create(2);
+    ntp_pool_overlap(p);
+    ntp_bg_t *b = ntp_bg_create();
+    static struct below w;
+    w.k.p = p;
+    ntp_bg_submit(b, below_beside, &w);
+    park_wait(&w.k, &w.k.live);
+    ntp_park_hint();
+    ntp_wavefront_gated(p, 3, 32, NULL, below_cell, &w, below_gate, &w);
+    ntp_bg_sync(b);
+    if (atomic_load(&w.k.bad)) fprintf(stderr, "a worker slept below a parked row\n");
+    ntp_bg_destroy(b);
+    ntp_pool_destroy(p);
+    return atomic_load(&w.k.bad);
 }
 
 /* A row opens at the pool's start lead: not one cell sooner, and with the row
@@ -202,15 +380,18 @@ static void lead_cell(void *ctx, int t, int r, int c)
 }
 static int test_lead(void)
 {
-    static const struct { int threads, ncols, want; } k[] = {
-        { 2, 120, 16 }, { 4, 120, 15 }, { 8, 120, 7 }, { 16, 120, 3 }, { 24, 120, 2 },
-        { 4, 80, 10 }, { 8, 80, 5 }, { 8, 22, 2 }, { 8, 3, 2 }, { 4, 1, 1 },
+    static const struct { int threads, ncols, want, side, hint; } k[] = {
+        { 2, 120, 16, 0, 0 }, { 4, 120, 15, 0, 0 }, { 8, 120, 7, 0, 0 }, { 16, 120, 3, 0, 0 }, { 24, 120, 2, 0, 0 },
+        { 4, 80, 10, 0, 0 }, { 8, 80, 5, 0, 0 }, { 8, 22, 2, 0, 0 }, { 8, 3, 2, 0, 0 }, { 4, 1, 1, 0, 0 },
+        { 16, 120, 15, 15, 0 }, { 16, 15, 7, 15, 0 }, { 16, 8, 4, 15, 0 }, { 16, 120, 3, 15, 1 },
     };
     int fail = 0;
     for (size_t i = 0; i < sizeof k / sizeof k[0] && !fail; i++) {
         ntp_pool_t *p = ntp_pool_create(k[i].threads);
+        ntp_pool_side_lead(p, k[i].side);
         for (int rep = 0; rep < 5 && !fail; rep++) {
             struct lead w = { .want = k[i].want };
+            if (k[i].hint) ntp_park_hint();
             ntp_wavefront(p, 3, k[i].ncols, NULL, lead_cell, &w);
             if (atomic_load(&w.early) || atomic_load(&w.stuck)) {
                 fprintf(stderr, "row start at %d threads, %d columns: %s cell %d\n", k[i].threads,
@@ -622,6 +803,9 @@ int main(void)
     fail |= test_kick(2) | test_kick(8);
     fail |= test_help(2) | test_help(8);
     fail |= test_pairs(2) | test_pairs(3) | test_pairs(8);
+    fail |= test_park(2) | test_park(3) | test_park(8);
+    fail |= test_rescan();
+    fail |= test_below();
     if (ncpu >= 2)
         fail |= test_home_live(ncpu < most ? ncpu : most);
 
