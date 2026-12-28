@@ -92,21 +92,24 @@ because those modes can emit anchors early.
 The CLI and in-tree tools link the static library. The shared library is
 installed as one copy per bit depth. Each copy has its own pkg-config file
 (`yah264` or `yah264_10`) whose Cflags set `-DY264_BIT_DEPTH`. Its soname is
-the ABI version, currently 6.
+the ABI version, currently 6. Run this from the yah264 checkout. The
+packages are Ubuntu's, and `nasm` is only needed on x86:
 
 ```
+sudo apt update
+sudo apt install git meson ninja-build gcc make pkg-config nasm
 FFB=$(cd .. && pwd)/build/ffboard
 meson setup build -Dbuildtype=release -Dprefix="$FFB/y264inst" -Dlibdir=lib
 ninja -C build install
 
-git clone -b yah264 git@github.com:terranvigil/FFmpeg.git "$FFB/ffmpeg-yah264"
+git clone -b yah264 https://github.com/terranvigil/FFmpeg.git "$FFB/ffmpeg-yah264"
 cd "$FFB/ffmpeg-yah264"
 PKG_CONFIG_PATH="$FFB/y264inst/lib/pkgconfig" \
   ./configure --enable-gpl --enable-libyah264 \
   --extra-ldflags="-Wl,-rpath,$FFB/y264inst/lib"
 rm -f libavcodec/libyah264.o libavcodec/libyah264.d ffmpeg ffmpeg_g
 make -j6
-git -C /path/to/yah264 hash-object include/yah264.h > yah264-header.sha
+git -C "$OLDPWD" hash-object include/yah264.h > yah264-header.sha
 ```
 
 `--enable-gpl` is required because the library is GPL-2.0-or-later. Products
@@ -120,17 +123,25 @@ moved field means wrong settings.
 
 ### A faster build on Linux
 
-Ubuntu's gcc builds position-independent executables with stack protection
-and control-flow checks by default, and ffmpeg's decode and filter code pays
-for them. clang without PIE, with yah264 built from a profile and with LTO,
-gives a faster build. Two clips like your own are enough for the profile. Run
-this from the yah264 checkout, with the fork cloned as above:
+clang, with yah264 built from a profile and with LTO, gives a faster build
+than Ubuntu's gcc. Put two clips like your own in the yah264 checkout as
+`a.y4m` and `b.y4m` for the profile. The flags in `H` and `RO` keep the
+protections Ubuntu's gcc turns on by default, because ffmpeg's decoders parse
+whatever file they're given. On arm64, change the `CF=` line to
+`CF=-mbranch-protection=standard`, which Ubuntu's gcc leaves off.
+
+Run this from the checkout, after the build above. It replaces that build:
 
 ```
+sudo apt install clang lld llvm
 FFB=$(cd .. && pwd)/build/ffboard
 export CC=clang CC_LD=lld AR=llvm-ar
+CF=-fcf-protection
+H="-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 \
+  -fstack-clash-protection $CF"
+RO=-Wl,-z,relro,-z,now
 meson setup pgo --buildtype=release --prefix="$FFB/y264inst" -Dlibdir=lib \
-  -Db_pgo=generate -Db_lto=true
+  -Db_pgo=generate -Db_lto=true "-Dc_args=$H" "-Dc_link_args=$RO"
 ninja -C pgo cli/y264
 for clip in a.y4m b.y4m; do for t in 1 4; do for p in superfast veryfast; do
   LLVM_PROFILE_FILE=pgo/p-%p.profraw pgo/cli/y264 --input-y4m $clip \
@@ -142,17 +153,30 @@ meson configure pgo -Db_pgo=use
 ninja -C pgo install
 
 cd "$FFB/ffmpeg-yah264"
+make distclean
 PKG_CONFIG_PATH="$FFB/y264inst/lib/pkgconfig" ./configure --cc=clang \
-  --enable-gpl --enable-libyah264 --extra-cflags=-fno-pie \
-  --extra-ldflags="-no-pie -Wl,-rpath,$FFB/y264inst/lib"
+  --enable-gpl --enable-libyah264 --extra-cflags="-fPIE $H" \
+  --extra-ldflags="-pie $RO -Wl,-rpath,$FFB/y264inst/lib"
 make -j$(nproc)
 ```
 
 The video is byte-identical to a gcc build's at one thread.
 
-This build has none of those three protections, and ffmpeg's decoders parse
-whatever file they're given. If you decode files you don't trust, such as
-uploads, build with the protections on or run ffmpeg in a sandbox.
+Time for whole transcodes at `superfast` and `veryfast` with 1 and 4 vCPUs,
+against Ubuntu's gcc build:
+
+| machine | as above | without the protections |
+|---|---|---|
+| Xeon 8488C | 2% to 8% less | 5% to 9% less |
+| EPYC 9R14 | 1% to 3% less | 3% to 7% less |
+| Graviton4 | 7% to 9% less | 7% to 9% less |
+
+To build without them, drop `H` and `RO`, and use `-fno-pie` and `-no-pie`. Do
+that only if you trust every input file, or run ffmpeg in a sandbox.
+
+On arm64, don't force branch-target checks with `-Wl,-z,force-bti`. Ubuntu
+24.04's startup files aren't marked for them, and the program crashes when it
+starts.
 
 ## What we chose and why
 
