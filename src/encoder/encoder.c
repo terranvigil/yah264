@@ -7780,8 +7780,6 @@ static void la_chain_prop(yah264_encoder_t *e, double *prop)
         if (invq)
             mbtree_invqscale_k(e, en->push_idx, en->plane, e->pstride[0], wmb, hmb,
                                e->aq_strength, invq, NULL);
-        else
-            for (int i = 0; i < nmb; i++) invq[i] = 1.0;
         for (int my = 0; my < hmb; my++)
             for (int mx = 0; mx < wmb; mx++) {
                 int i = my * wmb + mx;
