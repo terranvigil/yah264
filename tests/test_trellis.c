@@ -43,6 +43,34 @@ static void gen_block(int n, int *qn, int *absc, long *unmf, int *w2) {
     }
 }
 
+/* low levels, zero runs and coefficients near their level: where paths compete */
+static void gen_sparse(int n, int *qn, int *absc, long *unmf, int *w2, int *psyp) {
+    int density = rr(1, 8);
+    for (int i = 0; i < n; i++) {
+        qn[i]   = rr(0, 7) < density ? (rr(0, 3) ? rr(1, 2) : rr(1, 18)) : 0;
+        unmf[i] = (long)rr(2000, 26000);
+        absc[i] = (int)((unmf[i] * qn[i] + 128) >> 8) + rr(0, (int)(unmf[i] >> 8));
+        w2[i]   = rr(1, 280);
+        psyp[i] = rr(-600, 600);
+    }
+}
+
+/* one step size, contexts that don't move and one state for all significance
+ * flags: many paths cost the same, so the order of the picks decides */
+static void gen_ties(y264_cabac_t *c, int n, int *qn, int *absc, long *unmf, int *w2, int *psyp) {
+    int density = rr(1, 8);
+    memset(c->ctx, rr(0, 127), Y264_CABAC_CTX);
+    for (int i = 227; i < 436; i++)
+        if (i < 276 || i >= 426) c->ctx[i] = (uint8_t)rr(126, 127);     /* levels */
+    for (int i = 0; i < n; i++) {
+        qn[i]   = rr(0, 7) < density ? rr(1, 3) : 0;
+        unmf[i] = 16 * 256;
+        absc[i] = 16 * qn[i] - (qn[i] ? 4 * rr(0, 2) : 0);
+        w2[i]   = 16;
+        psyp[i] = 16 * rr(-2, 2);
+    }
+}
+
 int main(void) {
     const char *pr = getenv("Y264_TRELLIS_PRINT");
 
@@ -81,9 +109,36 @@ int main(void) {
         for (int i = 0; i < 64; i++) fold(out[i]);
     }
 
+    /* sparse blocks, then blocks of ties, half of each with the psy reward */
+    int psyp[64];
+    static y264_cabac_t even;
+    y264_cabac_rebind(&even);
+    for (int trial = 0; trial < 40000; trial++) {
+        const y264_cabac_t *c = trial < 20000 ? &pool[xr() & 7] : &even;
+        int n = trial & 1 ? 64 : rr(15, 16);
+        long lambda;
+        int psy = xr() & 1;
+        if (c == &even) {
+            lambda = rr(0, 6);
+            psy *= 4 * rr(1, 16);
+            gen_ties(&even, n, qn, absc, unmf, w2, psyp);
+        } else {
+            lambda = 1L << rr(0, 14);
+            psy *= 4 * rr(1, 5000);
+            gen_sparse(n, qn, absc, unmf, w2, psyp);
+        }
+        psy >>= Y264_BIT_DEPTH - 8;             /* the kernels scale it back up */
+        if (n == 64)
+            y264_cabac_trellis_8x8(c, lambda, qn, absc, unmf, w2, psy, psy ? psyp : NULL, 1, out, -2);
+        else
+            y264_cabac_trellis_4x4(c, n == 16 ? 2 : 1, 0, 1, lambda, n, qn, absc, unmf, w2,
+                                   psy, psy ? psyp : NULL, n == 16, out);
+        for (int i = 0; i < n; i++) fold(out[i]);
+    }
+
     if (pr) { printf("trellis golden hash = 0x%016llx\n", (unsigned long long)H); return 0; }
 
-    const uint64_t GOLDEN = 0x2a0048d746364c0bull;   /* captured 2026-07-24, pre-rewrite */
+    const uint64_t GOLDEN = 0xdd1ef91530405cb9ull;
     if (H != GOLDEN) {
         fprintf(stderr, "test_trellis: FAIL hash 0x%016llx != golden 0x%016llx\n",
                 (unsigned long long)H, (unsigned long long)GOLDEN);
