@@ -1561,12 +1561,12 @@ long y264_cabac_residual_8x8_bits(const y264_cabac_t *c, const dctcoef *l)
  * (inferred 1), the shared 8x8 significance/last maps (SIG8/LAST8), and level
  * contexts at ctxIdx 426. Distortion is transform-domain (y264_unquant8_mf /
  * y264_dct8_w2), so a level `a` costs (abscoef-((unmf*a+128)>>8))^2 * w2 in the
- * same score units as 25*lambda*bits. Writes final abs levels to absout[0..63]
- * and returns the last scan position with a nonzero qn (-1 if none). */
-int y264_cabac_trellis_8x8(const y264_cabac_t *c, long lambda, const int *qn,
+ * same score units as 25*lambda*bits. `nz` is the scan-order mask of qn's
+ * nonzero entries. Writes final abs levels to absout[0..63]. */
+void y264_cabac_trellis_8x8(const y264_cabac_t *c, long lambda, const int *qn,
                             const int *abscoef, const long *unmf, const int *w2,
                             int psy256, const int *psyp, int psy_lo, int *absout,
-                            int lastq)
+                            uint64_t nz)
 {
     NLED(trellis8, 1);
     ent_ensure();
@@ -1580,10 +1580,7 @@ int y264_cabac_trellis_8x8(const y264_cabac_t *c, long lambda, const int *qn,
  * position (63) codes neither flag, so its slot is never read live */
     /* Only positions up to the last nonzero seed level are ever read: the
  * lattice skips everything above it (see trellis_core). */
-    if (lastq < -1) {                    /* not handed in: find it */
-        lastq = n - 1;
-        while (lastq >= 0 && qn[lastq] == 0) lastq--;
-    }
+    int lastq = nz ? 63 - __builtin_clzll(nz) : -1;
     uint8_t sst[64], ltt[64];
     int ng = lastq < 63 ? lastq + 1 : 63;
     for (int i = 0; i < ng; i++) {
@@ -1600,7 +1597,6 @@ int y264_cabac_trellis_8x8(const y264_cabac_t *c, long lambda, const int *qn,
     memset(absout, 0, (size_t)n * sizeof(int));
     for (; idx; idx = tree[idx].nxt)
         absout[tree[idx].pos] = tree[idx].lev;
-    return lastq;
 }
 
 /* --- residual emit writers ---

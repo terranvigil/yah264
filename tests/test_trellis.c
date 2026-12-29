@@ -30,6 +30,12 @@ static void fold(int v) {
     for (int b = 0; b < 4; b++) { H ^= (u >> (8 * b)) & 0xff; H *= 1099511628211ull; }
 }
 
+static uint64_t nzmask(const int *qn) {
+    uint64_t m = 0;
+    for (int i = 0; i < 64; i++) m |= (uint64_t)(qn[i] != 0) << i;
+    return m;
+}
+
 /* Fill one block of trellis inputs with realistic-range random values. Ranges
  * are chosen to exercise both the drop (a==0) and keep (a>0) transitions and a
  * spread of level magnitudes; exact values are irrelevant to a regression gate,
@@ -105,7 +111,7 @@ int main(void) {
         long lambda = rr(1, 2000);
         gen_block(64, qn, absc, unmf, w2);
         memset(out, 0x5a, sizeof(out));
-        y264_cabac_trellis_8x8(c, lambda, qn, absc, unmf, w2, 0, NULL, 0, out, -2);
+        y264_cabac_trellis_8x8(c, lambda, qn, absc, unmf, w2, 0, NULL, 0, out, nzmask(qn));
         for (int i = 0; i < 64; i++) fold(out[i]);
     }
 
@@ -129,7 +135,7 @@ int main(void) {
         }
         psy >>= Y264_BIT_DEPTH - 8;             /* the kernels scale it back up */
         if (n == 64)
-            y264_cabac_trellis_8x8(c, lambda, qn, absc, unmf, w2, psy, psy ? psyp : NULL, 1, out, -2);
+            y264_cabac_trellis_8x8(c, lambda, qn, absc, unmf, w2, psy, psy ? psyp : NULL, 1, out, nzmask(qn));
         else
             y264_cabac_trellis_4x4(c, n == 16 ? 2 : 1, 0, 1, lambda, n, qn, absc, unmf, w2,
                                    psy, psy ? psyp : NULL, n == 16, out);

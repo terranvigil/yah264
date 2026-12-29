@@ -1961,10 +1961,7 @@ static void rdoq_4x4_ctx(const y264_cabac_t *cb, const pixel *src, int ss,
         y264_cabac_trellis_4x4(cb, cat, nza, nzb, lambda, n, qn_p, absc_p, unmf_p, w2_p,
                                psyv ? psy : 0, psyp_p, psy_lo, out);
         if (ac) lev[0] = 0;
-        /* a level the lattice keeps sits where the seed was nonzero; every
-         * other position already holds the seed's zero */
         for (int i = 0; i < n; i++) {
-            if (!qn_p[i]) continue;
             int r = ZIGZAG[i + base];
             int neg = -(coef[r] < 0);
             lev[r] = (dctcoef)((out[i] ^ neg) - neg);
@@ -2113,7 +2110,7 @@ static void rdoq_8x8(const y264_cabac_t *cb, const pixel *src, int ss,
     else          y264_quant_8x8(coef, lev, qp, intra, w);
     /* All-zero early-out (see rdoq_4x4_ctx): stays all-zero, skip the initial
  * block_J idct + entropy estimate. Bit-identical output. The seed's
- * scan-order mask answers it and hands the trellis its last position. */
+ * scan-order mask answers it and hands the trellis its positions. */
     uint64_t smsk;
     int sbig;
     scan_mask_8x8(lev, &smsk, &sbig);
@@ -2121,7 +2118,6 @@ static void rdoq_8x8(const y264_cabac_t *cb, const pixel *src, int ss,
         if (omsk) { *omsk = 0; *obig = 0; }
         return;
     }
-    int seed_last = 63 - __builtin_clzll(smsk);
 
     int psyv = psy > 0 && (psy_raw >> 16);
     if (cb && (!psy || psyv) && viterbi_rdoq(subme)) {
@@ -2155,11 +2151,10 @@ static void rdoq_8x8(const y264_cabac_t *cb, const pixel *src, int ss,
             unmf[i] = y264_unquant8_mf(r, qp, w);
             w2[i] = y264_dct8_w2(r);
         }
-        int lastq = y264_cabac_trellis_8x8(cb, lambda, qn, absc, unmf_p, w2_p,
-                                           psyv ? psy >> 2 : 0, psyp_p, 1, out, seed_last);
+        y264_cabac_trellis_8x8(cb, lambda, qn, absc, unmf_p, w2_p,
+                               psyv ? psy >> 2 : 0, psyp_p, 1, out, smsk);
         uint64_t msk = 0;
         int big = 0;
-        (void)lastq;
         /* a kept level sits where the seed was nonzero (the lattice never
          * raises a zero seed), so only the seed mask's positions are written;
          * every other position already holds the seed's zero */
