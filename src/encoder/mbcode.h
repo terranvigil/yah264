@@ -159,6 +159,7 @@ typedef struct {
     int wp_luma[16];            /* P slice: explicit luma weight active, per ref */
     int wp_w[16], wp_o[16];     /* per-ref luma weight and offset */
     int wp_denom;               /* shared luma log2 weight denom */
+    int wp_strobe;              /* P slice: a weight lost to an older reference of the picture's brightness */
     float wp_shift;             /* picture mean minus ref 0's, in samples (0: not measured) */
     /* --weightp 2: the duplicate list-0 slot and the slot it duplicates, or -1
  * and -1 where this slice carries none. The two name the SAME picture, so
@@ -336,7 +337,7 @@ typedef struct {
     int8_t *mbtree_off;         /* per-MB luma QP offset from mb-tree (NULL = none) */
     /* Per-MB lookahead (lowres, vs this frame's ref0/anchor) MV, quarter-pel, as
  * an integer-search seed. NULL when no lookahead ran. Indexed mby*wmb+mbx.
- * P-frame ref0 only: the current-frame motion seeded from the lowres MVs. */
+ * P frames: ref0, and in a strobe the older references, scaled by distance. */
     int16_t *lr_seed_mvx, *lr_seed_mvy;
     int32_t *lr_seed_cost;      /* per-MB lowres inter SATD, the ME-gate oracle cost */
     /* B frames: lowres pair-MV seeds (fullres qpel, POC-scaled to this B's

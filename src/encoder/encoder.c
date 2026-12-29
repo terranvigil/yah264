@@ -1483,8 +1483,10 @@ static void plane_stat_sub(const pixel *p, int W, int H, int stride, int blk, st
     st->have = 1;
 }
 
-/* 0 when no shift is worth a weight; a slope past about 130/64 isn't sent,
- * which measured better on steep fades than dropping the slice to denom 5 */
+/* 0 when no shift is worth a weight, WP_SHORT when the slope is past the
+ * steepest weight and goes out as that */
+#define WP_W_MAX 127
+#define WP_SHORT 2
 static int wp_fine_pair(const yah264_encoder_t *e, uint64_t sumsrc, uint64_t sumref, int64_t N,
                         struct wp_stat *ss, const pixel *src, const pixel *ref, double vref,
                         int W, int H, int stride, int denom, int *w, int *o)
@@ -1515,11 +1517,14 @@ static int wp_fine_pair(const yah264_encoder_t *e, uint64_t sumsrc, uint64_t sum
             r = ms / mr;
         cv = r > 0.0 ? var / (r * r) : var;
     }
+    int lifts = ms - r * mr > 2.0 * u;      /* black would rise with the light */
     if (r < 0.0) r = 0.0; else if (r > 4.0) r = 4.0;   /* a near-black reference */
     int w0 = (int)lround(r * scale), bw = 1 << denom, bo = 0;
+    int over = w0 > WP_W_MAX + 3;
+    if (over) w0 = WP_W_MAX;
     double best = -1.0;
     for (int ww = w0 - 3; ww <= w0 + 3; ww++) {
-        if (ww < 1 || ww > 127) continue;
+        if (ww < 1 || ww > WP_W_MAX) continue;
         double oe = ((double)sumsrc - (double)sumref * ww / scale) / (double)N;
         long o8 = lround(oe / u);
         if (o8 < -128) o8 = -128; else if (o8 > 127) o8 = 127;
@@ -1529,8 +1534,9 @@ static int wp_fine_pair(const yah264_encoder_t *e, uint64_t sumsrc, uint64_t sum
     }
     if (best < 0.0 || (bw == (1 << denom) && bo == 0))
         return 0;
+    if (over && lifts) return 0;            /* new picture, not brighter light */
     *w = bw; *o = bo;
-    return 1;
+    return over ? WP_SHORT : 1;
 }
 
 /* `sumsrc` is the coded picture's plane_sum, taken once for every reference. */
@@ -2437,9 +2443,11 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     int wp_h = e->fld_pic ? e->height / 2 : e->height;
     int wp_stride = e->pstride[0] * (e->fld_pic ? 2 : 1);
     double wp_shift0 = 0.0;
+    int wp_strobe = 0;
     if (h.wp_on) {
         uint64_t wp_sumsrc = plane_sum(wp_src, e->width, wp_h, wp_stride);
         struct wp_stat wp_ss = { 0.0, 0.0, 0 };
+        double away[16], near = 1e9;    /* brightness distance to each reference */
         for (int i = 0; i < active_ref; i++) {
             /* Clamped ref: estimate against that anchor's SOURCE DC (cached at
  * its arrival) -- its recon is not fully readable yet. The srcsum
@@ -2458,7 +2466,22 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
             if (i == 0) wp_shift0 = shift;
             if (wp_luma[i] && e->cur_wp_vote < WP_GATE_PCT)
                 wp_luma[i] = 0;
+            away[i] = fabs(shift);
+            if (away[i] < near) near = away[i];
         }
+        /* a weight that stops short loses to a reference near the picture's own
+         * brightness, as in a strobe, and to a full weight on ref 0, as in a fade */
+        int near0 = near == away[0], full0 = near0 && wp_luma[0] == 1;
+        for (int i = 0; i < active_ref; i++)
+            if (wp_luma[i] == WP_SHORT) {
+                wp_luma[i] = !full0 && near >= 0.25 * away[i];
+                wp_strobe |= !wp_luma[i] && !near0;
+            }
+        /* a strobe has a match: older references far from it lose their weight, and ref 0 does
+         * just under the limit, as a coded slope reads low; a shift under two codes is new picture */
+        for (int i = 0; wp_strobe && i < active_ref; i++)
+            if ((near < 0.25 * away[i] && (i || wp_w[i] > WP_W_MAX - 9)) || away[i] < 2 << (Y264_BIT_DEPTH - 8))
+                wp_luma[i] = 0;
     }
     h.wp_denom = wp_denom;
     /* --weightp 2: score each readable reference's weight against the picture
@@ -2914,6 +2937,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     }
     f.wp_denom = wp_denom;
     f.wp_shift = (float)wp_shift0;
+    f.wp_strobe = wp_strobe;
     f.wp_dup = wp_dup;
     f.wp_dup_of = wp_dup_of;
     for (int i = 0; i < 4; i++) f.wp_bar_px[i] = wp_bars[i];
@@ -3050,7 +3074,7 @@ static void build_slice_prep(yah264_encoder_t *e, int type, int is_idr, int is_r
     if (e->hrd_flat)
         f.aq_off = NULL, f.mbtree_off = NULL;
     f.force_skip = e->hrd_skip;
-    /* P-frame lowres ME seed (ref0), for the hex search: the medium tier and
+    /* P-frame lowres ME seed, for the hex search: the medium tier and
  * any tier run with --me hex. Hex has no wide grid, so without this field it
  * can't follow a fast pan; that holds at any subme. At subme <= 8 the P
  * sub-partition gate also reads this field's costs, whatever the search, so
@@ -11577,7 +11601,8 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
     if (tex && llabs((int64_t)sc - (int64_t)sr) < 2 * N) return -1;
     const int D = 5, scale = 1 << D;
     int w = tex && vr > 4.0 ? (int)lround(scale * sqrt(vs / vr)) : (int)((sc * scale + sr / 2) / sr);
-    if (w > 65) return -1;                  /* steeper than wp_fine_pair sends */
+    if (w > 65 && field == LR_LEG_PREV) return -1;  /* a B run codes a steeper dip smaller */
+    if (w > WP_W_MAX / 2) w = WP_W_MAX / 2;         /* the steepest a slice sends */
     if (w < 1) w = 1;
     int64_t num = (int64_t)sc * scale - (int64_t)sr * w;
     int o = (int)((num + (num >= 0 ? N * scale / 2 : -(N * scale / 2))) / (N * scale));
@@ -16982,7 +17007,7 @@ static int stair_lag_field(const yah264_encoder_t *e, const struct la_entry *en)
  * and set the lag its mini-GOP launches with.
  * The leg holds the anchor-vs-previous-anchor lowres motion (lowres quarter-pel);
  * scale x2 (half-res -> full-res). Only meaningful for an
- * anchor entry; the P search reads it (ref0 only). Cleared for non-anchors so a
+ * anchor entry; the P search reads it. Cleared for non-anchors so a
  * stale MV never leaks. Single-threaded / same-call use (see lr_seed_valid). */
 static void stash_lr_seed(yah264_encoder_t *e, const struct la_entry *en)
 {
