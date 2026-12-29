@@ -1136,6 +1136,13 @@ static double rcp_vbv_scale_eff(const yah264_encoder_t *e, int type)
     return vs;
 }
 
+/* 1 when a picture is many times as complex as what the type's scale was
+ * measured on */
+static int rcp_vbv_jump(const yah264_encoder_t *e, int type, double C)
+{
+    return e->bm_rvbv.have[type] && C > VBV_CJUMP * e->bm_rvbv.cplx[type];
+}
+
 /* After a step of more than 3x. The retarget moves the operating point by
  * 6 log2(1/r), the move that is right when a frame's bits go as 1/qscale. On
  * real content they fall faster with the QP: foreman and bbb spend a tenth of
@@ -1493,6 +1500,7 @@ static void rcp_account(yah264_encoder_t *e, const struct rcp_pend *p)
  * the QP its predecessor had just coded 747 kbit at. Weighted, the empty
  * frames carry almost no weight and the first real frame takes the scale. */
         double qs_bits = p->bits * qscale, cx = p->vcplx > 0 ? p->vcplx : 1.0;
+        int jump = rcp_vbv_jump(e, p->type, p->vcplx);
         {
             struct rc_bmodel *m = &e->bm_rvbv, *sh = &e->bm_rvbvs;
             int t = p->type, w = m->have[t], ws = sh->have[0];
@@ -1508,9 +1516,10 @@ static void rcp_account(yah264_encoder_t *e, const struct rcp_pend *p)
             sh->have[0] = 1;
         }
         /* Shock: decaying max of the accounted overshoot ratio. Capped (one
- * pathological ratio must not sterilise the encoder for long). */
+ * pathological ratio must not sterilise the encoder for long). Past a jump the
+ * ratio says how far off the old scale was, and the scale has moved. */
         if (p->vpred > 0) {
-            double r = p->bits / p->vpred;
+            double r = jump ? 1.0 : p->bits / p->vpred;
             if (r > 16.0) r = 16.0;
             double sh = 0.7 * e->rcp_vbv_shock;
             e->rcp_vbv_shock = r > sh ? r : sh;
@@ -1995,6 +2004,9 @@ static double vbv_burst_plan_qp(const yah264_encoder_t *e, double C, int type, i
  * below that the ordinary rule applies again. */
     if (type == 0 && fill > 0.5 * T && end_need > 0.5 * T)
         end_need = 0.5 * T;
+    /* a cut coded as a P has no B frames whose arrival pays for it */
+    if (type == 1 && rcp_vbv_jump(e, type, C))
+        end_need = 0.5 * fmin(T, fill);
     int aoff = frame_qp(e, type, is_ref) - e->qp;   /* I takes its offset */
     for (int base = e->qp; base <= 51; base++) {
         double f = fill;
@@ -2208,7 +2220,8 @@ static void rcp_vbv_clip(yah264_encoder_t *e, double C, int type, int is_ref)
     int coded = frame_qp(e, type, is_ref);
     double qscale = pow(2.0, (coded - 12) / 6.0);
     double pred = vs * C / qscale;
-    if (e->rcp_vbv_shock > 1.0)
+    /* a still picture's overshoot says nothing about one many times as complex */
+    if (e->rcp_vbv_shock > 1.0 && !rcp_vbv_jump(e, type, C))
         pred *= e->rcp_vbv_shock;   /* recent overshoot: distrust the model */
     /* The budgets on the VIRTUAL fill -- the buffer after the in-flight frames
  * are charged. An
@@ -2242,8 +2255,13 @@ static void rcp_vbv_clip(yah264_encoder_t *e, double C, int type, int is_ref)
             double r2 = fill + e->vbv.rate - (e->vbv_seg_h + rem * e->vbv_exit_k * e->vbv.rate);
             if (r2 > room) room = r2;
         }
-        if (room > 0 && pred < room)
+        if (room > 0 && pred < room) {
             newqp = e->qp + 6.0 * log2(pred / room);
+            /* down only as far as the type's own scale tells */
+            const struct rc_bmodel *m = &e->bm_rvbv;
+            double lo = m->have[type] ? m->qp[type] - VBV_QPD : e->qp;
+            newqp = fmax(newqp, fmin(lo, e->qp));
+        }
         /* ...and at most --qpstep under its plan: a B frame pass 1 coded at
          * almost no bits predicts as nothing, and one dove 8 QP at once */
         if (tp_cbr(e) && newqp < e->qp - e->qp_step)
@@ -2587,7 +2605,7 @@ static double rf2_open_cme(const yah264_encoder_t *e, int *nusable)
     int nwin = rf2_window(e);
     for (int i = 0; i < e->la_n && i < nwin && n < (int)(sizeof v / sizeof v[0]); i++) {
         const struct la_entry *en = &e->la[(e->la_head + i) % e->la_cap];
-        if (en->sum_cost[LR_LEG_PREV] > 0) v[n++] = (double)en->sum_cost[LR_LEG_PREV];
+        if (en->prev_cost > 0) v[n++] = (double)en->prev_cost;
     }
     *nusable = n;
     if (n < 2) return -1.0;
@@ -2605,8 +2623,8 @@ static double rf2_open_iratio(const yah264_encoder_t *e)
     int nwin = rf2_window(e);
     for (int i = 0; i < e->la_n && i < nwin && n < 32; i++) {
         const struct la_entry *en = &e->la[(e->la_head + i) % e->la_cap];
-        if (en->sum_cost[LR_LEG_PREV] > 0 && en->sum_icost > 0)
-            v[n++] = (double)en->sum_cost[LR_LEG_PREV] / (double)en->sum_icost;
+        if (en->prev_cost > 0 && en->sum_icost > 0)
+            v[n++] = (double)en->prev_cost / (double)en->sum_icost;
     }
     if (n < 2) return 0.0;
     for (int i = 1; i < n; i++) { double t = v[i]; int j = i; while (j > 0 && v[j-1] > t) { v[j] = v[j-1]; j--; } v[j] = t; }

@@ -120,6 +120,9 @@ enum { LR_LEG_PREV = 0,     /* vs previous display frame (push time) */
        LR_LEG_NEXT = 1,     /* vs next frame / future anchor (R1; unused R0) */
        LR_LEG_ANCHOR = 2,   /* vs previous typed anchor (anchor entries) */
        LR_NLEGS = 3 };
+/* a vector's cell in lr_pan_vote; the last one takes those out of range */
+enum { LR_PAN_R = 64, LR_PAN_W = 2 * LR_PAN_R, LR_PAN_CELLS = LR_PAN_W * LR_PAN_W,
+       LR_PAN_VOTES = LR_PAN_CELLS + 1 };
 
 /* Every slice header syntax element of one picture, resolved once. Only
  * first_mb_in_slice differs between the slices of a picture: the slice type,
@@ -490,8 +493,9 @@ struct yah264_encoder {
  * reachable once lookups stop being "the newest".
  *
  * Reference B's are cached here too (same substitution, same POC key), so a
- * burst can contribute an anchor and up to three reference B's, those of a run
- * past 3 with their variance (0: not kept). */
+ * burst can contribute an anchor and up to three reference B's. The variance
+ * tells a flash (a shift) from a fade (a slope); 0 for a reference B of a run
+ * up to 3, not kept. */
     struct { int poc; uint64_t sum; double var; int valid; } anchor_srcsum[2 * Y264_STAIR_K];
     int      anchor_srcsum_w;   /* next ring slot to write */
     int      cur_b_depth;       /* temporal depth of the B being coded (0 = anchor) */
@@ -666,6 +670,7 @@ struct yah264_encoder {
         int      det_cut;       /* ...and it is the content's cut, not a forced key */
         int      is_idr;        /* a key, open or IDR */
         int      is_anchor;
+        int      flash;         /* it matches the frame before it but for brightness */
         int      typed;         /* is_anchor finalized (lags one push: b-adapt
  * needs the next frame's backward cost) */
         int      poc;           /* display position since the last IDR, x2 */
@@ -685,9 +690,12 @@ struct yah264_encoder {
  * entries) / vs prev anchor as the B's list-0
  * lowres pair (B entries, bleg_have); NEXT = the
  * B's list-1 lowres pair vs its future anchor. */
+        int      pan[2];        /* the picture's motion since the previous frame, lowres pel */
+        long     prev_cost;     /* sum_cost[LR_LEG_PREV] before the pan vote, which the opening fits read */
         int      bleg_have;     /* B entry: ANCHOR/NEXT pair legs filled */
         int      bleg_poc0, bleg_poc1;  /* the pair-leg anchor POCs */
-        int      wp_vote;       /* percent of lowres SATD a frame-DC weight saves against the previous anchor, -1 unmeasured */
+        uint64_t lr_sum, lr_sum2;   /* the sums of lowres and its squares, set for wp_vote */
+        int      wp_vote;       /* percent of lowres SATD the contrast-ratio weight saves against the previous anchor, -1 unmeasured */
         int      aleg_have, aleg_poc0;  /* anchor entry: leg[LR_LEG_ANCHOR] is its field
                                          * vs the previous anchor (POC aleg_poc0), which
                                          * Phase A can reuse instead of re-searching */
@@ -719,7 +727,9 @@ struct yah264_encoder {
     long     la_push_seq;       /* pushes so far (assigns la_entry.push_idx) */
     int      la_since_idr;      /* finalize-side replica of since_idr */
     int      la_poc;            /* POC of the next frame to finalize, unless an IDR */
-    pixel   *la_lr_prev;        /* lowres of the previously pushed frame */
+    const pixel *la_lr_prev;    /* lowres of the previously pushed frame */
+    pixel   *la_prev_buf, *la_anchor_buf; /* copies of it and la_anchor_lr where the ring is short, else NULL */
+    int64_t *la_votes;          /* lr_pan_vote's */
     uint32_t *la_var;           /* var16x16's two sums per macroblock of the frame just pushed */
     /* the fade test's state, and its answer per push index for the dark-cut
  * gates; a slot holding another push reads as not fading */
@@ -738,9 +748,10 @@ struct yah264_encoder {
     double   sc_rhist[3];       /* the jump test's: the last finalized frames' prev/intra ratios, newest first */
     long     sc_prev_ic;        /* the floor test's: the last finalized frame's intra sum, -1 = none */
     int      sc_rn;
-    pixel   *la_anchor_lr;      /* lowres of the previously typed anchor */
+    const pixel *la_anchor_lr;  /* lowres of the previously typed anchor */
     pixel   *la_anchor_hp[3];   /* its source half-pel planes */
     int      la_anchor_have;
+    uint64_t la_anchor_sum, la_anchor_sum2; /* the sums of its lowres and its squares */
     /* Previous anchor pair's ANCHOR-leg MV field (lowres quarter-pel): the
  * colocated temporal seed for the next pair's lowres ME (motion
  * propagation -- tracks accelerating/zoom motion a from-zero search
@@ -835,7 +846,7 @@ struct yah264_encoder {
     _Atomic int oom;                        /* a frame lost its records: every encode call fails */
     int failed;                             /* an encode call failed: every later one does */
     int short_mem;                          /* an allocation failed: the reason, if a call then fails */
-    int      force_fail;                    /* a forced type the lookahead could not place:
+    _Atomic int force_fail;                 /* a forced type the lookahead could not place:
  * frame number + 1, checked by the next encode call */
     double   crf_max;                       /* param.crf_max, 0 = unset (resolved at open) */
     int      crf_pre_qp;                    /* base QP the rate factor chose, before the VBV raised it */

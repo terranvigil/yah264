@@ -14,10 +14,21 @@ On synthetic clips, no corpus and no ffmpeg needed:
   as without;
 - up or down, it costs about the same on 8 threads as on 1, also in a narrow strip
   and just before a key frame;
+- a faint picture that changes every second frame keeps its B frames;
+- 7 B frames cost about what 3 do on text scrolling up, down or back and forth;
+- with one reference --direct auto finds the better mode at a coarse QP;
+- a starved B frame of faint scrolling text takes no skip with a wrong vector;
+- the last B run of a stream costs about what the one before it does;
+- beside a still page B frames cost less than none, across cuts weights cost
+  nothing, and on a pan's flashes, darker or clipped, they save a fifth;
 - with open GOPs it costs less than with closed ones;
 - at --threads 1 every run writes the same file, with --gop-threads too;
 - one-pass ABR on an expensive noise opening before cheap content comes off
   the opening QP during the noise, and spends its rate after it;
+- one-pass CBR gives a still, faintly noisy opening no large share of its
+  buffer, capped VBR codes the cut behind it at a sane QP, also with the buffer
+  low, ABR no finer than it opened, and the P after the cut isn't starved;
+- ABR on 8 threads doesn't starve the picture after a black stretch;
 - ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
   superfast the rate-factor ledger;
 - --rd-surv-rank moves subme 7 and not subme 6;
@@ -25,7 +36,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - a P's --nal-hrd QP floor lasts to the next P at superfast, or each P is
   coded again and again;
 - veryfast runs no RDOQ until --trellis 1, and says so to --psy-trellis;
-- without RDOQ text at the top QPs takes at most a fifth more bits, P intra is
+- without RDOQ text at the top QPs takes at most a quarter more bits, P intra is
   tried up to 9/8 of the inter SATD and no skip smears scrolling text, faint
   or not, or freezes faint texture;
 - without RDOQ no skip blurs a B frame of a swinging texture, with or without
@@ -204,7 +215,7 @@ def no_rdoq(enc, d, check, dev_knobs):
     write(src, text(90, 32, 80))
     for qp in "48", "51":
         plain, rdoq = (len(encode(enc, src, *vf, "--qp", qp, "--trellis", t)[0]) for t in "01")
-        check(plain < 1.2 * rdoq, f"faint scrolling text at --qp {qp}: {plain} bytes, {rdoq} with RDOQ")
+        check(plain < 1.25 * rdoq, f"faint scrolling text at --qp {qp}: {plain} bytes, {rdoq} with RDOQ")
 
     # one macroblock tiled: diagonal stripes that 8x8 intra predicts, over a
     # reference whose noise puts inter's SATD just above or below 8/9 of intra's
@@ -371,6 +382,9 @@ def subme1(enc, d, check, dev_knobs):
     r = subprocess.run([*WRAP, enc, "--input-y4m", src, *sf, *cut, "--scan-in", scan, "-o", os.devnull], capture_output=True)
     check(r.returncode != 0 and b"--scan-in" in r.stderr, "superfast refuses medium's scan")
     check(out(*sf, *cut, "--scan-out", scan) == out(*sf, *cut, "--scan-in", scan), "and takes its own")
+    # nor a field coded encode a progressive scan: fields vote no pan
+    r = subprocess.run([*WRAP, enc, "--input-y4m", src, *sf, *cut, "--tff", "--scan-in", scan, "-o", os.devnull], capture_output=True)
+    check(r.returncode != 0 and b"--scan-in" in r.stderr, "--tff refuses a progressive scan")
 
     # ringing round sharp glyphs: bytes times error, against the 4x4 transform alone
     for fg, bg in (20, 235), (210, 32):
@@ -522,7 +536,107 @@ def main():
                                            "--no-scenecut", "--threads", t, *o)[0]) for o in ((), ("--open-gop",)))
                 check(opened < shut, f"text moving {what} px a frame, {t} threads: {opened / shut:.2f}x the bytes with --open-gop")
 
-        src, stats = os.path.join(d, "noise.y4m"), os.path.join(d, "s.json")
+        page = text(200, 32, 48, step=14)
+        cuts = [(page, text(60, 220, 48, step=10))[k // 10 % 2][k] for k in range(48)]
+        for what, pics, most in (("text moving up 14 px a frame", page, 1.2),
+                                 ("text moving down 34 px a frame", text(200, 32, 48, step=34)[::-1], 1.2),
+                                 ("text moving back and forth", [page[min(k % 24, 24 - k % 24)] for k in range(48)], 1.2)):
+            write(src, pics)
+            b7, b3 = (len(encode(enc, src, "--crf", "26", "--bframes", b)[0]) for b in "73")
+            check(b7 < most * b3, f"{what}: {b7 / b3:.2f}x the bytes of 3 B frames with 7")
+        faint = text(138, 186, 48), pan([bytes(v - 53 for v in r) for r in blobs(5, W + 4 * 48, 48, 6)], 4, 48)
+        for what, pics in (("a cut every 10 frames", cuts),
+                           ("a cut every 6 frames, faint text or a dim blur", [faint[k // 6 % 2][k] for k in range(48)])):
+            write(src, pics)
+            for preset in "veryfast", "medium":
+                on, off = (len(encode(enc, src, "--crf", "26", "--preset", preset, *w)[0]) for w in ((), ("--weightp", "0")))
+                check(on < 1.01 * off, f"{what}, {preset}: {on / off:.3f}x the bytes with weights")
+
+        gauss = random.Random(4).gauss
+        write(src, [bytes(int(gauss(110 + 5 * (k % 2), 2)) for _ in range(W * H)) for k in range(24)])
+        on, off = (len(encode(enc, src, "--crf", "26", "--preset", "veryfast", *w)[0]) for w in ((), ("--weightp", "0")))
+        check(on < .5 * off, f"grain on a plain wall flickers: {on / off:.2f}x the bytes with weights")
+
+        rng = random.Random(4)
+        tiles = cells(cells([bytes(rng.choices(range(40, 200), k=(W + 48) // 4)) for _ in range(H // 4)]))
+        write(src, [f.translate(bytes(min(255, int(v * (1 + .25 * math.sin(k * .8)))) for v in range(256))) for k, f in enumerate(pan(tiles, 1, 48))])
+        on, off = (len(encode(enc, src, "--crf", "26", "--preset", "veryfast", *w)[0]) for w in ((), ("--weightp", "0")))
+        check(on < .45 * off, f"light pulses on a slow pan of small tiles: {on / off:.2f}x the bytes with weights")
+
+        for what, rows, gain, lift, lit in (("three frames in 12 of a pan are half as bright", blobs(4, W + 24 * 48, 16, 60), .5, 0, (3, 4, 5)),
+                                            ("one frame in 12 of a pan is brighter and clips", blobs(4, W + 24 * 48, 8, 90), 1.6, 40, (4,))):
+            write(src, [f.translate(bytes(min(255, int((v + lift) * (gain if k % 12 in lit else 1))) for v in range(256)))
+                        for k, f in enumerate(pan(rows, 24, 48))])
+            for preset in "veryfast", "medium":
+                on, off = (len(encode(enc, src, "--crf", "26", "--preset", preset, *w)[0]) for w in ((), ("--weightp", "0")))
+                check(on < 0.8 * off, f"{what}, {preset}: {on / off:.2f}x the bytes with weights")
+
+        shot, page = pan(blobs(4, W + 2 * 48, 16, 60), 2, 48), text(200, 150, 48, step=0)
+        for what, pics, preset in (("two shots in turns of 4 frames", [(shot, page)[k // 4 % 2][k] for k in range(48)], "medium"),
+                                   ("a black frame every 4", [bytes([16]) * (W * H) if k % 4 == 3 else f for k, f in enumerate(shot)], "veryfast")):
+            write(src, pics)
+            on, off = (len(encode(enc, src, "--crf", "26", "--preset", preset, "--b-adapt", a)[0]) for a in "10")
+            check(on < 1.1 * off, f"{what}, {preset}: {on / off:.2f}x the bytes of a fixed cadence")
+
+        page = text(200, 32, 48, step=10)
+        write(src, [b"".join(page[0][y:y + W // 2] + f[y + W // 2:y + W] for y in range(0, W * H, W)) for f in page])
+        b3, b0 = (len(encode(enc, src, "--crf", "26", "--bframes", b)[0]) for b in "30")
+        check(b3 < b0, f"text moving beside a still page: {b3 / b0:.2f}x the bytes with B frames")
+
+        write(src, pan(blobs(4, W + 8 * 48, 16, 60), 8, 48))
+        auto, *fixed = (len(encode(enc, src, "--preset", "veryfast", "--qp", "46", "--threads", "1", "--direct", m)[0])
+                        for m in ("auto", "spatial", "temporal"))
+        check(auto < 1.12 * min(fixed), f"a pan at QP 46: {auto / min(fixed):.2f}x the bytes of the better direct mode with auto")
+
+        write(src, text(200, 32, 48, step=34)[::-1])
+        stats = os.path.join(d, "s.json")
+        encode(enc, src, "--crf", "26", "--frame-stats", stats)
+        by = [r["bytes"] for r in sorted(map(json.loads, open(stats)), key=lambda r: r["frame"])]
+        check(sum(by[40:]) < 1.4 * sum(by[32:40]), f"text moving down 34 px a frame: {sum(by[40:]) / sum(by[32:40]):.2f}x the bytes in the last 8 frames")
+
+        faint, rec = text(60, 40, 24, step=12)[::-1], os.path.join(d, "r.yuv")
+        write(src, faint)
+        encode(enc, src, "--preset", "veryfast", "--bframes", "3", "--bitrate", "100", "--dump-recon", rec)
+        worst = min(map(psnr, faint, lumas(rec)))
+        check(worst > 36, f"faint text moving down 12 px a frame at 100 kbit/s: worst frame {worst:.1f} dB")
+
+        rng = random.Random(1)
+        mist = [bytes(100 + rng.randrange(2) for _ in range(W * H)) for _ in range(12)]
+        write(src, [mist[k // 2] for k in range(24)])
+        encode(enc, src, "--bitrate", "100", "--frame-stats", stats)
+        nb = sum(r["type"] == "B" for r in map(json.loads, open(stats)))
+        check(nb > 12, f"a faint picture that changes every second frame: {nb} of 24 frames are B")
+
+        rng = random.Random(1)
+        noise = [bytes(84 + rng.randrange(7) for _ in range(W * H)) for _ in range(9)]
+        for n in 2, 3:
+            write(src, noise[:n] + page)
+            encode(enc, src, "--bitrate", "400", "--vbv-maxrate", "400", "--vbv-bufsize", "400", "--frame-stats", stats)
+            most = max(r["bytes"] for r in map(json.loads, open(stats))) * 8 / 400e3
+            check(most < 0.4, f"{n} noisy frames before a cut, CBR: the largest frame takes {most:.0%} of the buffer")
+            encode(enc, src, "--bitrate", "100", "--vbv-maxrate", "100", "--vbv-bufsize", "100", "--frame-stats", stats)
+            q = next(r["qp"] for r in map(json.loads, open(stats)) if r["frame"] > n and r["type"] == "P")
+            check(q < 50, f"{n} noisy frames before a cut, CBR: the P after the cut is coded at QP {q}")
+            write(src, page[:1] * 30 + noise[:n] + page)
+            encode(enc, src, "--bitrate", "200", "--vbv-maxrate", "200", "--vbv-bufsize", "200", "--frame-stats", stats)
+            q = max(r["qp"] for r in map(json.loads, open(stats)) if 0 <= r["frame"] - 30 - n < 4)
+            check(q < 45, f"30 still and {n} noisy frames before a cut, CBR: the 4 frames from the cut are coded at up to QP {q}")
+            write(src, noise[:1] * n + page)
+            encode(enc, src, "--bitrate", "400", "--frame-stats", stats)
+            q = {r["frame"]: r["qp"] for r in map(json.loads, open(stats))}
+            check(q[n] > q[0], f"a noisy frame {n} times before a cut, ABR: the cut is coded at QP {q[n]}, the opening at {q[0]}")
+        for still, n, rate in (0, 2, 1600), (0, 3, 1600), (30, 9, 800):
+            write(src, page[:1] * still + noise[:n] + page)
+            encode(enc, src, "--bitrate", str(rate), "--vbv-maxrate", str(rate * 3 // 2), "--vbv-bufsize", str(rate * 3 // 2), "--frame-stats", stats)
+            q = next(r["qp"] for r in map(json.loads, open(stats)) if r["frame"] >= still + n and r["type"] != "B")
+            check(q < 39, f"{still} still and {n} noisy frames before a cut, capped VBR: the first P after the cut is coded at QP {q}")
+
+        write(src, page[:20] + [bytes([16]) * (W * H)] * 20 + page[20:36])
+        encode(enc, src, "--preset", "veryfast", "--bitrate", "200", "--threads", "8", "--frame-stats", stats)
+        q = next(r["qp"] for r in map(json.loads, open(stats)) if r["frame"] == 55)
+        check(q < 48, f"text, black and text again, ABR on 8 threads: the last frame is coded at QP {q}")
+
+        src = os.path.join(d, "noise.y4m")
         clip(src, 75, 200)
         rate = 1000
         for window in "1", "2":      # both too short for the lowres opening fit

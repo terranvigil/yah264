@@ -24,10 +24,21 @@ medium and faster, or with `--me hex`. `--rc-lookahead 0` runs no
 lookahead, so hex there starts without that field.
 
 A fast scroll moves farther between two P frames than the lookahead's own search
-reaches. So each block of its field also adds up the frame-to-frame vectors back
-to the last P or I frame, and searches again from the sum when that more than
-halves the cost. Only hex takes this step (the default below `--subme 8`, or
-`--me hex`). Field coding skips it.
+reaches. So each block also adds up the frame-to-frame vectors back to the last P
+or I frame, and searches again from the sum when that more than halves the cost.
+A B frame's two fields do the same, each toward its own anchor. Only hex takes
+this step (the default below `--subme 8`, or `--me hex`), and not in field
+coding.
+
+The sum needs good frame-to-frame vectors, and on a texture that repeats many
+blocks miss the motion. So the picture votes: each block adds what its vector
+saves over intra, and the vector with the largest total is the picture's motion.
+Blocks whose own vector saves less than half their intra cost, and whose cost it
+more than halves, take it. The rest vote once more, for a picture whose parts
+move apart. A flash or a cut keeps the motion of the frame before it. With
+another search than hex, the vote only keeps a scroll from reading as a cut. That
+search takes no lookahead vectors, so it loses a fast scroll over a long run of B
+frames, and B placement has to see the cost without the vote to keep runs short.
 
 Below `--subme 8`, hex iterates to convergence and a terminal 8-point square
 catches minima diagonally off a vertex. The hex-parity features are on exactly

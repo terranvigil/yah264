@@ -6,9 +6,9 @@
     python3 tests/force_check.py path/to/cli/y264
 
 Each case must code every frame with the forced types, or exit non-zero and
-name the frame it can't place.
+name the frame it can't place. A refusal on the last frame loses no other frame.
 """
-import json, os, subprocess, sys, tempfile
+import json, os, re, subprocess, sys, tempfile
 
 W, H, N = 64, 64, 40
 MODES = [[], ["--b-adapt", "0"], ["--rc-lookahead", "0"], ["--b-adapt", "0", "--open-gop"]]
@@ -36,8 +36,9 @@ def main():
             with open(qp, "w") as f:
                 f.writelines("%d %s -1\n" % kv for kv in forces.items())
             for mode, no in zip(MODES, refused):
+                last = no == N - 1 and not mode     # the threads hold frames then
                 r = subprocess.run([cli, "--input-y4m", src, "--crf", "26", "--bframes", "3", "--no-scenecut",
-                                    "--threads", "1", "--qpfile", qp, "--frame-stats", st, "--no-progress",
+                                    "--threads", "8" if last else "1", "--qpfile", qp, "--frame-stats", st, "--no-progress",
                                     *mode, "-o", os.path.join(d, "o.264")],
                                    capture_output=True, text=True, timeout=60)
                 if no is None:
@@ -46,6 +47,9 @@ def main():
                     ok = r.returncode == 0 and len(got) == N and all(got[k] == t for k, t in forces.items())
                 else:
                     ok = r.returncode > 0 and "frame %d cannot be coded as a B frame" % no in r.stderr
+                    if last:
+                        with open(os.path.join(d, "o.264"), "rb") as f:
+                            ok &= len(re.findall(rb"\x00\x00\x01[\x01\x21\x41\x61\x65]", f.read())) == N
                 bad += not ok
                 print("%s %-22s %s%s" % ("ok  " if ok else "FAIL", name, " ".join(mode) or "defaults",
                                          "" if ok else "\n  exit %d %s" % (r.returncode, r.stderr[-300:])))

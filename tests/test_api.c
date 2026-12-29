@@ -859,6 +859,28 @@ int main(void)
         run_close(&r); free(r.buf);
     }
 
+    /* 13a. a refused forced type leaves a pass-1 plan that pass 2 won't take */
+    {
+        yah264_param_t c = p;
+        c.threads = 1; c.bframes = 3; c.keyint = 20;
+        c.rc.method = YAH264_RC_2PASS; c.rc.pass = 1; c.rc.bitrate = 300;
+        c.rc.stats = "test_api.refused.stats";
+        yah264_frame_force_t f = { 20, YAH264_FORCE_B, -1 };
+        struct run r;
+        CHECK(run_open(&r, &c) == 0 && yah264_encoder_set_frame_forces(r.e, &f, 1) == 0);
+        int cnt = 1, rc = 0;
+        for (int i = 0; i < 60 && run_frame(&r, &c) == 0; i++) {}
+        yah264_nal_t *nal;
+        while (cnt > 0 && (rc = yah264_encoder_encode(r.e, &nal, &cnt, NULL)) >= 0) {}
+        CHECK(rc < 0);
+        run_close(&r); free(r.buf);
+        c.rc.pass = 2;
+        yah264_encoder_t *e2 = yah264_encoder_open(&c);
+        CHECK(e2 == NULL);
+        if (e2) yah264_encoder_close(e2);
+        remove(c.rc.stats);
+    }
+
     /* 14. a call that returns a run of large pictures, or several runs of
      * pictures with a delimiter and an SEI each */
     for (int k = 0; k < 4; k++) {

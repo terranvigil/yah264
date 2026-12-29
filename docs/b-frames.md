@@ -20,9 +20,9 @@ SATD-folding rows are on VMAF-NEG (earlier metric).
 
 With `--b-adapt 1` the lookahead decides frame by frame. A candidate stays a B
 while the sum of its 8x8 lowres blocks' cheapest costs (inter from either
-neighbor, or intra) is under 0.77 of its total intra cost. `--bframes`, the
-key-frame interval and scene cuts are hard limits. `--b-adapt 0` codes a
-fixed cadence.
+neighbor, or intra) is under 0.77 of its total intra cost. A flash ends the run,
+except in field coding or at `--weightp 0`. `--bframes`, the key-frame interval
+and scene cuts are hard limits. `--b-adapt 0` codes a fixed cadence.
 
 With `--bframes 2` or more, `--b-pyramid normal` makes the middle B a
 reference that the leaves on either side read.
@@ -43,7 +43,9 @@ At `--subme 8` and below, a B macroblock goes through these steps:
    exact SSD screen (`Y264_BSKIP_SCREEN`) settles most answers without
    transforms. At `--trellis 0` and `--subme 6` or below, B uses [the same
    probe as P](motion-and-modes.md#p-macroblock-decision), and the screen covers
-   both.
+   both. Those settings don't skip early from QP 38 when direct blends a zero
+   vector with a moving one and the lookahead saw the zero one's list move more
+   than 4 pixels too.
 3. **Searches.** List 0 searches all active references, counting reference
    bits. List 1 searches one. Bi reuses the list-0 winner's. Seeds are the
    spatial neighbors' vectors, the lowres pair vectors and, when derived, the
@@ -86,7 +88,10 @@ in eight, the encoder derives both modes and counts how many macroblocks each
 would make skippable under the B skip probe in use. The counts fold into a running
 score in coding order, decaying by 9/10 whenever the total passes the sampled
 count. Each new B slice takes the higher score, deterministically at any thread
-count.
+count. A slice whose list 0 lacks the co-located picture's first reference is
+spatial and doesn't vote, as temporal derives almost nothing there. With 7 B
+frames and `--ref 3` that's the last B frame of each run. With `--ref 1` (the
+veryfast default) runs of 3 have such a slice too.
 
 The staircase (`Y264_STAIR_TDIR=1`) stays on with auto and drops direct
 where the derived list-1 vector exceeds the list-1 searches' row bound.
@@ -139,7 +144,7 @@ orientations and run RD on all combinations.
 | `--direct auto` as the default | median 0.0% against spatial on 14 clips, with station2 -32%, stockholm -12%, in_to_tree -6%, sita -1.8%, bus -1.7% and shields -1.5%. The worst clip is sunflower at +3.3%, all of it on the two lowest rungs |
 | Per-slice vote over a fixed mode | fixed temporal ranges from -14.3% to +12.1% against x264 medium depending on the clip, as the table below shows. The vote follows spatial on sunflower and pedestrian, and station2 still gains (-11.5% against spatial's -3.1%) |
 | Per-macroblock temporal legality | the clause applies to each derivation. Enforcing it per frame wasted the mode on almost every frame |
-| No slice-level guard under auto | adding it lost on every clip it touched, station2 worst |
+| Auto without `--direct temporal`'s slice-level guard | adding it lost on every clip it touched, station2 worst |
 | B_8x8 on, behind QGATE=10 | better on 8 of 13 clips on the CRF band. The board's quality leg rests on it |
 | QGATE 10 over 6 | 6 buys more gain than the quality bar needs, for more wall. 16 is past the knee |
 | The rate charge with the gate | on the earlier metric, without it the gate costs half a BD point at its mildest setting. With it the cost is three hundredths |

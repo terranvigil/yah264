@@ -1120,8 +1120,11 @@ YAH264_EXPORT int yah264_encoder_headers(yah264_encoder_t *enc,
  * NAL units first.
  *
  * Returns -1 on failure. A picture of the wrong size or chroma format is
- * refused and the encode can go on. After any other failure the software
- * encoder's stream is incomplete and every later call fails too: close it. */
+ * refused and the encode can go on. After a forced type that can't be placed,
+ * pictures are refused, and a flush returns the frames still held, then fails.
+ * Some of those are lost with rc.lookahead under 2 or badapt 0. After any other
+ * failure the software encoder's stream is incomplete and every later call fails
+ * too: close it. */
 YAH264_EXPORT int yah264_encoder_encode(yah264_encoder_t *enc,
                            yah264_nal_t **nal, int *count,
                            const yah264_picture_t *pic);
@@ -1279,12 +1282,14 @@ YAH264_EXPORT int yah264_lookahead_delay(const yah264_param_t *param);
  *
  * Given the whole input's luma planes in display order, writes into idr[0..n) a
  * 1 for every frame this encoder's own lookahead would code as an IDR -- a
- * scene cut, or keyint frames since the last one -- and returns how many.
+ * scene cut, or keyint frames since the last one -- and returns how many. A
+ * scroll the search loses two or more frames in a row can place them elsewhere.
  * Returns -1 on bad arguments or allocation failure.
  *
  * Analysis only: it opens no encoder and emits no bits. The answer depends on
- * the input, the width/height and keyint/bframes alone, so it is the same at
- * any `nthreads`; nthreads only says how much of the machine to scan with. */
+ * the input and the settings yah264_shotscan_signature names, so it is the
+ * same at any `nthreads`; nthreads only says how much of the machine to scan
+ * with. */
 /* A shot, from the pre-scan: frames [first, last] between two scene cuts,
  * with the lowres intra cost (mean, peak) and the zero-motion inter cost
  * (mean, from the second frame) over it, and their ratio (low = static,

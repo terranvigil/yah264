@@ -8658,6 +8658,7 @@ static int probe_bskip_strict(y264_frame_t *f, int mbx, int mby,
 static int probe_skip_gs(y264_frame_t *f, int mbx, int mby, int strict, int dec,
                          unsigned lskip, int cskip, int first);
 static int mv_agrees(int amx, int amy, int bmx, int bmy, int tol);
+static int direct_strays(const y264_frame_t *f, int mbx, int mby, const struct direct_mv *d);
 
 /* B slice: per MB choose L0 / L1 / Bi / intra by RD. No B_Skip/direct yet, so
  * every macroblock is coded explicitly with mb_skip_run 0. */
@@ -9115,8 +9116,10 @@ static void analyze_b_mb(y264_frame_t *f, int mbx, int mby, int mlam, long lam,
             mode = 0; bl_path = 1; goto b_decided;
         }
         if (f->subme <= 8) {
-            if (dsk_cur >= 0 ? dsk_cur
-                             : probe_bskip_strict(f, mbx, mby, pst)) {
+            if ((dsk_cur >= 0 ? dsk_cur
+                              : probe_bskip_strict(f, mbx, mby, pst)) &&
+                (f->cur_qp < 38 || !plain_quant(f) ||
+                 !direct_strays(f, mbx, mby, &dmv))) {
                 NLED(mb_b_early, 1); mode = 0; bl_path = 1; goto b_decided;
             }
         }
@@ -11977,6 +11980,18 @@ static int mv_agrees(int amx, int amy, int bmx, int bmy, int tol)
     return dx + dy <= tol;
 }
 
+/* Direct blends a zero vector with a moving one, and the lookahead saw the
+ * zero one's list move too. At a coarse QP such a skip still quantizes to
+ * nothing, and spatial direct hands its vectors on to the next macroblocks. */
+static int direct_strays(const y264_frame_t *f, int mbx, int mby, const struct direct_mv *d)
+{
+    int i = mby * f->wmb + mbx;
+    if (!f->lr_bseed_mvx0 || d->refL0[0] || d->refL1) return 0;
+    int still0 = !d->mvL0[0][0] && !d->mvL0[0][1], still1 = !d->mvL1[0][0] && !d->mvL1[0][1];
+    return still0 != still1 &&
+           !(still0 ? mv_agrees(f->lr_bseed_mvx0[i], f->lr_bseed_mvy0[i], 0, 0, 16)
+                    : mv_agrees(f->lr_bseed_mvx1[i], f->lr_bseed_mvy1[i], 0, 0, 16));
+}
 
 /* an even step over a flat block, as a fade brings, falls under every 4x4
  * deadzone, but the Intra16x16 DC resolves one about four times finer, so a

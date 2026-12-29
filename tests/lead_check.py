@@ -10,6 +10,7 @@ and the next anchor's mb-tree is computed while the current one is coded.
 --sync-lookahead 0 turns both off. Each case encodes both ways at a few thread
 counts and wants the same bytes. The clip has panning texture, a cut, a fade,
 flat frames and frames one block either side of the flat share psy-trellis tests.
+A case with nothing ahead of the frame being coded runs on flash_check's pan.
 With --dev-knobs (a build that reads them) it also reports how many anchors took
 the mb-tree computed ahead, and a case where none did fails. There
 Y264_PSY_FLAT_LOG=1 makes each slice count its flat blocks itself instead of
@@ -25,11 +26,14 @@ One encoder at a bitrate must also flush to the same bytes, wherever the clip en
 """
 import os, random, re, shlex, subprocess, sys, tempfile
 
+import flash_check
+
 WRAP = shlex.split(os.environ.get("YAH264_WRAP", ""))
 W, H, N = 256, 144, 90
 
 # flags, and whether anchors can take their mb-tree from ahead. TYPES: P frames in a row between B runs.
 # PAIR: rows claimed in pairs
+FLASH = "--preset veryfast --crf 24 --bframes 0 --rc-lookahead 1"
 CASES = [
     ("--preset medium --crf 24", 1),
     ("--preset medium --crf 24 PAIR", 1),
@@ -45,6 +49,7 @@ CASES = [
     ("--preset fast --crf 24 --sync-lookahead 1", 0),
     ("--preset superfast --crf 26", 0),
     ("--preset superfast --crf 26 --trellis 1", 0),
+    (FLASH, 0),
 ]
 
 # flags, threads and the start lead of the lookahead's rows, in a picture wider than 2560
@@ -86,7 +91,7 @@ def main():
     knobs = "--dev-knobs" in sys.argv
     bad = 0
     with tempfile.TemporaryDirectory() as d:
-        src = os.path.join(d, "s.y4m")
+        src, flash = os.path.join(d, "s.y4m"), os.path.join(d, "f.y4m")
         clip(src)
         wide = os.path.join(d, "w.y4m")
         with open(wide, "wb") as f:
@@ -95,6 +100,7 @@ def main():
         types = os.path.join(d, "types")
         with open(types, "w") as f:
             f.writelines("%d P -1\n" % i for i in range(4, N) if i % 9 in (4, 5, 6))
+        flash_check.clip(flash)
         for flags, ahead in CASES:
             waited = 0
             for threads in (3, 8):
@@ -106,7 +112,7 @@ def main():
                         env.update(Y264_MBT_SPLIT="1", Y264_PSY_FLAT_LOG=log, Y264_NTP_PAIR=str(int("PAIR" in flags)))
                         if log == "1":
                             env["Y264_MBSUMS"] = "2"
-                    p = subprocess.run([*WRAP, cli, "--input-y4m", src, *flags.replace("TYPES", types).replace("PAIR", "").split(), *lead, "--gop-threads", str(threads),
+                    p = subprocess.run([*WRAP, cli, "--input-y4m", flash if flags == FLASH else src, *flags.replace("TYPES", types).replace("PAIR", "").split(), *lead, "--gop-threads", str(threads),
                                         "--threads", str(threads), "--no-progress", "-o", o], env=env,
                                        capture_output=True, text=True)
                     if p.returncode:

@@ -442,7 +442,8 @@ block, the cheapest of the forward leg, the backward leg and intra) stays under
 0.77 of its intra cost. `--b-bias` moves that 0.77 linearly: +100 takes it to
 1.0, where a frame becomes an anchor only if nothing beats intra, and -100 to
 0, where every frame is an anchor. The B-run limit, the keyframe interval and
-scene cuts don't move, and 0 is byte-identical to no flag.
+scene cuts don't move, and 0 is byte-identical to no flag. A flash ends a run
+whatever the value, except in field coding or at `--weightp 0`.
 
 Four board clips at 120 frames, `--threads 1`, CRF 23 to 35 in five rungs,
 BD-rate on VMAF v1 against 0, B share read at CRF 29. At -50 four of the five
@@ -622,7 +623,8 @@ The slope is the ratio of standard deviations on a textured picture and of
 means on a flat one, measured from black when the picture has black in it, as
 in a fade. Up to about 130/64 is sent as 127/64, and steeper isn't weighted. A
 flat picture is weighted from a quarter-code mean shift, a textured one from
-two codes.
+two codes. In the lookahead the weight must also take 8% off the frame's
+cost, and it's refused where intra predicts the frame much closer, as past a cut.
 
 Letterboxed or pillarboxed progressive pictures keep their bars' level through
 a fade. When bars of about equal depth (within a macroblock row or so) lie on
@@ -1576,8 +1578,8 @@ differs:
 - the input geometry: size, chroma format, bytes per sample, `--crop-rect`;
 - the scan's settings as the library resolves them: coded size, sample depth,
   `--keyint` and the minimum keyint, `--scenecut`, whether B frames are on (the
-  flash test reads nothing else of them), how many blocks it reads (fewer at
-  `--subme 1` without mb-tree), the intra penalty that follows `--crf` or
+  flash test reads nothing else of them), field coding, how many blocks it reads
+  (fewer at `--subme 1` without mb-tree), the intra penalty that follows `--crf` or
   `--qp`, and the environment knobs that move the scan's costs or its cut test;
 - a 64-bit FNV-1a hash of the on-disk luma of the first, middle and last
   frames.
@@ -1591,7 +1593,7 @@ The format is plain text, one item per line, and versioned:
 yah264-scan 1
 frames 690
 input 352x288 chroma=420 sample-bytes=1 crop=0,0,0,0
-scan depth=8 size=352x288 keyint=250 min-keyint=25 cuts=on threshold=0.4 flash-guard=1 jump=0.1 floor=0.9 lr-intra=1/3/5 lr-prev-shape=1
+scan depth=8 size=352x288 keyint=250 min-keyint=25 cuts=on threshold=0.4 flash-guard=1 jump=0.1 floor=0.9 lr-intra=1/3/5 lr-prev-shape=2
 fingerprint 8907dbe241b271f3
 idr 5
 0 150 300 390 540
