@@ -10,6 +10,7 @@
 #  include <pthread.h>
 #  include <sched.h>
 #endif
+#include "../src/encoder/encoder.h"
 #include <yah264.h>
 #include "common/cpu.h"
 #include <stdint.h>
@@ -135,7 +136,7 @@ struct run { yah264_encoder_t *e; unsigned char *buf; long len, cap; sample_t *y
 static void run_take(struct run *r, const yah264_nal_t *nal, int cnt)
 {
     for (int k = 0; k < cnt; k++) {
-        if (r->len + nal[k].size > r->cap) {
+        if (r->len + (long)nal[k].size > r->cap) {
             r->cap = 2 * (r->len + nal[k].size);
             r->buf = realloc(r->buf, (size_t)r->cap);
         }
@@ -220,6 +221,31 @@ static struct rap_census rap_display_sei(const unsigned char *b, long len)
         i += 3;
     }
     return c;
+}
+
+static void fill_flat(sample_t *p, int w, int h, int n)
+{
+    (void)n;
+    for (int i = 0; i < w * h; i++) p[i] = 100;
+}
+
+static void fill_noise(sample_t *p, int w, int h, int n)
+{
+    unsigned k = (unsigned)n * 2654435761u + 1;
+    for (int i = 0; i < w * h; i++) {
+        k ^= k << 13; k ^= k >> 17; k ^= k << 5;
+        p[i] = (sample_t)(k & ((1u << yah264_bit_depth()) - 1));
+    }
+}
+
+/* count the slices of a stream */
+static int count_slices(const unsigned char *b, long len)
+{
+    int n = 0;
+    for (long i = 0; i + 3 < len; i++)
+        if (!b[i] && !b[i + 1] && b[i + 2] == 1)
+            n += (b[i + 3] & 0x1f) == 1 || (b[i + 3] & 0x1f) == 5;
+    return n;
 }
 
 #define LC_FRAMES 4
@@ -830,6 +856,64 @@ int main(void)
         CHECK(coded == 24);
         CHECK(idr[0] && idr[6] && idr[13]);
         run_fill = fill_blocks;
+        run_close(&r); free(r.buf);
+    }
+
+    /* 14. a call that returns a run of large pictures, or several runs of
+     * pictures with a delimiter and an SEI each */
+    for (int k = 0; k < 4; k++) {
+        yah264_param_t c = p;
+        if (k < 2) {                        /* the finest quantizer: weights of 1 */
+            yah264_param_apply_preset(&c, "ultrafast");
+            c.cqm = YAH264_CQM_CUSTOM;
+            memset(c.cqm_4x4, 1, sizeof c.cqm_4x4);
+            memset(c.cqm_8x8, 1, sizeof c.cqm_8x8);
+        }
+        c.threads = k & 1 ? 8 : 1; c.bframes = 7; c.badapt = 0;
+        c.scenecut = YAH264_SCENECUT_OFF;
+        c.keyint = 32;
+        c.rc.method = YAH264_RC_CQP; c.rc.qp = k < 2 ? 2 : 30;
+        c.aud = c.pic_struct = k >> 1;
+        struct run r;
+        CHECK(run_open(&r, &c) == 0);
+        run_fill = fill_noise;
+        for (int i = 0; i < 40; i++) CHECK(run_frame(&r, &c) == 0);
+        run_fill = fill_blocks;
+        run_close(&r);
+        CHECK(count_slices(r.buf, r.len) == 40);
+        free(r.buf);
+    }
+
+    /* 15. a picture that can't be coded fails its call and every later one,
+     * and a picture of the wrong size only its own */
+    for (int k = 0; k < 12; k++) {
+        yah264_param_t c = p;
+        yah264_param_apply_preset(&c, k % 3 ? "medium" : "ultrafast");
+        c.threads = k & 1 ? 8 : 1; c.bframes = k < 6 ? 5 : 0; c.badapt = 0;
+        c.rc.lookahead = k % 3 == 2 ? 0 : 10;
+        if (k % 3 == 2) c.b_pyramid = 0;
+        c.scenecut = YAH264_SCENECUT_OFF;
+        c.rc.method = YAH264_RC_CQP; c.rc.qp = 10;
+        struct run r;
+        CHECK(run_open(&r, &c) == 0);
+        r.e->rbsp_cap = 700;                /* a flat picture fits, noise doesn't */
+        run_fill = fill_flat;
+        CHECK(run_frame(&r, &c) == 0);
+        yah264_param_t small = c;
+        small.width -= 16;
+        CHECK(run_frame(&r, &small) < 0);
+        CHECK(run_frame(&r, &c) == 0);
+        run_fill = fill_noise;
+        int failed = 0;
+        for (int i = 0; i < 60; i++) {
+            int bad = run_frame(&r, &c) < 0;
+            CHECK(bad || !failed);
+            failed |= bad;
+        }
+        CHECK(failed);
+        run_fill = fill_blocks;
+        yah264_nal_t *nal; int cnt;
+        CHECK(yah264_encoder_encode(r.e, &nal, &cnt, NULL) < 0);
         run_close(&r); free(r.buf);
     }
 

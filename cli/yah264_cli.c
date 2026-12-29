@@ -3035,10 +3035,7 @@ static void *y4m_reader_seek(void *arg)
  * So the exclusion at the call site is load-bearing, and the file format is
  * why: `type cplx bits qp` per record, matched to frames by POSITION alone,
  * with no frame index to seek on. Splitting it needs boundaries the file does
- * not have -- and they cannot be inferred by counting, because a frame dropped
- * on CAVLC overflow writes no record at all (rcp_drop, and the size == 0 early
- * return in w2_drain), so "records per GOP == frames per GOP" is not an
- * identity.
+ * not have.
  *
  * The boundaries therefore get written down. Pass 1 gives each GOP its own
  * file and the merge stamps a marker ahead of each section:
