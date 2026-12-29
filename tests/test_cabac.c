@@ -355,7 +355,7 @@ int main(void) {
         for (int i = 0; i < 80; i++) bin[i] = nextr() & 1;
         for (int k = 0; k < 3; k++) {
             y264_cabac_t o;
-            y264_cabac_init_engine(&o, b);
+            y264_cabac_init_engine(&o, b + 1);      /* a carry can touch the byte before */
             if (k) y264_cabac_set_end(&o, b + len - (k - 1));
             for (int i = 0; i < 40 + n % 40; i++) y264_cabac_encode_bypass(&o, bin[i]);
             y264_cabac_encode_terminate(&o, 1);
