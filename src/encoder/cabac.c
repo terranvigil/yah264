@@ -795,9 +795,8 @@ static uint16_t ent_bits[64][2];
  * of re-walking the unary loop per candidate. prefix p codes abs level p+1:
  * p-1 ones then a terminating zero; p == 14 is the open-ended 14-ones prefix
  * whose UEG0 suffix is bypass-priced separately (256/bit, no context). */
-static uint16_t unary_bits[15][128];
-static uint8_t  unary_trans[15][128];
-/* unary_bits with the context held at its start state for every bin: the
+static uint32_t unary_tab[15][128];     /* laid out as est_tab */
+/* unary_tab's cost with the context held at its start state for every bin: the
  * frozen trial pricer's greater-than-one prefix. */
 static uint16_t unary_frz[15][128];
 /* Raster-row byte -> scan-order bits of the 8x8 block, frame [0] and field
@@ -852,8 +851,7 @@ static void ent_init(void)
                 b += est_decision(&st, 1);
             if (pf > 0 && pf < 14)
                 b += est_decision(&st, 0);
-            unary_bits[pf][s] = (uint16_t)b;
-            unary_trans[pf][s] = st;
+            unary_tab[pf][s] = (uint32_t)b << 8 | st;
             int bf = 0;
             if (pf > 0) bf += (pf - 1) * (int)(est_tab[s][1] >> 8);
             if (pf > 0 && pf < 14) bf += (int)(est_tab[s][0] >> 8);
@@ -926,58 +924,38 @@ static inline int ueg0_bits(int val)
 static long frz_levels(const uint8_t *lvl, const uint8_t *gt1, const int *coeffs,
                        int nc, int mode)
 {
-    long eb = 0;
+    long eb = 256 * (long)nc;                             /* signs, bypass */
     int node = 0;
     for (int k = nc - 1; k >= 0; k--) {
-        int co = coeffs[k], a = co < 0 ? -co : co;
+        int a = abs(coeffs[k]), big = a > 1, pf = a < 15 ? a - 1 : 14;
         int cx = (mode & 2) ? GT1FLAG_INC[0] : GT1FLAG_INC[node];
-        if (a > 1) {
-            eb += est_tab[lvl[cx]][1] >> 8;
-            int pf = a < 15 ? a - 1 : 14;
-            if (mode & 4) eb += 256 * (a < 15 ? a - 1 : 13);
-            else          eb += unary_frz[pf][lvl[gt1[node]]];
-            if (a >= 15) eb += ueg0_bits(a - 15);
-            node = TALLY_NEXT[1][node];
-        } else {
-            eb += est_tab[lvl[cx]][0] >> 8;
-            node = TALLY_NEXT[0][node];
-        }
-        eb += 256;                                        /* sign, bypass */
+        eb += est_tab[lvl[cx]][big] >> 8;
+        if (mode & 4) eb += 256 * (a < 15 ? a - 1 : 13);
+        else          eb += unary_frz[pf][lvl[gt1[node]]];   /* 0 for a level 1 */
+        if (a >= 15) eb += ueg0_bits(a - 15);
+        node = TALLY_NEXT[big][node];
     }
     return eb;
 }
 
-/* Shared level-loop estimate over the collected coefficients (reverse scan).
- * `lst` holds a local copy of the ten level contexts, which evolve within the
- * block; sign and the UEG0 suffix are bypass bins (256 each). */
-static long est_levels(uint8_t lst[10], const int *coeffs, int nc)
+/* Adaptive pricing of the level loop (reverse scan) from the ten level
+ * contexts at `lvl`, which it moves on. The prefix row of a level 1 is empty:
+ * no cost, same state. */
+static long est_levels(uint8_t *lvl, const uint8_t *gt1, const int *coeffs, int nc)
 {
-    long bits = 0;
+    long eb = 256 * (long)nc;                             /* signs, bypass */
     int node = 0;
     for (int k = nc - 1; k >= 0; k--) {
-        int coeff = coeffs[k], a = coeff < 0 ? -coeff : coeff;
-        int ctx = GT1FLAG_INC[node];
-        if (a > 1) {
-            bits += est_decision(&lst[ctx], 1);
-            ctx = PFX_INC[node];
-            int m = a < 15 ? a : 15;
-            for (int t = m - 2; t > 0; t--)
-                bits += est_decision(&lst[ctx], 1);
-            if (a < 15) {
-                bits += est_decision(&lst[ctx], 0);
-            } else {
-                int val = a - 15, kk = 0;                 /* UEG0 suffix */
-                while (val >= (1 << kk)) { bits += 256; val -= (1 << kk); kk++; }
-                bits += 256 * (1 + kk);
-            }
-            node = TALLY_NEXT[1][node];
-        } else {
-            bits += est_decision(&lst[ctx], 0);
-            node = TALLY_NEXT[0][node];
-        }
-        bits += 256;                                      /* sign, bypass */
+        int a = abs(coeffs[k]), big = a > 1, pf = a < 15 ? a - 1 : 14;
+        uint8_t *flag = &lvl[GT1FLAG_INC[node]], *pfx = &lvl[gt1[node]];
+        uint32_t e = est_tab[*flag][big], u = unary_tab[pf][*pfx];
+        *flag = (uint8_t)e;
+        *pfx = (uint8_t)u;
+        eb += (e >> 8) + (u >> 8);
+        if (a >= 15) eb += ueg0_bits(a - 15);
+        node = TALLY_NEXT[big][node];
     }
-    return bits;
+    return eb;
 }
 
 /* Estimated bits (x256) to code one residual block (ctxBlockCat 0..4) with the
@@ -1025,7 +1003,7 @@ long y264_cabac_residual_bits(const y264_cabac_t *c, int cat, const dctcoef *l,
         }
         if (++i == count_m1) { coeffs[nc++] = l[i]; break; }
     }
-    return bits + est_levels(lst, coeffs, nc);
+    return bits + est_levels(lst, PFX_INC, coeffs, nc);
 }
 
 /* --- single-forward-Viterbi RDOQ: the CABAC trellis quantiser --- */
@@ -1065,7 +1043,7 @@ typedef struct {
 /* Shared Viterbi over the 8 tally classes, reverse scan. Per position the
  * per-transition work is specialized on the candidate magnitude -- drop
  * (a==0), one (a==1: bin 0 only), big (a>1: bin 0 + prefix via the
- * unary_bits table) -- with the class loop unrolled so whether a class prices
+ * unary_tab) -- with the class loop unrolled so whether a class prices
  * from lst0, its flag or its run is resolved at compile time, and the
  * per-position invariants (sig/last flag costs, candidate distortions,
  * lst0-priced bin 0 and prefix costs) hoisted out of the class loop.
@@ -1213,11 +1191,11 @@ static int trellis_core(int n, const int *qn, const int *abscoef, const long *un
             if ((j) <= 5) { \
                 _r += (uini_); \
             } else if ((j) == 6) { \
-                _r += unary_bits[p_][lst0[8]]; \
-                _n = run_shared ? unary_trans[p_][lst0[8]] : lst0[9]; \
+                _r += unary_tab[p_][lst0[8]] >> 8; \
+                _n = run_shared ? (uint8_t)unary_tab[p_][lst0[8]] : lst0[9]; \
             } else { \
-                _r += unary_bits[p_][prev[7].run]; \
-                _n = unary_trans[p_][prev[7].run]; \
+                _r += unary_tab[p_][prev[7].run] >> 8; \
+                _n = (uint8_t)unary_tab[p_][prev[7].run]; \
             } \
         } \
         TACC(dst, j, a_, _f, _n, prev[j].cost + (d_) + L * (_r + (sfx_) + 256)); \
@@ -1351,9 +1329,9 @@ static int trellis_core(int n, const int *qn, const int *abscoef, const long *un
                 int d2i = abscoef[i] - unq2;
                 long d2 = (long)d2i * d2i * w2[i]
                         - (long)psy256 * labs((long)psyp[i] + unq2);
-                long u25 = unary_bits[1][lst0[5]];
-                long u26 = unary_bits[1][lst0[6]];
-                long u27 = unary_bits[1][lst0[7]];
+                long u25 = unary_tab[1][lst0[5]] >> 8;
+                long u26 = unary_tab[1][lst0[6]] >> 8;
+                long u27 = unary_tab[1][lst0[7]] >> 8;
                 if (T_LIVE(0)) T_BIG(0, 2, d2, 1, 0, u25, 4);
                 if (T_LIVE(1)) T_BIG(1, 2, d2, 1, 0, u25, 4);
                 if (T_LIVE(2)) T_BIG(2, 2, d2, 1, 0, u25, 4);
@@ -1377,9 +1355,9 @@ static int trellis_core(int n, const int *qn, const int *abscoef, const long *un
             }
             int phi = q - 1 < 14 ? q - 1 : 14;
             long sfhi = q >= 15 ? ueg0_bits(q - 15) : 0;
-            long uh5 = unary_bits[phi][lst0[5]];
-            long uh6 = unary_bits[phi][lst0[6]];
-            long uh7 = unary_bits[phi][lst0[7]];
+            long uh5 = unary_tab[phi][lst0[5]] >> 8;
+            long uh6 = unary_tab[phi][lst0[6]] >> 8;
+            long uh7 = unary_tab[phi][lst0[7]] >> 8;
             if (q == 2) {
                 /* candidates {1, 2} */
                 if (T_LIVE(0)) { T_ONE(0, dlo, 1); T_BIG(0, 2, dhi, 1, 0, uh5, 4); }
@@ -1395,9 +1373,9 @@ static int trellis_core(int n, const int *qn, const int *abscoef, const long *un
                 int alo = q - 1;
                 int plo = q - 2 < 14 ? q - 2 : 14;
                 long sflo = alo >= 15 ? ueg0_bits(alo - 15) : 0;
-                long ul5 = unary_bits[plo][lst0[5]];
-                long ul6 = unary_bits[plo][lst0[6]];
-                long ul7 = unary_bits[plo][lst0[7]];
+                long ul5 = unary_tab[plo][lst0[5]] >> 8;
+                long ul6 = unary_tab[plo][lst0[6]] >> 8;
+                long ul7 = unary_tab[plo][lst0[7]] >> 8;
                 if (T_LIVE(0)) { T_BIG(0, alo, dlo, plo, sflo, ul5, 4);
                                  T_BIG(0, q, dhi, phi, sfhi, uh5, 4); }
                 if (T_LIVE(1)) { T_BIG(1, alo, dlo, plo, sflo, ul5, 4);
@@ -1424,9 +1402,9 @@ static int trellis_core(int n, const int *qn, const int *abscoef, const long *un
                          - (long)psy256 * labs((long)psyp[i] + unqu);
                 int pup = aup - 1 < 14 ? aup - 1 : 14;
                 long sfup = aup >= 15 ? ueg0_bits(aup - 15) : 0;
-                long uu5 = unary_bits[pup][lst0[5]];
-                long uu6 = unary_bits[pup][lst0[6]];
-                long uu7 = unary_bits[pup][lst0[7]];
+                long uu5 = unary_tab[pup][lst0[5]] >> 8;
+                long uu6 = unary_tab[pup][lst0[6]] >> 8;
+                long uu7 = unary_tab[pup][lst0[7]] >> 8;
                 if (T_LIVE(0)) T_BIG(0, aup, dup, pup, sfup, uu5, 4);
                 if (T_LIVE(1)) T_BIG(1, aup, dup, pup, sfup, uu5, 4);
                 if (T_LIVE(2)) T_BIG(2, aup, dup, pup, sfup, uu5, 4);
@@ -1575,7 +1553,7 @@ long y264_cabac_residual_8x8_bits(const y264_cabac_t *c, const dctcoef *l)
         }
         if (++i == 63) { coeffs[nc++] = l[i]; break; }
     }
-    return bits + est_levels(lst, coeffs, nc);
+    return bits + est_levels(lst, PFX_INC, coeffs, nc);
 }
 
 /* Single-forward-Viterbi RDOQ for one 8x8 luma block (ctxBlockCat 5). Same
@@ -1667,42 +1645,6 @@ int y264_cabac_trellis_8x8(const y264_cabac_t *c, long lambda, const int *qn,
 #define EST_DEC(idx_, bin_) do { \
         NLED(bin_est, 1); \
         eb += est_decision(&c->ctx[idx_], bin_); \
-    } while (0)
-#define EST_BYP() do { NLED(bin_est, 1); eb += 256; } while (0)
-
-#define EST_LEVELS(gt1_, base_) do { \
-        int node_ = 0; \
-        for (int k_ = nc - 1; k_ >= 0; k_--) { \
-            int co_ = coeffs[k_], a_ = co_ < 0 ? -co_ : co_; \
-            int cx_ = (base_) + GT1FLAG_INC[node_]; \
-            if (a_ > 1) { \
-                EST_DEC(cx_, 1); \
-                cx_ = (base_) + (gt1_)[node_]; \
-                /* Whole gt1 unary prefix -- and its terminating zero when \
- * a_ < 15 -- in ONE lookup instead of a per-bin loop. \
- * unary_bits/unary_trans already exist for the trellis and are \
- * built by summing exactly these est_decision steps from the \
- * same start state, so this is bit-identical: pf = a_-1 for \
- * a_ in [2,14]; pf = 14 is the open-ended 13-ones prefix with \
- * no terminator, which is the a_ >= 15 case. */ \
-                { int pf_ = a_ < 15 ? a_ - 1 : 14; \
-                  uint8_t s_ = c->ctx[cx_]; \
-                  NLED(bin_est, pf_); \
-                  eb += unary_bits[pf_][s_]; \
-                  c->ctx[cx_] = unary_trans[pf_][s_]; } \
-                if (a_ >= 15) { \
-                    int v_ = a_ - 15, kk_ = 0; \
-                    while (v_ >= (1 << kk_)) { EST_BYP(); v_ -= 1 << kk_; kk_++; } \
-                    EST_BYP(); \
-                    while (kk_ > 0) { kk_--; EST_BYP(); } \
-                } \
-                node_ = TALLY_NEXT[1][node_]; \
-            } else { \
-                EST_DEC(cx_, 0); \
-                node_ = TALLY_NEXT[0][node_]; \
-            } \
-            EST_BYP(); \
-        } \
     } while (0)
 
 /* Frozen-trial cost tables (see fz_valid in cabac.h), built from c->ctx,
@@ -1890,7 +1832,7 @@ int y264_cabac_residual(y264_cabac_t *c, int cat, const dctcoef *l, int nza, int
     }
     if (c->est_mode) {
         /* specialised est walk: same est_decision/ctx sequence as the
- * EST_DEC/EST_LEVELS form, with the per-bin ledger glue hoisted
+ * EST_DEC form, with the per-bin ledger glue hoisted
  * into a bulk flush at the end (totals preserved). */
         long eb = 0;
         uint8_t *ctx = c->ctx;
@@ -1906,13 +1848,12 @@ int y264_cabac_residual(y264_cabac_t *c, int cat, const dctcoef *l, int nza, int
         int last = 31 - __builtin_clz(msk);
         for (int i = 0; i < last; i++) {
             int sc = scm[i], s = (msk >> i) & 1;
-            uint32_t e = est_tab[ctx[ctx_sig + sc]][s];
-            ctx[ctx_sig + sc] = (uint8_t)e; eb += e >> 8;
-            if (s) {
-                coeffs[nc++] = l[i];
-                uint32_t e2 = est_tab[ctx[ctx_last + sc]][0];
-                ctx[ctx_last + sc] = (uint8_t)e2; eb += e2 >> 8;
-            }
+            uint8_t *sig = &ctx[ctx_sig + sc], *lst = &ctx[ctx_last + sc];
+            uint32_t e = est_tab[*sig][s], e2 = est_tab[*lst][0];
+            *sig = (uint8_t)e;
+            *lst = s ? (uint8_t)e2 : *lst;
+            eb += (e >> 8) + ((e2 >> 8) & -(uint32_t)s);
+            coeffs[nc] = l[i]; nc += s;
         }
         if (last < count_m1) {
             uint32_t e = est_tab[ctx[ctx_sig + scm[last]]][1];
@@ -1923,29 +1864,7 @@ int y264_cabac_residual(y264_cabac_t *c, int cat, const dctcoef *l, int nza, int
         coeffs[nc++] = l[last];
         const unsigned sigbins = 1 + (unsigned)last + (unsigned)(nc - 1)
                                + (last < count_m1 ? 2u : 0u);
-        uint8_t *lvl = ctx + LVL_OFF[cat];
-        int node = 0;
-        for (int k = nc - 1; k >= 0; k--) {
-            int co = coeffs[k], a = co < 0 ? -co : co;
-            int cx = GT1FLAG_INC[node];
-            if (a > 1) {
-                uint32_t e = est_tab[lvl[cx]][1];
-                lvl[cx] = (uint8_t)e; eb += e >> 8;
-                cx = gt1[node];
-                int pf = a < 15 ? a - 1 : 14;
-                uint8_t s = lvl[cx];
-                eb += unary_bits[pf][s];
-                lvl[cx] = unary_trans[pf][s];
-                if (a >= 15)
-                    eb += ueg0_bits(a - 15);
-                node = TALLY_NEXT[1][node];
-            } else {
-                uint32_t e = est_tab[lvl[cx]][0];
-                lvl[cx] = (uint8_t)e; eb += e >> 8;
-                node = TALLY_NEXT[0][node];
-            }
-            eb += 256;                                    /* sign, bypass */
-        }
+        eb += est_levels(ctx + LVL_OFF[cat], gt1, coeffs, nc);
         if (EST_COUNT_ON)
             est_walk_counts(sigbins, coeffs, nc);
         c->est_bits += eb;
@@ -2022,7 +1941,8 @@ int y264_cabac_residual_8x8(y264_cabac_t *c, const dctcoef *l)
             EST_DEC(LO8 + LAST8[last], 1);
         }
         coeffs[nc++] = l[last];
-        EST_LEVELS(PFX_INC, 426);
+        eb += est_levels(&c->ctx[426], PFX_INC, coeffs, nc);
+        if (EST_COUNT_ON) est_walk_counts(0, coeffs, nc);
         c->est_bits += eb;
         return nc;
     }
@@ -2210,30 +2130,7 @@ int y264_cabac_residual_8x8_est(y264_cabac_t *c, const dctcoef *lr)
     coeffs[nc++] = lr[SCAN8[last]];
     const unsigned sigbins = (unsigned)last + (unsigned)(nc - 1) + (last < 63 ? 2u : 0u);
 
-    uint8_t *lvl = &c->ctx[426];
-    int node = 0;
-    for (int k = nc - 1; k >= 0; k--) {
-        int co = coeffs[k], a = co < 0 ? -co : co;
-        int cx = GT1FLAG_INC[node];
-        if (a > 1) {
-            uint32_t e = est_tab[lvl[cx]][1];
-            lvl[cx] = (uint8_t)e; eb += e >> 8;
-            cx = PFX_INC[node];
-            int pf = a < 15 ? a - 1 : 14;
-            uint8_t s = lvl[cx];
-            eb += unary_bits[pf][s];
-            lvl[cx] = unary_trans[pf][s];
-            if (a >= 15)
-                eb += ueg0_bits(a - 15);
-            node = TALLY_NEXT[1][node];
-        } else {
-            uint32_t e = est_tab[lvl[cx]][0];
-            lvl[cx] = (uint8_t)e; eb += e >> 8;
-            node = TALLY_NEXT[0][node];
-        }
-        eb += 256;                                        /* sign, bypass */
-    }
-
+    eb += est_levels(&c->ctx[426], PFX_INC, coeffs, nc);
     if (EST_COUNT_ON)
         est_walk_counts(sigbins, coeffs, nc);
     c->est_bits += eb;
@@ -2249,8 +2146,6 @@ int y264_cabac_residual_8x8_est(y264_cabac_t *c, const dctcoef *lr)
 #undef UEG_PACK
 #undef E_LEVELS
 #undef EST_DEC
-#undef EST_BYP
-#undef EST_LEVELS
 
 /* --- decode engine (mirrors the encoder, for verification) --- */
 static int dec_bit(y264_cabac_dec_t *d)
