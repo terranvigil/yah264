@@ -622,7 +622,8 @@ The slope is the ratio of standard deviations on a textured picture and of
 means on a flat one, measured from black when the picture has black in it, as
 in a fade. Up to about 130/64 is sent as 127/64, and steeper isn't weighted. A
 flat picture is weighted from a quarter-code mean shift, a textured one from
-two codes.
+two codes. In the lookahead the weight must also take 8% off the frame's
+cost, and it's refused where intra predicts the frame much closer, as past a cut.
 
 Letterboxed or pillarboxed progressive pictures keep their bars' level through
 a fade. When bars of about equal depth (within a macroblock row or so) lie on

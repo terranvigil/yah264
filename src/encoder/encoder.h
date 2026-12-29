@@ -490,8 +490,9 @@ struct yah264_encoder {
  * reachable once lookups stop being "the newest".
  *
  * Reference B's are cached here too (same substitution, same POC key), so a
- * burst can contribute an anchor and up to three reference B's, those of a run
- * past 3 with their variance (0: not kept). */
+ * burst can contribute an anchor and up to three reference B's. The variance
+ * tells a flash (a shift) from a fade (a slope); 0 for a reference B of a run
+ * up to 3, not kept. */
     struct { int poc; uint64_t sum; double var; int valid; } anchor_srcsum[2 * Y264_STAIR_K];
     int      anchor_srcsum_w;   /* next ring slot to write */
     int      cur_b_depth;       /* temporal depth of the B being coded (0 = anchor) */
@@ -687,7 +688,8 @@ struct yah264_encoder {
  * B's list-1 lowres pair vs its future anchor. */
         int      bleg_have;     /* B entry: ANCHOR/NEXT pair legs filled */
         int      bleg_poc0, bleg_poc1;  /* the pair-leg anchor POCs */
-        int      wp_vote;       /* percent of lowres SATD a frame-DC weight saves against the previous anchor, -1 unmeasured */
+        uint64_t lr_sum, lr_sum2;   /* anchor entry: the sums of lowres and its squares, for wp_vote */
+        int      wp_vote;       /* percent of lowres SATD the contrast-ratio weight saves against the previous anchor, -1 unmeasured */
         int      aleg_have, aleg_poc0;  /* anchor entry: leg[LR_LEG_ANCHOR] is its field
                                          * vs the previous anchor (POC aleg_poc0), which
                                          * Phase A can reuse instead of re-searching */
@@ -741,6 +743,7 @@ struct yah264_encoder {
     pixel   *la_anchor_lr;      /* lowres of the previously typed anchor */
     pixel   *la_anchor_hp[3];   /* its source half-pel planes */
     int      la_anchor_have;
+    uint64_t la_anchor_sum, la_anchor_sum2; /* the sums of its lowres and its squares */
     /* Previous anchor pair's ANCHOR-leg MV field (lowres quarter-pel): the
  * colocated temporal seed for the next pair's lowres ME (motion
  * propagation -- tracks accelerating/zoom motion a from-zero search

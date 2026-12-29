@@ -15,6 +15,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - up or down, it costs about the same on 8 threads as on 1, also in a narrow strip
   and just before a key frame;
 - the last B run of a stream costs about what the one before it does;
+- across cuts weights cost nothing;
 - with open GOPs it costs less than with closed ones;
 - at --threads 1 every run writes the same file, with --gop-threads too;
 - one-pass ABR on an expensive noise opening before cheap content comes off
@@ -522,6 +523,21 @@ def main():
                 shut, opened = (len(encode(enc, src, "--preset", "veryfast", "--crf", "26", "--keyint", "12",
                                            "--no-scenecut", "--threads", t, *o)[0]) for o in ((), ("--open-gop",)))
                 check(opened < shut, f"text moving {what} px a frame, {t} threads: {opened / shut:.2f}x the bytes with --open-gop")
+
+        page = text(200, 32, 48, step=14)
+        cuts = [(page, text(60, 220, 48, step=10))[k // 10 % 2][k] for k in range(48)]
+        faint = text(138, 186, 48), pan([bytes(v - 53 for v in r) for r in blobs(5, W + 4 * 48, 48, 6)], 4, 48)
+        for what, pics in (("a cut every 10 frames", cuts),
+                           ("a cut every 6 frames, faint text or a dim blur", [faint[k // 6 % 2][k] for k in range(48)])):
+            write(src, pics)
+            for preset in "veryfast", "medium":
+                on, off = (len(encode(enc, src, "--crf", "26", "--preset", preset, *w)[0]) for w in ((), ("--weightp", "0")))
+                check(on < 1.01 * off, f"{what}, {preset}: {on / off:.3f}x the bytes with weights")
+
+        gauss = random.Random(4).gauss
+        write(src, [bytes(int(gauss(110 + 5 * (k % 2), 2)) for _ in range(W * H)) for k in range(24)])
+        on, off = (len(encode(enc, src, "--crf", "26", "--preset", "veryfast", *w)[0]) for w in ((), ("--weightp", "0")))
+        check(on < .5 * off, f"grain on a plain wall flickers: {on / off:.2f}x the bytes with weights")
 
         write(src, text(200, 32, 48, step=34)[::-1])
         stats = os.path.join(d, "s.json")

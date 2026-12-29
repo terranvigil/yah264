@@ -1443,8 +1443,8 @@ static uint64_t plane_sum(const pixel *p, int W, int H, int stride)
     return t;
 }
 
-/* Explicit weights are kept only where the lookahead measured the frame-DC
- * weight saving at least WP_GATE_PCT% of the lowres SATD against the previous
+/* Explicit weights are kept only where the lookahead measured the weight (the
+ * contrast ratio) saving at least WP_GATE_PCT% of the lowres SATD against the previous
  * anchor (lr_wp_vote). A fade is global, so the answer applies to every
  * list-0 reference of the slice; no measurement, no weight. */
 #define WP_GATE_PCT 8
@@ -1465,14 +1465,19 @@ static int wp_fine_on(void)          /* warmed in warm_lr_statics */
 struct wp_stat { double var, black; int have; };
 static void plane_stat_sub(const pixel *p, int W, int H, int stride, int blk, struct wp_stat *st)
 {
-    double s1 = 0, s2 = 0;
+    int64_t s1 = 0, s2 = 0;
     long n = 0, nb = 0;
-    for (int y = 0; y < H; y += 4)
-        for (int x = 0; x < W; x += 4) {
-            int v = p[(size_t)y * stride + x];
-            s1 += v; s2 += (double)v * v; n++; nb += v <= blk;
+    for (int y = 0; y < H; y += 4) {
+        const pixel *r = p + (size_t)y * stride;
+        uint32_t a = 0, c = 0;
+        uint64_t b = 0;
+        for (int i = 0; i < (W + 3) / 4; i++) {
+            uint32_t v = r[4 * i];
+            a += v; b += v * v; c += v <= (uint32_t)blk;
         }
-    double m = n ? s1 / (double)n : 0.0, var = n ? s2 / (double)n - m * m : 0.0;
+        s1 += a; s2 += (int64_t)b; nb += c; n += (W + 3) / 4;
+    }
+    double m = n ? (double)s1 / (double)n : 0.0, var = n ? (double)s2 / (double)n - m * m : 0.0;
     st->var = var > 0.0 ? var : 0.0;
     st->black = n ? (double)nb / (double)n : 0.0;
     st->have = 1;
@@ -11450,24 +11455,21 @@ static void lr_sub_publish(yah264_encoder_t *e, int g, long push, const pixel *k
  * previous anchor exists. Where the lowres frame means differ by two or more,
  * a checkerboard of blocks is searched twice against the previous anchor,
  * seeded with the field's vector and zero: once as it is, once mapped through
- * the inverse of the frame-DC weight (the residual a weighted prediction
- * leaves, scaled by 1/w). Returns the percent of SATD the weight saves, with
- * the weighted SATD scaled back by w, floored at 0; -1 with no shift to
- * weight. The second search is what makes it work: vectors found without the
- * weight already absorb part of the brightness change on textured content,
- * so scoring the weight at them reads a fade as a loss. A fade saves 15-75%;
- * motion that moves the frame mean saves nothing or loses. */
+ * the inverse of the weight, the contrast's ratio where the picture is
+ * textured, as wp_fine_pair has it, else the means'.
+ * The weighted prediction is clipped and scored as the P codes it, and a block
+ * costs at most its intra, except on a flat picture, where intra pays for the
+ * same grain. Returns the percent the weight saves, 0 where the frame costs over
+ * 1.25 times its intra with the weight, as past a cut, -1 with no shift to
+ * weight. The second search is what makes it work:
+ * vectors found without the weight already absorb part of the brightness change on
+ * textured content, so scoring the weight at them reads a fade as a loss. A fade
+ * saves 15-75%; motion that moves the frame mean saves nothing or loses. */
 static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, const pixel *ref)
 {
     int lw = e->lr_w, lh = e->lr_h, wmb = e->width_in_mbs, hmb = e->height_in_mbs;
     const pixel *cur = en->lowres;
-    uint64_t sc = 0, sr = 0, sc2 = 0;
-    for (int y = 0; y < lh; y++) {
-        const pixel *a = cur + y * lw, *b = ref + y * lw;
-        uint32_t ra = 0, rb = 0, r2 = 0;
-        for (int x = 0; x < lw; x++) { ra += a[x]; rb += b[x]; r2 += (uint32_t)a[x] * a[x]; }
-        sc += ra; sr += rb; sc2 += r2;
-    }
+    uint64_t sc = en->lr_sum, sr = e->la_anchor_sum, sc2 = en->lr_sum2, sr2 = e->la_anchor_sum2;
     int64_t N = (int64_t)lw * lh;
     if (!sr) return -1;
     if (wp_fine_on() ? llabs((int64_t)sc - (int64_t)sr) * 4 < N   /* lowres is 8-bit scale */
@@ -11475,22 +11477,25 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
         return -1;
     /* on a textured picture a weight for a shift under two codes buys
      * little and its contrast error drifts along the skips: not measured */
-    if (wp_fine_on() && llabs((int64_t)sc - (int64_t)sr) < 2 * N) {
-        double m = (double)sc / (double)N, v = (double)sc2 / (double)N - m * m;
-        if (v > 4.0) return -1;
-    }
+    double ms = (double)sc / (double)N, mr = (double)sr / (double)N;
+    double vs = (double)sc2 / (double)N - ms * ms, vr = (double)sr2 / (double)N - mr * mr;
+    int tex = wp_fine_on() && vs > 4.0;
+    if (tex && llabs((int64_t)sc - (int64_t)sr) < 2 * N) return -1;
     const int D = 5, scale = 1 << D;
-    int w = (int)((sc * scale + sr / 2) / sr);
-    if (w < 1) w = 1; else if (w > 127) w = 127;
+    int w = tex && vr > 4.0 ? (int)lround(scale * sqrt(vs / vr)) : (int)((sc * scale + sr / 2) / sr);
+    if (w > 65) return -1;                  /* steeper than wp_fine_pair sends */
+    if (w < 1) w = 1;
     int64_t num = (int64_t)sc * scale - (int64_t)sr * w;
     int o = (int)((num + (num >= 0 ? N * scale / 2 : -(N * scale / 2))) / (N * scale));
     const y264_lr_blk *leg = en->leg[LR_LEG_ANCHOR];
     int stage = lr_me_stage(e);
+    int flat = vs < 8.0;
     int subgate = lr_sparse(e) ? LR_QUICK_WPEL : 0;     /* no half-pel planes there */
-    long sp = 0, sw = 0;
+    long sp = 0, sw = 0, si = 0, whole = 0;
     for (int my = 0; my < hmb; my++)
         for (int mx = (my & 1); mx < wmb; mx += 2) {
-            const y264_lr_blk *b = &leg[my * wmb + mx];
+            int i = my * wmb + mx;
+            const y264_lr_blk *b = &leg[i];
             const pixel *sb = cur + (my * 8) * lw + mx * 8;
             pixel ib[64];
             for (int y = 0; y < 8; y++)
@@ -11499,14 +11504,26 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
                     ib[y * 8 + x] = LR_CLIP(v);     /* a lowres sample */
                 }
             int cand[2][2] = { { b->mvx, b->mvy }, { 0, 0 } };
-            int vx, vy; long satd_p, satd_w;
+            int vx, vy; long satd_p, satd_w, di = en->d_intra[i];
             lr_me_block(sb, lw, ref, lw, (pixel *const *)e->lr_subpel[0], lw, lh, mx * 8, my * 8,
                         b->mvx, b->mvy, (const int (*)[2])cand, 2, stage, 0, subgate, 0, &vx, &vy, &satd_p);
             lr_me_block(ib, 8, ref, lw, (pixel *const *)e->lr_subpel[0], lw, lh, mx * 8, my * 8,
                         b->mvx, b->mvy, (const int (*)[2])cand, 2, stage, 0, subgate, 0, &vx, &vy, &satd_w);
-            sp += satd_p; sw += satd_w * w / scale;
+            int phase = (vy & 3) << 2 | (vx & 3), px = mx * 8 + (vx >> 2), py = my * 8 + (vy >> 2);
+            const pixel *pl = phase ? e->lr_subpel[0][phase] : ref;
+            if (!pl) lr_qp_block8(ib, ref, lw, px, py, vx & 3, vy & 3);
+            for (int k = 0; k < 64; k++) {
+                int s = pl ? pl[(py + (k >> 3)) * lw + px + (k & 7)] : ib[k];
+                int v = ((s * w + scale / 2) >> D) + o;
+                ib[k] = LR_CLIP(v);
+            }
+            satd_w = blk8_satd(sb, lw, ib, 8);
+            whole += satd_w; si += di;
+            sp += satd_p < di || flat ? satd_p : di;
+            sw += satd_w < di || flat ? satd_w : di;
         }
     if (!sp) return -1;
+    if (whole * 4 > si * 5) return 0;
     int r = (int)(100 - 100 * sw / sp);
     return r < 0 ? 0 : r;
 }
@@ -11901,6 +11918,13 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
  * An open key keeps the link: the B frames before it predict from it. */
     en->aleg_have = 0;
     en->wp_vote = -1;
+    en->lr_sum = en->lr_sum2 = 0;
+    for (int y = 0; e->pps.weighted_pred_flag && y < e->lr_h; y++) {
+        const pixel *r = en->lowres + (size_t)y * e->lr_w;
+        uint32_t a = 0, a2 = 0;
+        for (int x = 0; x < e->lr_w; x++) { a += r[x]; a2 += (uint32_t)r[x] * r[x]; }
+        en->lr_sum += a; en->lr_sum2 += a2;
+    }
     if (restart || !e->la_anchor_have) {
         for (int i = 0; i < wmb * hmb; i++)
             en->leg[LR_LEG_ANCHOR][i] = (y264_lr_blk){ en->d_intra[i], 0, 0, 0 };
@@ -11920,6 +11944,8 @@ static void la_finalize(yah264_encoder_t *e, struct la_entry *en,
     if (e->la_anchor_hp[0] && en->lr_hp[0] && !lr_sparse(e))
         for (int k = 0; k < 3; k++) memcpy(e->la_anchor_hp[k], en->lr_hp[k], lrsz * sizeof(pixel));
     e->la_anchor_have = 1;
+    e->la_anchor_sum = en->lr_sum;
+    e->la_anchor_sum2 = en->lr_sum2;
     e->la_anchor_poc = en->poc;
 }
 
@@ -17617,10 +17643,11 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * becomes the NEXT P's wp-estimate substitute for this anchor's recon.
  * Assigned after this frame's own prep consumed the previous value. */
         uint64_t newsum = 0, refbsum[Y264_STAIR_NREFB];
-        struct wp_stat refbst[Y264_STAIR_NREFB] = { { 0.0, 0.0, 0 } };
+        struct wp_stat newst = { 0.0, 0.0, 0 }, refbst[Y264_STAIR_NREFB] = { { 0.0, 0.0, 0 } };
         int have_newsum = 0, refbpoc[Y264_STAIR_NREFB] = { -1, -1, -1 };
         if (stair_clamp_on(e)) {
             newsum = src_luma_sum(e, src_planes[0]);
+            plane_stat_sub(src_planes[0], e->width, e->height, e->pstride[0], 0, &newst);
             have_newsum = 1;
             /* v6: and this burst's REFERENCE B, on exactly the same terms -- a
  * later anchor clamps it in list 0 and so needs the same substitute
@@ -17649,7 +17676,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
                 return -1;
             if (sr == 0) {
                 if (have_newsum)
-                    anchor_srcsum_put(e, poc, newsum, 0.0);
+                    anchor_srcsum_put(e, poc, newsum, newst.var);
                 for (int k = 0; k < Y264_STAIR_NREFB && refbpoc[k] >= 0; k++)
                     anchor_srcsum_put(e, refbpoc[k], refbsum[k], refbst[k].var);
                 e->nbuf = 0;
@@ -17677,7 +17704,7 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
  * would produce different bits from an engaged run. */
         refb_hist_set(e, is_idr ? 0 : e->nbuf);
         if (have_newsum)
-            anchor_srcsum_put(e, poc, newsum, 0.0);
+            anchor_srcsum_put(e, poc, newsum, newst.var);
         for (int k = 0; k < Y264_STAIR_NREFB && refbpoc[k] >= 0; k++)
             anchor_srcsum_put(e, refbpoc[k], refbsum[k], refbst[k].var);
         if (code_b_hier(e, 0, e->nbuf, 1, &off, mc, open_key) < 0)
