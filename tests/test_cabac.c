@@ -118,7 +118,116 @@ static int d_residual(dec_t *d,int cat,dctcoef *out,int nza,int nzb){
  * starts one guard byte in so that read and write stay inside it. */
 #define GUARDED(name, n) static uint8_t name##_g[1 + (n)]; uint8_t *name = name##_g + 1
 
+/* --- hash gate: the engine, the residual coders and their estimates --- */
+static uint64_t H;                       /* FNV-1a */
+static void fold(uint64_t v) {
+    for (int b = 0; b < 8; b++) { H ^= (v >> (8 * b)) & 0xff; H *= 1099511628211ull; }
+}
+static int rr(int lo, int hi) { return lo + (int)(nextr() % (uint32_t)(hi - lo + 1)); }
+
+/* one block priced frozen in each mode, then adaptively, from the coder's contexts */
+static void fold_price(const y264_cabac_t *c, int cat, const dctcoef *l, const dctcoef *raster,
+                       int nza, int nzb) {
+    static const int mode[5] = { 1, 3, 5, 7, 0 };
+    static y264_cabac_t e;
+    e = *c;
+    y264_cabac_rebind(&e);
+    e.est_mode = 1; e.est_bits = 0; e.fz_valid = 0;
+    for (int m = 0; m < 5; m++) {
+        e.est_frozen = mode[m];
+        if (raster) {
+            y264_cabac_residual_8x8(&e, l);
+            fold((uint64_t)e.est_bits);
+            y264_cabac_residual_8x8_est(&e, raster);
+        } else
+            y264_cabac_residual(&e, cat, l, nza, nzb);
+        fold((uint64_t)e.est_bits);
+    }
+    for (int i = 0; i < Y264_CABAC_CTX; i++) fold(e.ctx[i]);
+    fold((uint64_t)(raster ? y264_cabac_residual_8x8_bits(c, l)
+                           : y264_cabac_residual_bits(c, cat, l, nza, nzb)));
+}
+
+/* a fixed run of every kind of residual call; H then covers the bytes, the contexts and
+ * the counters. Returns the byte count, -1 when the engine ran out of room. */
+static int drive(uint8_t *buf, uint8_t *end, int run) {
+    static const int cat_n[14] = { 16, 15, 16, 4, 15, 8, 16, 15, 16, 64, 16, 15, 16, 64 };
+    static y264_cabac_t c;
+    H = 1469598103934665603ull;
+    rng = 0x9E3779B9u + (uint32_t)run;
+    y264_cabac_init_engine(&c, buf);
+    y264_cabac_set_end(&c, end);
+    y264_cabac_init_contexts(&c, run % 3, run / 3, rr(0, 51));
+    c.field = run & 1;
+    for (int i = 0; i < 6000; i++) {
+        int op = rr(0, 9);
+        if (op == 0) y264_cabac_encode_terminate(&c, 0);
+        else if (op == 1) y264_cabac_encode_bypass(&c, rr(0, 1));
+        else if (op == 2) {
+            int k = rr(0, 5);        /* not in the call: its order is unspecified */
+            y264_cabac_encode_ueg_bypass(&c, k, rr(0, 1) ? rr(0, 50) : rr(0, 200000));
+        } else if (op < 5) {
+            int ctx = rr(0, 400);
+            y264_cabac_encode_decision(&c, ctx, rr(0, 1));
+        } else {
+            dctcoef l[64] = { 0 }, raster[64];
+            int cat = rr(0, 13), n = cat_n[cat], density = rr(1, 12), big = rr(0, 3);
+            int nza = rr(0, 1), nzb = rr(0, 1);
+            for (int k = 0; k < n; k++)
+                if (rr(0, 11) < density) {
+                    int a = big == 3 ? rr(1, 30) : big == 2 && !rr(0, 9) ? rr(1, 20000) : rr(1, 3);
+                    l[k] = (dctcoef)(rr(0, 1) ? -a : a);
+                }
+            for (int k = 0; k < 64; k++) raster[k] = l[63 - k];
+            fold_price(&c, cat, l, n == 64 ? raster : NULL, nza, nzb);
+            if (n == 64) {
+                fold((uint64_t)y264_cabac_residual_8x8(&c, l));
+                fold((uint64_t)y264_cabac_residual_8x8_raster(&c, raster));
+            } else
+                fold((uint64_t)y264_cabac_residual(&c, cat, l, nza, nzb));
+        }
+        fold((uint64_t)y264_cabac_pos_bits(&c)); fold(c.nbins); fold(c.range);
+    }
+    y264_cabac_encode_terminate(&c, 1);
+    if (c.overflow) return -1;
+    int nb = y264_cabac_bytes(&c);
+    for (int i = -1; i < nb; i++) fold(buf[i]);
+    for (int i = 0; i < Y264_CABAC_CTX; i++) fold(c.ctx[i]);
+    return nb;
+}
+
+static int hash_gate(void) {
+    GUARDED(buf, 1 << 20);
+    const uint32_t seed = rng;
+    uint64_t all = 0;
+    for (int run = 0; run < 9; run++) {
+        int n = drive(buf, NULL, run);
+        uint64_t h = H;
+        all = all * 31 + h;
+        if (drive(buf, buf + n, run) != n || H != h) {
+            printf("FAIL hash run %d: a buffer of %d bytes changed the output\n", run, n);
+            return 1;
+        }
+        buf[n - 1] = buf[n] = 0x77;
+        if (drive(buf, buf + n - 1, run) != -1 || buf[n - 1] != 0x77 || buf[n] != 0x77) {
+            printf("FAIL hash run %d: a buffer of %d bytes, one short, not refused\n", run, n - 1);
+            return 1;
+        }
+    }
+    const uint64_t golden = 0x192591ea2632413full;
+    if (all != golden) {
+        printf("FAIL hash 0x%016llx != golden 0x%016llx\n", (unsigned long long)all,
+               (unsigned long long)golden);
+        return 1;
+    }
+    rng = seed;
+    printf("cabac hash gate: OK\n");
+    return 0;
+}
+
 int main(void) {
+    if (hash_gate()) return 1;
+
     enum { N = 20000 };
     static int ctxs[N], bins[N], kinds[N];   /* kind: 0 decision, 1 bypass, 2 terminate(0) */
     y264_cabac_t c;
@@ -355,7 +464,7 @@ int main(void) {
         for (int i = 0; i < 80; i++) bin[i] = nextr() & 1;
         for (int k = 0; k < 3; k++) {
             y264_cabac_t o;
-            y264_cabac_init_engine(&o, b);
+            y264_cabac_init_engine(&o, b + 1);      /* a carry can touch the byte before */
             if (k) y264_cabac_set_end(&o, b + len - (k - 1));
             for (int i = 0; i < 40 + n % 40; i++) y264_cabac_encode_bypass(&o, bin[i]);
             y264_cabac_encode_terminate(&o, 1);
