@@ -3962,6 +3962,27 @@ static size_t nal_wire_size(yah264_encoder_t *e, int type, size_t rbsp_size, siz
     return rbsp_size + (size_t)RCR_VAL(e->rcr, RCR_NALEMU, (double)(n - rbsp_size));
 }
 
+/* room for one more NAL of up to `need` bytes at `off` */
+static int out_reserve(yah264_encoder_t *e, size_t off, size_t need)
+{
+    if (e->nal_count >= e->nal_cap) {
+        yah264_nal_t *q = realloc(e->nal, 2 * (size_t)e->nal_cap * sizeof *q);
+        if (!q) { e->short_mem = 1; return -1; }
+        e->nal = q;
+        e->nal_cap *= 2;
+    }
+    if (e->out_cap - off < need) {
+        size_t cap = 2 * (off + need), at = 0;
+        uint8_t *q = realloc(e->out, cap);
+        if (!q) { e->short_mem = 1; return -1; }
+        e->out = q;
+        e->out_cap = cap;
+        for (int i = 0; i < e->nal_count; at += e->nal[i++].size)
+            e->nal[i].payload = q + at;
+    }
+    return 0;
+}
+
 static int append_nal_raw(yah264_encoder_t *e, size_t *off, int ref_idc, int type,
                           const uint8_t *rbsp, size_t rbsp_size)
 {
@@ -3982,15 +4003,14 @@ static int append_nal_raw(yah264_encoder_t *e, size_t *off, int ref_idc, int typ
         else e->hrd_au_bytes += m;
         return 0;
     }
+    if (out_reserve(e, *off, 5 + rbsp_size + rbsp_size / 2 + 1) < 0)
+        return -1;
     size_t n = unsafe_no_nal()
-             ? (e->out_cap - *off < 5 + rbsp_size + rbsp_size / 2 + 1 ? 0 : rbsp_size + 5)
+             ? rbsp_size + 5
              : y264_nal_write(e->out + *off, e->out_cap - *off,
                              ref_idc, type, rbsp, rbsp_size);
     if (n == 0)
         return -1;
-    if (e->nal_count >= e->nal_cap)
-        return -1;                      /* never write past the array: it is
- * immediately followed by nal_count */
     size_t wire = nal_wire_size(e, type, rbsp_size, n);
     yah264_nal_t *nl = &e->nal[e->nal_count++];
     nl->type = type;
@@ -17005,6 +17025,7 @@ int yah264_encoder_encode(yah264_encoder_t *e, yah264_nal_t **nal, int *count,
     if (g_tprof_on > 0) { g_enc_calls++; if (!pic) g_enc_null_calls++; }
     double t0 = g_tprof_on > 0 ? tprof_ms() : 0;  /* time inside the call vs the open-to-close wall */
     int r = yah264_encoder_encode_inner(e, nal, count, pic);
+    if (e && nal) *nal = e->nal;                    /* the list can move as it grows */
     if (g_tprof_on > 0) g_enc_inside_ms += tprof_ms() - t0;
     if (e && atomic_load_explicit(&e->oom, memory_order_relaxed)) {
         e->short_mem = 1;
@@ -17029,7 +17050,6 @@ static int yah264_encoder_encode_inner(yah264_encoder_t *e, yah264_nal_t **nal, 
         return -1;
     e->nal_count = 0;
     size_t off = 0;
-    *nal = e->nal;
     /* Deferred-NAL contract : the previous call's last entropy emit
  * may still be in flight here. It is NOT drained at entry -- emit_frame_w2
  * retires it after this call's analyze (full overlap), appending its NAL to

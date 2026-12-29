@@ -1340,25 +1340,8 @@ struct yah264_encoder {
     uint8_t *out;
     size_t   out_cap;
 
-    /* Worst case per call. At depth 2 it is a deferred prior emit + ONE
- * drained staircase burst (anchor + up to 8 stashed B NALs) + this call's
- * own serial output -- drain(9) + flush_buffered_p(7) + the IDR (1) + a W2
- * pending (1) = 18, which 24 covers.
- *
- * Width K retires up to K bursts in ONE call (the terminal flush, and any
- * site whose meaning is "nothing may be in flight past here"), so the drain
- * term is K*9 = 27 at K=3 and the ceiling is 36. This is a real API-visible
- * bound, not a formality: a 24-entry array is hit exactly by three
- * bframes-7 bursts, and with no bounds check append_nal writes through
- * nal[24] into nal_count itself, so the encoder silently returns a short
- * stream with a success code. append_nal refuses past the end; this is
- * sized so it never has to.
- *
- * Every term above counts PICTURES, and --slices makes a picture N NAL
- * units, so the array is allocated at open as 48 * nslices (plus the
- * parameter sets, the SEI and the delimiter, which ride the same call as
- * the IDR). Heap rather than a member for that reason alone: the bound is
- * no longer a constant. */
+    /* the call's NAL list. it and `out` grow as a call needs: one call can
+     * return several mini-GOPs */
     yah264_nal_t *nal;
     int           nal_cap;
     int           nal_count;
