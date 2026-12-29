@@ -18,6 +18,7 @@
 #include "../dsp/transform.h"
 #include <stdlib.h>
 #include "../common/ledger.h"
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -896,15 +897,10 @@ static int est_decision(uint8_t *st, int bin)
     return (int)(e >> 8);
 }
 
-/* est_decision split into its two halves, for callers that hoist the cost of a
- * read-only context (bits only) or fold a known-bin transition (state only). */
+/* est_decision's cost alone, for a context that is only read */
 static inline int est_bits_noup(uint8_t st, int bin)
 {
     return (int)(est_tab[st][bin] >> 8);
-}
-static inline uint8_t ctx_next(uint8_t st, int bin)
-{
-    return (uint8_t)est_tab[st][bin];
 }
 
 /* UEG0 suffix bits (x256) for abs level a >= 15: val = a - 15, all bypass. */
@@ -1008,22 +1004,16 @@ long y264_cabac_residual_bits(const y264_cabac_t *c, int cat, const dctcoef *l,
 
 /* --- single-forward-Viterbi RDOQ: the CABAC trellis quantiser --- */
 
-/* One entry in the shared decision chain: a NONZERO abs level chosen at scan
- * position `pos`, plus the index of the rest of the chain (toward higher scan
- * positions). Zero decisions (drops, forced drops) are implicit -- they append
- * nothing and leave the path's chain head unchanged, so the caller zero-fills
- * absout and writes only the chain's entries. Entry 0 terminates every chain
- * (nxt == 0). Unlike a one-entry-per-position chain, sparse blocks (the
- * common case) touch the tree only at their coded coefficients. */
-typedef struct { uint16_t nxt; uint16_t lev; uint16_t pos; } tr_level;
-
-/* One lattice state: the best path so far that ends in a given tally class
- * (see GT1FLAG_INC), its cost, its decision-chain head, and the context
- * states the path itself has moved. From the class rules, a path codes most
- * level contexts at most once, so their block-initial state lst0[] prices
- * them: bin 0 in classes 0..2 (each class is left as soon as it codes), and
- * the prefix in classes 0..6 (classes 0..3 code it only on the move to 4;
- * 4, 5 and 6 code it only on the move up). Two contexts repeat on a path:
+/* The lattice's states: the best path so far that ends in each tally class
+ * (see GT1FLAG_INC), as its cost and a packed word
+ *   chain << 16 | flag << 8 | run
+ * chain heads the path's nonzero levels in the decision tree, 0 for none; the
+ * other two are the context states the path itself has moved. From the class
+ * rules, a path codes most level contexts at most once, so their block-initial
+ * state lst0[] prices them: bin 0 in classes 0..2 (each class is left as soon
+ * as it codes), and the prefix in classes 0..6 (classes 0..3 code it only on
+ * the move to 4; 4, 5 and 6 code it only on the move up). Two contexts repeat
+ * on a path:
  *   flag  the bin-0 context of class 3 (inc 4: a run of ones loops there)
  *         or of classes 4..7 (inc 0, shared by all four). The two never
  *         meet on one path: entering class 4 starts flag at lst0[0].
@@ -1031,412 +1021,239 @@ typedef struct { uint16_t nxt; uint16_t lev; uint16_t pos; } tr_level;
  *         level > 1). It starts at lst0[9] on entry from class 6, or, for
  *         4:2:2 chroma DC where classes 6 and 7 share inc 8, at the state
  *         class 6's prefix left behind.
- * flag is valid in classes 3..7 and run in class 7 only; nothing else is
- * written or read. */
-typedef struct {
-    long    cost;
-    int32_t chain;
-    uint8_t flag;
-    uint8_t run;
-} rq_state;
+ * A class no path has reached costs about TR_FAR, far above any real path. */
+typedef struct { long cost[8]; uint32_t pay[8]; } tr_lat;
+#define TR_FAR (LONG_MAX / 2)
 
-/* Shared Viterbi over the 8 tally classes, reverse scan. Per position the
- * per-transition work is specialized on the candidate magnitude -- drop
- * (a==0), one (a==1: bin 0 only), big (a>1: bin 0 + prefix via the
- * unary_tab) -- with the class loop unrolled so whether a class prices
- * from lst0, its flag or its run is resolved at compile time, and the
- * per-position invariants (sig/last flag costs, candidate distortions,
- * lst0-priced bin 0 and prefix costs) hoisted out of the class loop.
- * `sst`/`ltt` hold the n read-only sig/last context states; `run_shared` is
- * set for 4:2:2 chroma DC, where class 7's prefix continues class 6's
- * context. Picks the winner among the live end classes (zero_cost on the
- * all-zero class 0, coded_cost on the rest) and returns its chain head in
- * `tree` for the caller to walk. */
-/* Psy-in-Viterbi: psyp[i] = sign(coef) x
- * fdct(pred) per scan position, psy256 the strength. Each candidate level l
- * carries -psy256*|psyp[i] + unq(l)| -- the reconstruction-spectrum AC reward
- * expressed in the trellis's own fdct/unquant domain, where it is separable
- * per coefficient (the greedy's clip is the only coupling it drops).
- * Positions i < psy_lo (the DC of full-block cats) and forced-drop runs take
- * no term; a dropped run's |psyp[i]| is the same constant on every path, so
- * the argmin -- and the run batching above -- are untouched. psyp == NULL is
- * the shipped path, bit-identical. */
+/* A tree entry is one nonzero level: rest of the chain | level << 16 |
+ * position << 32. Dropped positions append nothing. */
+#define TR_ENT(i_, a_) ((uint64_t)(uint32_t)(i_) << 32 | (uint64_t)(uint16_t)(a_) << 16)
+#define TR_MAX(n_)     (1 + 20 * (n_))    /* 20 candidates a position at most */
+
+/* the cheaper of a path and a new one; a tie keeps the old */
+static inline void tr_take(long *c, uint32_t *p, long c1, uint32_t p1)
+{
+    long c0 = *c;
+    uint32_t p0 = *p;
+    *p = c1 < c0 ? p1 : p0;
+    *c = c1 < c0 ? c1 : c0;
+}
+
+/* One level > 1: distortion, prefix row and bypass suffix. */
+typedef struct { long d, sfx; int p; uint64_t ent; } tr_big;
+
+static inline tr_big tr_big_of(int i, int a, long d)
+{
+    tr_big b = { d, a >= 15 ? ueg0_bits(a - 15) : 0, a < 15 ? a - 1 : 14, TR_ENT(i, a) };
+    return b;
+}
+
+/* Shared Viterbi over the 8 tally classes, reverse scan over the nonzero
+ * positions `nz`, with every accept a select. The magnitude of a level > 1
+ * and the class it is coded from add up separately (class 7 apart), so the
+ * cheaper magnitude is picked once per prefix context and classes 0..3 are
+ * reduced to one best way into class 4. `z` holds the running sum of the
+ * significant=0 costs over the scan: the zero levels between two nonzero ones
+ * cost a coded path a difference of two entries, and their distortion, the
+ * same on every path, is left out. `sst`/`ltt` hold the sig/last context
+ * states; `run_shared` is set for 4:2:2 chroma DC. Picks the winner over the
+ * end classes (zero_cost on the all-zero class 0, coded_cost on the rest) and
+ * returns its chain head in `tree` for the caller to walk.
+ *
+ * Ties keep the earlier writer, so a class takes its candidates in this
+ * order: source class ascending, lower level first, the psy raise last.
+ *
+ * Psy-in-Viterbi: psyp[i] = sign(coef) x fdct(pred) per scan position, psy256
+ * the strength. Each candidate level l carries -psy256*|psyp[i] + unq(l)| --
+ * the reconstruction-spectrum AC reward expressed in the trellis's own
+ * fdct/unquant domain, where it is separable per coefficient. Such a position
+ * also tries level q+1: without the reward it can never win. Positions
+ * i < psy_lo (the DC of full-block cats) and zero seeds take no term. */
 static int trellis_core(int n, const int *qn, const int *abscoef, const long *unmf,
                         const int *w2, long L, const uint8_t *lst0,
-                        const uint8_t *sst, const uint8_t *ltt, int run_shared,
-                        int psy256, const int *psyp, int psy_lo,
-                        long zero_cost, long coded_cost, tr_level *tree, int lastq)
+                        const uint8_t *sst, const uint8_t *ltt, const int *z,
+                        int run_shared, int psy256, const int *psyp, int psy_lo,
+                        long zero_cost, long coded_cost, uint64_t *tree, uint64_t nz)
 {
-    rq_state A[8], B[8], *prev = A, *cur = B;
+    tr_lat t;
+    uint32_t used = 1;
     /* the reward is linear in the coefficients and the distortion squared,
      * so above 8 bits the strength grows with the sample scale to keep the
      * 8-bit balance */
     psy256 <<= (Y264_BIT_DEPTH - 8);
-    prev[0].cost = 0;
-    prev[0].chain = 0;
-    tree[0].nxt = 0; tree[0].lev = 0; tree[0].pos = 0;
-    int used = 1;
-
-    /* Positions above the last nonzero naive level are forced drops while only
- * node 0 is live: they add the same distortion constant to every eventual
- * path (all paths descend from node 0's state there), so the argmin -- and
- * the coded output -- is unchanged by skipping them entirely. */
-    if (lastq < 0)                       /* the caller found no nonzero level */
+    if (!nz)
         return 0;
 
-    /* The most common block by far: one nonzero naive level, a 1, and no
- * psy term. Its lattice has two paths, drop (node 0) and keep (node 1,
- * from node 0), and the run below only charges the keep path its
- * significant=0 flags. This is that lattice in closed form, the same
- * integer sums in the same order, so the pick and the tie rule (node 0
- * wins a tie) are the general walk's. Any other nonzero level below
- * sends the block to the general walk. */
-    if (qn[lastq] == 1 && !psyp) {
-        int i = lastq;
-        long rbs = 0;
-        int k = i - 1;
-        while (k >= 0 && qn[k] == 0) {
-            rbs += est_bits_noup(sst[k], 0);
-            k--;
-        }
-        if (k < 0) {
-            long dz = (long)abscoef[i] * abscoef[i] * w2[i];
-            int unq = (int)((unmf[i] + 128) >> 8);
-            int d = abscoef[i] - unq;
-            long d1 = (long)d * d * w2[i];
-            long rl_last = 0;
-            if (i != n - 1)
-                rl_last = est_bits_noup(sst[i], 1) + est_bits_noup(ltt[i], 1);
-            long keep = d1 + L * (rl_last + est_bits_noup(lst0[1], 0) + 256);
-            if (i > 0) keep += L * rbs;
-            if (!(keep + coded_cost < dz + zero_cost))
-                return 0;
-            tree[1].nxt = 0; tree[1].lev = 1; tree[1].pos = (uint16_t)i;
-            return 1;
-        }
-    }
-
-    /* nodes 0..2 read their level>1 flag from a context no path can have
- * touched, so both answers cost a per-block constant */
-    int b0c[3][2];
+    for (int k = 0; k < 8; k++) { t.cost[k] = TR_FAR; t.pay[k] = 0; }
+    t.cost[0] = 0;
+    long b0[3], b1[3];                  /* bin 0 = 0 and = 1 in classes 0..2 */
     for (int k = 0; k < 3; k++) {
-        b0c[k][0] = est_bits_noup(lst0[k + 1], 0);
-        b0c[k][1] = est_bits_noup(lst0[k + 1], 1);
+        b0[k] = L * est_bits_noup(lst0[k + 1], 0);
+        b1[k] = L * est_bits_noup(lst0[k + 1], 1);
     }
+    const uint32_t flag3 = (uint32_t)lst0[4] << 8, flag4 = (uint32_t)lst0[0] << 8;
 
-/* accept a NONZERO-level transition (from class j, abs level a > 0, moved
- * context states fl_/rn_) into class d; only the fields class d keeps are
- * stored. Ties keep the earlier writer, so transition order must stay j
- * ascending with the lower candidate first */
-#define TACC(d, j, a, fl_, rn_, sc_) do { \
-        long _s = (sc_); \
-        if (!((cl >> (d)) & 1u) || _s < cur[d].cost) { \
-            cl |= 1u << (d); \
-            cur[d].cost = _s; \
-            if ((d) >= 3) cur[d].flag = (fl_); \
-            if ((d) == 7) cur[d].run = (rn_); \
-            tree[used].nxt = (uint16_t)prev[j].chain; \
-            tree[used].lev = (uint16_t)(a); \
-            tree[used].pos = (uint16_t)i; \
-            cur[d].chain = used++; \
-        } \
+#define T_KEEP(ent_, pay_) (tree[used] = (ent_) | (pay_) >> 16, used++ << 16)
+#define T_DIST(a_, dd_) do { \
+        int u_ = (int)((unmf[i] * (a_) + 128) >> 8), e_ = abscoef[i] - u_; \
+        dd_ = (long)e_ * e_ * w2[i]; \
+        if (psy) dd_ -= (long)psy256 * labs((long)psyp[i] + u_); \
     } while (0)
+/* a level > 1 priced at prefix context k_ */
+#define T_BIG(b_, k_) ((b_).d + L * ((unary_tab[(b_).p][lst0[k_]] >> 8) + (b_).sfx))
 
-/* drop at a live class j >= 1: distortion + significant=0, contexts unchanged;
- * zero levels are implicit in the chain, so no tree entry is appended */
-#define T_DROP(j) do { \
-        long _s = prev[j].cost + dz + L * cs0; \
-        if (!((cl >> (j)) & 1u) || _s < cur[j].cost) { \
-            cl |= 1u << (j); \
-            cur[j].cost = _s; \
-            if ((j) >= 3) cur[j].flag = prev[j].flag; \
-            if ((j) == 7) cur[j].run = prev[j].run; \
-            cur[j].chain = prev[j].chain; \
-        } \
-    } while (0)
+    int h = 63 - __builtin_clzll(nz), low = 1, high = 0;
+    for (; nz; nz ^= 1ull << h) {
+        int i = 63 - __builtin_clzll(nz), q = qn[i];
+        int psy = psyp && i >= psy_lo;
+        long cs1 = est_bits_noup(sst[i], 1);
+        /* flags and sign of a kept level: the path's first, or a later one
+         * with the zero levels before it; and a dropped level's flag */
+        long first = L * ((i != n - 1 ? cs1 + est_bits_noup(ltt[i], 1) : 0) + 256);
+        long mid   = L * (z[h] - z[i + 1] + cs1 + est_bits_noup(ltt[i], 0) + 256);
+        long drop  = L * (z[h] - z[i]);
+        h = i;
 
-/* keep at magnitude 1: bin 0 = 0. Classes 0..2 price it at lst0 (b0c) and
- * the move 2 -> 3 starts flag at inc 4's initial state; classes >= 3 price
- * and advance their flag */
-#define T_ONE(j, d1_, dst) do { \
-        long _r; \
-        uint8_t _f; \
-        if ((j) <= 2) { \
-            _r = ((j) == 0 ? rl_last : rl_mid) + b0c[(j) <= 2 ? (j) : 0][0]; \
-            _f = lst0[4]; \
-        } else { \
-            _r = rl_mid + est_bits_noup(prev[j].flag, 0); \
-            _f = ctx_next(prev[j].flag, 0); \
-        } \
-        TACC(dst, j, 1, _f, (j) == 7 ? prev[7].run : 0, \
-             prev[j].cost + (d1_) + L * (_r + 256)); \
-    } while (0)
-
-/* keep at magnitude a > 1: bin 0 = 1, then the prefix (table) plus any
- * bypass suffix. uini_ is the prefix cost at lst0 for classes <= 5; class 6
- * prices at lst0[8] and seeds run, class 7 prices and advances run. Classes
- * <= 3 land in class 4 with flag at inc 0's initial state */
-#define T_BIG(j, a_, d_, p_, sfx_, uini_, dst) do { \
-        long _r; \
-        uint8_t _f, _n = 0; \
-        if ((j) <= 2) { \
-            _r = ((j) == 0 ? rl_last : rl_mid) + b0c[(j) <= 2 ? (j) : 0][1] + (uini_); \
-            _f = lst0[0]; \
-        } else if ((j) == 3) { \
-            _r = rl_mid + est_bits_noup(prev[3].flag, 1) + (uini_); \
-            _f = lst0[0]; \
-        } else { \
-            _r = rl_mid + est_bits_noup(prev[j].flag, 1); \
-            _f = ctx_next(prev[j].flag, 1); \
-            if ((j) <= 5) { \
-                _r += (uini_); \
-            } else if ((j) == 6) { \
-                _r += unary_tab[p_][lst0[8]] >> 8; \
-                _n = run_shared ? (uint8_t)unary_tab[p_][lst0[8]] : lst0[9]; \
-            } else { \
-                _r += unary_tab[p_][prev[7].run] >> 8; \
-                _n = (uint8_t)unary_tab[p_][prev[7].run]; \
-            } \
-        } \
-        TACC(dst, j, a_, _f, _n, prev[j].cost + (d_) + L * (_r + (sfx_) + 256)); \
-    } while (0)
-
-/* live = reached by some path this position; a node's fields are only read
- * while its bit is set, so nothing is reset between positions and the first
- * transition into a node is accepted outright */
-#define T_LIVE(j) ((pl >> (j)) & 1u)
-    unsigned pl = 1, cl;
-
-    int i = lastq;
-
-    /* The leading stretch of levels no larger than 1, without psy: only
- * nodes 0..3 can be live there and the transitions are the general
- * walk's q == 1 ones, in the same order. A loop of its own carries far
- * fewer values than the general one, which matters on targets with few
- * registers. The first larger level hands over to the general walk at
- * that position, with the nodes exactly as the general walk would hold
- * them. */
-    if (!psyp) {
-        while (i >= 0) {
-            int q = qn[i];
-            if (q > 1)
-                break;
-            if (q == 0) {               /* forced-drop run, as below */
-                long rbs = 0;
-                do {
-                    rbs += est_bits_noup(sst[i], 0);
-                    i--;
-                } while (i >= 0 && qn[i] == 0);
-                long rz = L * rbs;
-                for (unsigned m = pl & ~1u; m; m &= m - 1)
-                    prev[__builtin_ctz(m)].cost += rz;
-                continue;
-            }
-            cl = 0;
-            long rl_last = 0, rl_mid = 0, cs0 = 0;
-            if (i != n - 1) {
-                cs0 = est_bits_noup(sst[i], 0);
-                long cs1 = est_bits_noup(sst[i], 1);
-                rl_last = cs1 + est_bits_noup(ltt[i], 1);
-                rl_mid  = cs1 + est_bits_noup(ltt[i], 0);
-            }
-            long dz = (long)abscoef[i] * abscoef[i] * w2[i];
-            int unq = (int)((unmf[i] + 128) >> 8);
-            int d = abscoef[i] - unq;
-            long d1 = (long)d * d * w2[i];
-            if (T_LIVE(0)) {
-                cur[0].cost = prev[0].cost + dz;
-                cur[0].chain = prev[0].chain;
-                cl |= 1u;
-                T_ONE(0, d1, 1);
-            }
-            if (T_LIVE(1)) { T_DROP(1); T_ONE(1, d1, 2); }
-            if (T_LIVE(2)) { T_DROP(2); T_ONE(2, d1, 3); }
-            if (T_LIVE(3)) { T_DROP(3); T_ONE(3, d1, 3); }
-            rq_state *t = prev; prev = cur; cur = t;
-            pl = cl;
-            i--;
-        }
-    }
-
-    while (i >= 0) {
-        int q = qn[i];
-
-        if (q == 0) {
-            /* forced-drop run: nodes > 0 pay significant=0; nodes, contexts,
- * and chains are all unchanged (zero levels are implicit), so sum
- * the run's sig-flag bits first and update each node once -- no
- * generation swap, no per-position node loop, no tree traffic.
- * The run's distortion is left out: every live path pays it and
- * every later node descends from a live one, so it is the same
- * constant on every final score. Scores are integers and nothing
- * reads their value, only their order, so no pick or tie moves. */
-            long rbs = 0;
-            do {
-                rbs += est_bits_noup(sst[i], 0);
-                i--;
-            } while (i >= 0 && qn[i] == 0);
-            long rz = L * rbs;
-            for (unsigned m = pl & ~1u; m; m &= m - 1)
-                prev[__builtin_ctz(m)].cost += rz;
-            continue;
-        }
-
-        cl = 0;
-
-        /* sig/last flag costs: per position, independent of node and level
- * (the top scan position codes neither flag) */
-        long rl_last = 0, rl_mid = 0, cs0 = 0;
-        if (i != n - 1) {
-            cs0 = est_bits_noup(sst[i], 0);
-            long cs1 = est_bits_noup(sst[i], 1);
-            rl_last = cs1 + est_bits_noup(ltt[i], 1);
-            rl_mid  = cs1 + est_bits_noup(ltt[i], 0);
-        }
-
+        long c, dd = 0, d1 = 0, skip = 0;       /* a level 1's distortion; dropping the level */
+        uint32_t p;
+        const uint64_t one = TR_ENT(i, 1);
         if (q == 1) {
-            /* candidates {0, 1} */
-            long dz = (long)abscoef[i] * abscoef[i] * w2[i];
-            int unq = (int)((unmf[i] + 128) >> 8);
-            int d = abscoef[i] - unq;
-            long d1 = (long)d * d * w2[i];
-            if (psyp && i >= psy_lo) {
-                dz -= (long)psy256 * labs((long)psyp[i]);
-                d1 -= (long)psy256 * labs((long)psyp[i] + unq);
+            T_DIST(1, d1);
+            dd = (long)abscoef[i] * abscoef[i] * w2[i];
+            if (psy) dd -= (long)psy256 * labs((long)psyp[i]);
+            skip = drop + dd;
+        }
+
+/* a level 1 (or a dropped one) that stays in class j_ */
+#define T_ONE(j_) do { \
+        uint32_t e_ = est_tab[(uint8_t)(t.pay[j_] >> 8)][0]; \
+        if (q == 1) tr_take(&c, &p, t.cost[j_] + skip, t.pay[j_]); \
+        tr_take(&c, &p, t.cost[j_] + mid + L * (e_ >> 8) + d1, \
+                T_KEEP(one, t.pay[j_]) | (e_ & 0xff) << 8 | (t.pay[j_] & 0xff)); \
+    } while (0)
+/* the cheaper of levels x_ and y_ into class d_, from a path at from_, pay_ */
+#define T_STEP(d_, from_, pay_, flag_, x_, y_) do { \
+        long a_ = T_BIG(x_, (d_) + 1), c_ = T_BIG(y_, (d_) + 1); \
+        uint64_t t_ = (x_).ent, ty_ = (y_).ent; \
+        int p_ = (x_).p, py_ = (y_).p; \
+        t_ = c_ < a_ ? ty_ : t_; \
+        p_ = c_ < a_ ? py_ : p_; \
+        uint32_t r_ = (d_) < 7 ? 0 : !run_shared ? lst0[9] : (uint8_t)unary_tab[p_][lst0[8]]; \
+        tr_take(&c, &p, (from_) + (c_ < a_ ? c_ : a_), T_KEEP(t_, pay_) | (flag_) | r_); \
+    } while (0)
+#define T_UP(d_, x_, y_) T_STEP(d_, s1[(d_) - 5], t.pay[(d_) - 1], f1[(d_) - 5], x_, y_)
+/* a level > 1 that stays in class 7 */
+#define T_STAY7(b_) do { \
+        uint32_t u_ = unary_tab[(b_).p][(uint8_t)t.pay[7]]; \
+        tr_take(&c, &p, s1[3] + (b_).d + L * ((u_ >> 8) + (b_).sfx), \
+                T_KEEP((b_).ent, t.pay[7]) | f1[3] | (u_ & 0xff)); \
+    } while (0)
+#define T_CLASS(d_, body_) do { c = TR_FAR; p = 0; body_; t.cost[d_] = c; t.pay[d_] = p; } while (0)
+
+        /* classes top down in place: a path only ever moves up */
+        if (q > 1 || psy) {
+            long in4 = TR_FAR;          /* best way out of classes 0..3 to a level > 1 */
+            uint32_t in4p = 0;
+            if (low) {
+                in4 = t.cost[0] + first + b1[0]; in4p = t.pay[0];
+                for (int j = 1; j < 4; j++)
+                    tr_take(&in4, &in4p, t.cost[j] + mid
+                            + (j < 3 ? b1[j] : L * est_bits_noup((uint8_t)(t.pay[3] >> 8), 1)),
+                            t.pay[j]);
             }
-            if (T_LIVE(0)) {
-                /* node 0 stays all-zero: no flags, chain stays the zero loop */
-                cur[0].cost = prev[0].cost + dz;
-                cur[0].chain = prev[0].chain;
-                cl |= 1u;
-                T_ONE(0, d1, 1);
+            tr_big lo = { 0 }, hi = { 0 }, up = { 0 };
+            if (q > 1) {
+                T_DIST(q, d1);
+                lo = hi = tr_big_of(i, q, d1);
+                T_DIST(q - 1, d1);
+                if (q > 2) lo = tr_big_of(i, q - 1, d1);
             }
-            if (T_LIVE(1)) { T_DROP(1); T_ONE(1, d1, 2); }
-            if (T_LIVE(2)) { T_DROP(2); T_ONE(2, d1, 3); }
-            if (T_LIVE(3)) { T_DROP(3); T_ONE(3, d1, 3); }
-            if (T_LIVE(4)) { T_DROP(4); T_ONE(4, d1, 4); }
-            if (T_LIVE(5)) { T_DROP(5); T_ONE(5, d1, 5); }
-            if (T_LIVE(6)) { T_DROP(6); T_ONE(6, d1, 6); }
-            if (T_LIVE(7)) { T_DROP(7); T_ONE(7, d1, 7); }
-            if (psyp && i >= psy_lo) {
-                /* psy-armed UP candidate (level 2): the greedy's deadzone-
- * recovery move -- raise a level away from zero to keep AC
- * energy. Without a reward it can never win, which is why the
- * base candidate set stops at qn; with one it is where the
- * calm-textured class's whole win lives. Added last, so
- * strict-< tie-breaks keep the base candidates. */
-                int unq2 = (int)((unmf[i] * 2 + 128) >> 8);
-                int d2i = abscoef[i] - unq2;
-                long d2 = (long)d2i * d2i * w2[i]
-                        - (long)psy256 * labs((long)psyp[i] + unq2);
-                long u25 = unary_tab[1][lst0[5]] >> 8;
-                long u26 = unary_tab[1][lst0[6]] >> 8;
-                long u27 = unary_tab[1][lst0[7]] >> 8;
-                if (T_LIVE(0)) T_BIG(0, 2, d2, 1, 0, u25, 4);
-                if (T_LIVE(1)) T_BIG(1, 2, d2, 1, 0, u25, 4);
-                if (T_LIVE(2)) T_BIG(2, 2, d2, 1, 0, u25, 4);
-                if (T_LIVE(3)) T_BIG(3, 2, d2, 1, 0, u25, 4);
-                if (T_LIVE(4)) T_BIG(4, 2, d2, 1, 0, u26, 5);
-                if (T_LIVE(5)) T_BIG(5, 2, d2, 1, 0, u27, 6);
-                if (T_LIVE(6)) T_BIG(6, 2, d2, 1, 0, 0, 7);
-                if (T_LIVE(7)) T_BIG(7, 2, d2, 1, 0, 0, 7);
+            if (psy) {
+                long d;
+                T_DIST(q + 1, d);
+                up = tr_big_of(i, q + 1, d);
             }
-        } else {
-            int unq = (int)((unmf[i] * (q - 1) + 128) >> 8);
-            int d = abscoef[i] - unq;
-            long dlo = (long)d * d * w2[i];
-            int unq_lo = unq;
-            unq = (int)((unmf[i] * q + 128) >> 8);
-            d = abscoef[i] - unq;
-            long dhi = (long)d * d * w2[i];
-            if (psyp && i >= psy_lo) {
-                dlo -= (long)psy256 * labs((long)psyp[i] + unq_lo);
-                dhi -= (long)psy256 * labs((long)psyp[i] + unq);
+            if (high) {
+                uint32_t f1[4];         /* bin 0 = 1 from classes 4..7 */
+                long s1[4];
+                for (int j = 0; j < 4; j++) {
+                    uint32_t e = est_tab[(uint8_t)(t.pay[j + 4] >> 8)][1];
+                    s1[j] = t.cost[j + 4] + mid + L * (e >> 8);
+                    f1[j] = (e & 0xff) << 8;
+                }
+                T_CLASS(7, {
+                    if (q > 1) T_UP(7, lo, hi);
+                    if (q <= 2) T_ONE(7);
+                    if (q > 2) T_STAY7(lo);
+                    if (q > 1) T_STAY7(hi);
+                    if (psy) { T_UP(7, up, up); T_STAY7(up); }
+                });
+                T_CLASS(6, {
+                    if (q > 1) T_UP(6, lo, hi);
+                    if (q <= 2) T_ONE(6);
+                    if (psy) T_UP(6, up, up);
+                });
+                T_CLASS(5, {
+                    if (q > 1) T_UP(5, lo, hi);
+                    if (q <= 2) T_ONE(5);
+                    if (psy) T_UP(5, up, up);
+                });
             }
-            int phi = q - 1 < 14 ? q - 1 : 14;
-            long sfhi = q >= 15 ? ueg0_bits(q - 15) : 0;
-            long uh5 = unary_tab[phi][lst0[5]] >> 8;
-            long uh6 = unary_tab[phi][lst0[6]] >> 8;
-            long uh7 = unary_tab[phi][lst0[7]] >> 8;
-            if (q == 2) {
-                /* candidates {1, 2} */
-                if (T_LIVE(0)) { T_ONE(0, dlo, 1); T_BIG(0, 2, dhi, 1, 0, uh5, 4); }
-                if (T_LIVE(1)) { T_ONE(1, dlo, 2); T_BIG(1, 2, dhi, 1, 0, uh5, 4); }
-                if (T_LIVE(2)) { T_ONE(2, dlo, 3); T_BIG(2, 2, dhi, 1, 0, uh5, 4); }
-                if (T_LIVE(3)) { T_ONE(3, dlo, 3); T_BIG(3, 2, dhi, 1, 0, uh5, 4); }
-                if (T_LIVE(4)) { T_ONE(4, dlo, 4); T_BIG(4, 2, dhi, 1, 0, uh6, 5); }
-                if (T_LIVE(5)) { T_ONE(5, dlo, 5); T_BIG(5, 2, dhi, 1, 0, uh7, 6); }
-                if (T_LIVE(6)) { T_ONE(6, dlo, 6); T_BIG(6, 2, dhi, 1, 0, 0, 7); }
-                if (T_LIVE(7)) { T_ONE(7, dlo, 7); T_BIG(7, 2, dhi, 1, 0, 0, 7); }
-            } else {
-                /* candidates {q-1, q}, both > 1 */
-                int alo = q - 1;
-                int plo = q - 2 < 14 ? q - 2 : 14;
-                long sflo = alo >= 15 ? ueg0_bits(alo - 15) : 0;
-                long ul5 = unary_tab[plo][lst0[5]] >> 8;
-                long ul6 = unary_tab[plo][lst0[6]] >> 8;
-                long ul7 = unary_tab[plo][lst0[7]] >> 8;
-                if (T_LIVE(0)) { T_BIG(0, alo, dlo, plo, sflo, ul5, 4);
-                                 T_BIG(0, q, dhi, phi, sfhi, uh5, 4); }
-                if (T_LIVE(1)) { T_BIG(1, alo, dlo, plo, sflo, ul5, 4);
-                                 T_BIG(1, q, dhi, phi, sfhi, uh5, 4); }
-                if (T_LIVE(2)) { T_BIG(2, alo, dlo, plo, sflo, ul5, 4);
-                                 T_BIG(2, q, dhi, phi, sfhi, uh5, 4); }
-                if (T_LIVE(3)) { T_BIG(3, alo, dlo, plo, sflo, ul5, 4);
-                                 T_BIG(3, q, dhi, phi, sfhi, uh5, 4); }
-                if (T_LIVE(4)) { T_BIG(4, alo, dlo, plo, sflo, ul6, 5);
-                                 T_BIG(4, q, dhi, phi, sfhi, uh6, 5); }
-                if (T_LIVE(5)) { T_BIG(5, alo, dlo, plo, sflo, ul7, 6);
-                                 T_BIG(5, q, dhi, phi, sfhi, uh7, 6); }
-                if (T_LIVE(6)) { T_BIG(6, alo, dlo, plo, sflo, 0, 7);
-                                 T_BIG(6, q, dhi, phi, sfhi, 0, 7); }
-                if (T_LIVE(7)) { T_BIG(7, alo, dlo, plo, sflo, 0, 7);
-                                 T_BIG(7, q, dhi, phi, sfhi, 0, 7); }
-            }
-            if (psyp && i >= psy_lo) {
-                /* psy-armed UP candidate (level q+1); see the q==1 case. */
-                int aup = q + 1;
-                int unqu = (int)((unmf[i] * aup + 128) >> 8);
-                int du_ = abscoef[i] - unqu;
-                long dup = (long)du_ * du_ * w2[i]
-                         - (long)psy256 * labs((long)psyp[i] + unqu);
-                int pup = aup - 1 < 14 ? aup - 1 : 14;
-                long sfup = aup >= 15 ? ueg0_bits(aup - 15) : 0;
-                long uu5 = unary_tab[pup][lst0[5]] >> 8;
-                long uu6 = unary_tab[pup][lst0[6]] >> 8;
-                long uu7 = unary_tab[pup][lst0[7]] >> 8;
-                if (T_LIVE(0)) T_BIG(0, aup, dup, pup, sfup, uu5, 4);
-                if (T_LIVE(1)) T_BIG(1, aup, dup, pup, sfup, uu5, 4);
-                if (T_LIVE(2)) T_BIG(2, aup, dup, pup, sfup, uu5, 4);
-                if (T_LIVE(3)) T_BIG(3, aup, dup, pup, sfup, uu5, 4);
-                if (T_LIVE(4)) T_BIG(4, aup, dup, pup, sfup, uu6, 5);
-                if (T_LIVE(5)) T_BIG(5, aup, dup, pup, sfup, uu7, 6);
-                if (T_LIVE(6)) T_BIG(6, aup, dup, pup, sfup, 0, 7);
-                if (T_LIVE(7)) T_BIG(7, aup, dup, pup, sfup, 0, 7);
+            T_CLASS(4, {
+                if (low && q > 1) T_STEP(4, in4, in4p, flag4, lo, hi);
+                if (high && q <= 2) T_ONE(4);
+                if (low && psy) T_STEP(4, in4, in4p, flag4, up, up);
+            });
+            high = 1;
+        } else if (high) {
+            /* each class picks between dropping and keeping the 1 on its own */
+            for (int j = 4; j < 8; j++) {
+                uint32_t e = est_tab[(uint8_t)(t.pay[j] >> 8)][0], old = t.pay[j];
+                long keep = mid + L * (e >> 8) + d1;
+                uint32_t pk = T_KEEP(one, old) | (e & 0xff) << 8 | (old & 0xff);
+                t.pay[j] = keep < skip ? pk : old;
+                t.cost[j] += keep < skip ? keep : skip;
             }
         }
-        rq_state *t = prev; prev = cur; cur = t;
-        pl = cl;
-        i--;
+        if (low && q <= 2) {
+            T_CLASS(3, {
+                tr_take(&c, &p, t.cost[2] + mid + b0[2] + d1, T_KEEP(one, t.pay[2]) | flag3);
+                T_ONE(3);
+            });
+            T_CLASS(2, {
+                tr_take(&c, &p, t.cost[1] + mid + b0[1] + d1, T_KEEP(one, t.pay[1]));
+                if (q == 1) tr_take(&c, &p, t.cost[2] + skip, t.pay[2]);
+            });
+            T_CLASS(1, {
+                tr_take(&c, &p, t.cost[0] + first + b0[0] + d1, T_KEEP(one, 0));
+                if (q == 1) tr_take(&c, &p, t.cost[1] + skip, t.pay[1]);
+            });
+            t.cost[0] = q == 1 ? t.cost[0] + dd : TR_FAR;
+        } else if (low) {
+            for (int j = 0; j < 4; j++) t.cost[j] = TR_FAR;
+            low = 0;
+        }
     }
-
-#undef TACC
-#undef T_DROP
-#undef T_ONE
+#undef T_KEEP
+#undef T_DIST
 #undef T_BIG
-#undef T_LIVE
+#undef T_ONE
+#undef T_STEP
+#undef T_UP
+#undef T_STAY7
+#undef T_CLASS
 
-    /* the winner over the live end nodes: node 0 (all zero) pays zero_cost,
-     * every coded node coded_cost; ties keep node 0, then the lower node.
-     * Returns its chain head, 0 for the all-zero block. */
-    int have = pl & 1u, best_l = 0;
-    long best = have ? prev[0].cost + zero_cost : 0;
-    for (unsigned m = pl & ~1u; m; m &= m - 1) {
-        int j = __builtin_ctz(m);
-        long jc = prev[j].cost + coded_cost;
-        if (!have || jc < best) { best = jc; best_l = prev[j].chain; have = 1; }
+    /* ties keep class 0, then the lower class */
+    coded_cost += L * z[h];
+    long best = t.cost[0] + zero_cost;
+    uint32_t best_p = 0;
+    for (int j = 1; j < 8; j++) {
+        long s = t.cost[j] + coded_cost;
+        uint32_t p = t.pay[j];
+        best_p = s < best ? p : best_p;
+        best = s < best ? s : best;
     }
-    return best_l;
+    return (int)(best_p >> 16);
 }
 
 /* RD-optimal quantization of one 4x4-family block (ctxBlockCat 1/2/4) via a
@@ -1466,16 +1283,18 @@ void y264_cabac_trellis_4x4(const y264_cabac_t *c, int cat, int nza, int nzb,
     const uint8_t *lst0 = c->ctx + LVL_OFF[cat];
     const uint8_t *sst = c->ctx + SIG_OFF[cat], *ltt = c->ctx + LAST_OFF[cat];
 
-    tr_level tree[1 + 16 * 16];          /* <= 16 accepts per scan position */
-    int lastq = n - 1;
-    while (lastq >= 0 && qn[lastq] == 0) lastq--;
+    uint64_t tree[TR_MAX(16)], nz = 0;
+    for (int i = 0; i < n; i++) nz |= (uint64_t)(qn[i] != 0) << i;
+    int z[17];
+    z[0] = 0;
+    for (int i = 0; i < 16; i++) z[i + 1] = z[i] + est_bits_noup(sst[i], 0);
 
     /* coded_block_flag: all-zero (node 0) vs any coded path (nodes 1..7) */
     uint8_t cbf = c->ctx[CBF_BASE[cat] + 2 * (nzb ? 1 : 0) + (nza ? 1 : 0)];
-    int idx = trellis_core(n, qn, abscoef, unmf, w2, L, lst0, sst, ltt,
+    int idx = trellis_core(n, qn, abscoef, unmf, w2, L, lst0, sst, ltt, z,
                            cat == 5, psy256, psyp, psy_lo,
                            L * est_bits_noup(cbf, 0), L * est_bits_noup(cbf, 1),
-                           tree, lastq);
+                           tree, nz);
 
     /* the chain holds only the path's nonzero levels (position-tagged);
  * every other position stays at the zero fill; chain 0 = all zero. The
@@ -1483,8 +1302,8 @@ void y264_cabac_trellis_4x4(const y264_cabac_t *c, int cat, int nza, int nzb,
     if (n == 16)      memset(absout, 0, 16 * sizeof(int));
     else if (n == 15) memset(absout, 0, 15 * sizeof(int));
     else for (int i = 0; i < n; i++) absout[i] = 0;
-    for (; idx; idx = tree[idx].nxt)
-        absout[tree[idx].pos] = tree[idx].lev;
+    for (; idx; idx = (uint16_t)tree[idx])
+        absout[tree[idx] >> 32] = (uint16_t)(tree[idx] >> 16);
 }
 
 /* significant_coeff_flag / last_significant_coeff_flag ctxIdxInc maps for the
@@ -1578,25 +1397,24 @@ void y264_cabac_trellis_8x8(const y264_cabac_t *c, long lambda, const int *qn,
 
     /* per-position sig/last context states via the Table 9-43 maps; the top
  * position (63) codes neither flag, so its slot is never read live */
-    /* Only positions up to the last nonzero seed level are ever read: the
- * lattice skips everything above it (see trellis_core). */
-    int lastq = nz ? 63 - __builtin_clzll(nz) : -1;
     uint8_t sst[64], ltt[64];
-    int ng = lastq < 63 ? lastq + 1 : 63;
-    for (int i = 0; i < ng; i++) {
+    int z[65], ng = nz ? 64 - __builtin_clzll(nz) : 0;
+    z[0] = z[64] = 0;
+    sst[63] = ltt[63] = 0;
+    for (int i = 0; i < ng && i < 63; i++) {
         sst[i] = c->ctx[402 + SIG8[i]];
         ltt[i] = c->ctx[417 + LAST8[i]];
+        z[i + 1] = z[i] + est_bits_noup(sst[i], 0);
     }
-    sst[63] = ltt[63] = 0;
 
-    tr_level tree[1 + 16 * 64];
+    uint64_t tree[TR_MAX(64)];
     /* no coded_block_flag: best over all nodes (node 0 = all-zero, 0 bits) */
-    int idx = trellis_core(n, qn, abscoef, unmf, w2, L, lst0, sst, ltt, 0, psy256, psyp,
-                           psy_lo, 0, 0, tree, lastq);
+    int idx = trellis_core(n, qn, abscoef, unmf, w2, L, lst0, sst, ltt, z, 0, psy256, psyp,
+                           psy_lo, 0, 0, tree, nz);
 
     memset(absout, 0, (size_t)n * sizeof(int));
-    for (; idx; idx = tree[idx].nxt)
-        absout[tree[idx].pos] = tree[idx].lev;
+    for (; idx; idx = (uint16_t)tree[idx])
+        absout[tree[idx] >> 32] = (uint16_t)(tree[idx] >> 16);
 }
 
 /* --- residual emit writers ---
