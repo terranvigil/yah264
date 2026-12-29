@@ -541,9 +541,12 @@ static double abr_scale_for(yah264_encoder_t *e, int type)
  * per 6 QP of downward extrapolation on static content). CJUMP: complexity
  * ratio past the calibrated content regime at which the burst gate goes
  * tight (the missed-cut / fade-end shape: the scale is calibrated on the old
- * regime and no multiplier covers the jump). */
+ * regime and no multiplier covers the jump). CLIMB: how far a frame has to
+ * pass the one that last started a warm-up to start it over: out of black the
+ * picture keeps changing, and a scale measured a burst ago is already short. */
 #define VBV_QPD   6
 #define VBV_CJUMP 4.0
+#define VBV_CLIMB 1.25
 /* capped CRF: an anchor planned this many QP under the last is measured. a
  * settled plan moves less than that */
 #define VBV_SEG_DROP 2.0
@@ -1143,6 +1146,19 @@ static int rcp_vbv_jump(const yah264_encoder_t *e, int type, double C)
     return e->bm_rvbv.have[type] && C > VBV_CJUMP * e->bm_rvbv.cplx[type];
 }
 
+/* 1 when a picture has outgrown the one that last started a warm-up */
+static int rcp_vbv_climb(const yah264_encoder_t *e, double C)
+{
+    return e->rcp_vbv_peak > 0 && C > VBV_CLIMB * e->rcp_vbv_peak;
+}
+
+/* after a jump the scales are relearned, so bursts stay serial. pass 2 measures
+ * every frame as it is, and nothing holds pass 1 to the buffer */
+static int rcp_vbv_rewarm(const yah264_encoder_t *e)
+{
+    return !e->tp_pass && atomic_load_explicit(&e->rcp_seq, memory_order_relaxed) < e->rcp_vbv_warm_to;
+}
+
 /* After a step of more than 3x. The retarget moves the operating point by
  * 6 log2(1/r), the move that is right when a frame's bits go as 1/qscale. On
  * real content they fall faster with the QP: foreman and bbb spend a tenth of
@@ -1501,6 +1517,10 @@ static void rcp_account(yah264_encoder_t *e, const struct rcp_pend *p)
  * frames carry almost no weight and the first real frame takes the scale. */
         double qs_bits = p->bits * qscale, cx = p->vcplx > 0 ? p->vcplx : 1.0;
         int jump = rcp_vbv_jump(e, p->type, p->vcplx);
+        if (jump || rcp_vbv_climb(e, p->vcplx)) {
+            e->rcp_vbv_warm_to = p->seq + RCP_WARM;
+            e->rcp_vbv_peak = p->vcplx;
+        }
         {
             struct rc_bmodel *m = &e->bm_rvbv, *sh = &e->bm_rvbvs;
             int t = p->type, w = m->have[t], ws = sh->have[0];
@@ -2394,6 +2414,8 @@ static int vbv_regime_jump(const yah264_encoder_t *e)
      * multiplier. Take the serial schedule for that burst. */
     if (e->bm_rvbv.cplx[1] > 0 && e->rcp_arr_cvi > cj * e->bm_rvbv.cplx[1])
         return 1;
+    if (!e->tp_pass && rcp_vbv_climb(e, e->rcp_arr_cvi))
+        return 1;
     if (e->bm_rvbv.have[2] && e->bm_rvbv.cplx[2] > 0)
         for (int i = 0; i < e->nbuf; i++)
             if (e->rcp_bcvi[i] > cj * e->bm_rvbv.cplx[2])
@@ -2422,7 +2444,7 @@ int rcp_vbv_lag_gate(yah264_encoder_t *e)
 {
     rcp_commit_filled(e);
     vbv_floor_anchor(e);
-    if (rcp_warm(e) || e->rcp_posti_left > 0 || rcp_vbv_scale_eff(e, 1) <= 0.0
+    if (rcp_warm(e) || rcp_vbv_rewarm(e) || e->rcp_posti_left > 0 || rcp_vbv_scale_eff(e, 1) <= 0.0
         || vbv_regime_jump(e))
         return 0;
     double plan = vbv_seg_next(e, vbv_vfill(e, 0, 0, 1.0, 0.0));
@@ -2453,7 +2475,7 @@ void rcp_vbv_gate(yah264_encoder_t *e, int is_idr)
     int tight = 1;
     double vs1 = rcp_vbv_scale_eff(e, 1);
     double plan = vbv_seg_on(e) && !is_idr ? vbv_seg_next(e, e->vbv.fill) : 0.0;
-    if (!rcp_warm(e) && !is_idr && vs1 > 0.0) {
+    if (!rcp_warm(e) && !rcp_vbv_rewarm(e) && !is_idr && vs1 > 0.0) {
         /* Warm phase is serial-tight anyway; an IDR burst has no trailing B's
  * to ride predictions (pre-IDR B's flush as P frames, each deciding
  * on full actuals) and its intra spike is the classic underflow shape

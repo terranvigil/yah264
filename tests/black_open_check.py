@@ -8,8 +8,9 @@
 Black, then a slow fade up to a dark gradient under faint noise. Near black the
 noise rounds away and codes to almost nothing. A few frames later it codes to
 tens of times the bits at the same QP, so sizes learned on the first frames say
-little about the next ones. At one thread every frame is measured, so no stream
-may underflow its buffer.
+little about the next ones. The last two clips stop the fade for a while and
+then go on. No stream may underflow its buffer, at one thread, where every frame
+is measured, or on a thread pool.
 """
 import os, random, shlex, subprocess, sys, tempfile
 
@@ -17,8 +18,9 @@ SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "script
 WRAP = shlex.split(os.environ.get("YAH264_WRAP", ""))
 W, H, BAND, N, FPS = 640, 368, 8, 110, 24
 # black frames, noise added per frame of the fade, frames the fade stops for, threads, rate, cap in kbit/s
-ROWS = [(68, 0.04, 0, 1, f"--bitrate {r}", r * 3 // 2) for r in (113, 122, 132, 142)] + [
-    (0, 0.02, 0, 1, "--crf 18", 100)]
+ROWS = [(68, 0.04, 0, t, f"--bitrate {r}", r * 3 // 2) for t in (1, 2) for r in (113, 122, 132, 142)] + [
+    (0, 0.02, 0, 1, "--crf 18", 100), (60, 0.02, 0, 2, "--bitrate 90", 135),
+    (40, 0.02, 16, 2, "--bitrate 75", 112), (40, 0.04, 16, 2, "--bitrate 160", 240)]
 
 
 def clip(path, black, noise, hold):
