@@ -83,7 +83,7 @@ static double ew_now(void)
 }
 static long g_enc_calls, g_enc_null_calls;   /* Y264_THREAD_PROF: how the API is driven */
 static double g_enc_inside_ms;
-static int yah264_encoder_encode_inner(yah264_encoder_t *e, yah264_nal_t **nal, int *count, const yah264_picture_t *pic);
+static int yah264_encoder_encode_inner(yah264_encoder_t *e, int *count, const yah264_picture_t *pic);
 static int encode_push(yah264_encoder_t *e, const yah264_picture_t *pic, size_t *offp);
 static int mcstf_pop_push(yah264_encoder_t *e, size_t *offp);
 static int g_cfg[11];                         /* Y264_THREAD_PROF: the resolved configuration at open */
@@ -4117,13 +4117,12 @@ static int hrd_close_au(yah264_encoder_t *e, size_t *off)
 static int stair_plan_nrefb(int bframes);
 
 /* A slice that outgrew its RBSP buffer (3 KB per macroblock + a frame) is
- * voided rather than written past the buffer; say so once, because the
- * stream then misses a frame. */
+ * voided rather than written past the buffer, and the encode fails. */
 static void slice_overflow_warn(void)
 {
     static _Atomic int said;
     if (!atomic_exchange(&said, 1))
-        fprintf(stderr, "yah264: a slice outgrew its buffer and was dropped (a pathological input)\n");
+        fprintf(stderr, "yah264: a slice outgrew its buffer (a pathological input)\n");
 }
 
 /* cabac_zero_words (7.4.2.10 / 9.3.4.6): a picture's BinCountsInNALunits may
@@ -12395,13 +12394,15 @@ static void w2_drain(yah264_encoder_t *e, size_t *off)
     size_t size = slice_map_bytes(&p->sm);
     if (size == 0) {
         slice_overflow_warn();
+        e->failed = 1;
         if (e->rcp_on)
             rcp_drop(e, p->disp);       /* pending entry retired without accounting */
-        return;                         /* overflow: drop (mirrors serial ret 0) */
+        return;
     }
     int r; TPROF(TP_NAL, r = append_picture_nals(e, off, p->ref_idc, p->nal_type,
                                                 p->rbsp, &p->sm, p->disp, p->rp));
     if (r < 0) {
+        e->failed = 1;
         if (e->rcp_on)
             rcp_drop(e, p->disp);       /* retire the entry, or every later fill lands one frame late */
         return;
@@ -17024,11 +17025,17 @@ int yah264_encoder_encode(yah264_encoder_t *e, yah264_nal_t **nal, int *count,
     if (e && e->hw) return y264_hw_encode(e->hw, nal, count, pic, hw_scenecut_probe(e, pic));
     if (g_tprof_on > 0) { g_enc_calls++; if (!pic) g_enc_null_calls++; }
     double t0 = g_tprof_on > 0 ? tprof_ms() : 0;  /* time inside the call vs the open-to-close wall */
-    int r = yah264_encoder_encode_inner(e, nal, count, pic);
+    int bad = !e || !nal || !count ||
+              (pic && (pic->csp != e->param.csp || pic->width != e->width || pic->height != e->height));
+    int r = bad ? -1 : yah264_encoder_encode_inner(e, count, pic);
     if (e && nal) *nal = e->nal;                    /* the list can move as it grows */
     if (g_tprof_on > 0) g_enc_inside_ms += tprof_ms() - t0;
     if (e && atomic_load_explicit(&e->oom, memory_order_relaxed)) {
         e->short_mem = 1;
+        r = -1;
+    }
+    if (!bad && (r < 0 || e->failed)) {
+        e->failed = 1;
         r = -1;
     }
     if (r < 0 && e && e->short_mem > 0) {
@@ -17038,10 +17045,9 @@ int yah264_encoder_encode(yah264_encoder_t *e, yah264_nal_t **nal, int *count,
     if (e) { e->lrh_lr = NULL; e->lrh_di = NULL; }  /* one call's worth, whichever path took it */
     return r;
 }
-static int yah264_encoder_encode_inner(yah264_encoder_t *e, yah264_nal_t **nal, int *count,
-                                       const yah264_picture_t *pic)
+static int yah264_encoder_encode_inner(yah264_encoder_t *e, int *count, const yah264_picture_t *pic)
 {
-    if (!e || !nal || !count)
+    if (e->failed)
         return -1;
     /* A forced type the lookahead could not place. It is found one frame at a
  * time, inside the lookahead, which has no return value to fail with; this
@@ -17134,9 +17140,6 @@ static int yah264_encoder_encode_inner(yah264_encoder_t *e, yah264_nal_t **nal, 
         *count = e->nal_count;
         return (int)off;
     }
-    if (pic->csp != e->param.csp ||
-        pic->width != e->width || pic->height != e->height)
-        return -1;
     ctl_hand_in(e);                     /* before the picture can reach the lookahead */
     if (ctl_hand_in_failed(e)) {
         fprintf(stderr, "yah264: live control: more frames in flight than its ring holds\n");

@@ -10,6 +10,7 @@
 #  include <pthread.h>
 #  include <sched.h>
 #endif
+#include "../src/encoder/encoder.h"
 #include <yah264.h>
 #include "common/cpu.h"
 #include <stdint.h>
@@ -220,6 +221,12 @@ static struct rap_census rap_display_sei(const unsigned char *b, long len)
         i += 3;
     }
     return c;
+}
+
+static void fill_flat(sample_t *p, int w, int h, int n)
+{
+    (void)n;
+    for (int i = 0; i < w * h; i++) p[i] = 100;
 }
 
 static void fill_noise(sample_t *p, int w, int h, int n)
@@ -875,6 +882,39 @@ int main(void)
         run_close(&r);
         CHECK(count_slices(r.buf, r.len) == 40);
         free(r.buf);
+    }
+
+    /* 15. a picture that can't be coded fails its call and every later one,
+     * and a picture of the wrong size only its own */
+    for (int k = 0; k < 12; k++) {
+        yah264_param_t c = p;
+        yah264_param_apply_preset(&c, k % 3 ? "medium" : "ultrafast");
+        c.threads = k & 1 ? 8 : 1; c.bframes = k < 6 ? 5 : 0; c.badapt = 0;
+        c.rc.lookahead = k % 3 == 2 ? 0 : 10;
+        if (k % 3 == 2) c.b_pyramid = 0;
+        c.scenecut = YAH264_SCENECUT_OFF;
+        c.rc.method = YAH264_RC_CQP; c.rc.qp = 10;
+        struct run r;
+        CHECK(run_open(&r, &c) == 0);
+        r.e->rbsp_cap = 700;                /* a flat picture fits, noise doesn't */
+        run_fill = fill_flat;
+        CHECK(run_frame(&r, &c) == 0);
+        yah264_param_t small = c;
+        small.width -= 16;
+        CHECK(run_frame(&r, &small) < 0);
+        CHECK(run_frame(&r, &c) == 0);
+        run_fill = fill_noise;
+        int failed = 0;
+        for (int i = 0; i < 60; i++) {
+            int bad = run_frame(&r, &c) < 0;
+            CHECK(bad || !failed);
+            failed |= bad;
+        }
+        CHECK(failed);
+        run_fill = fill_blocks;
+        yah264_nal_t *nal; int cnt;
+        CHECK(yah264_encoder_encode(r.e, &nal, &cnt, NULL) < 0);
+        run_close(&r); free(r.buf);
     }
 
     if (fails) { fprintf(stderr, "test_api: %d failure(s)\n", fails); return 1; }
