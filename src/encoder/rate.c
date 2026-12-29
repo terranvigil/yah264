@@ -1887,16 +1887,17 @@ void rcp_flush_all(yah264_encoder_t *e)
  * state, so it is identical on every path and thread count.
  *
  * drop_tail is how many of the newest entries to leave out. rcp_vbv_clip runs
- * before its own entry is pushed and passes 0; the first-frame measured-size
- * bound runs after and passes 1, so both read the occupancy the frame is
- * removed FROM rather than one that already charges the frame against itself. */
+ * before its own entry is pushed and passes 0; the measured-size bound runs
+ * after and passes 1, so neither charges the frame against itself. */
 static double vbv_vfill(const yah264_encoder_t *e, int drop_tail, int meas, double rhi, double kmin)
 {
     double fill = e->vbv.fill;
     int n = e->rcp_n - drop_tail;
     for (int i = 0; i < n; i++) {
         const struct rcp_pend *p = &e->rcp[(e->rcp_head + i) % RCP_MAX];
-        double b = meas && p->filled ? p->bits + p->framing
+        if (meas && p->dropped)
+            continue;
+        double b = meas && p->filled ? p->bits + p->framing + (vbv_seg_on(e) ? p->emu : 0.0)
                  : fmax(rhi * p->vpred, kmin * p->vcplx / pow(2.0, (p->fqp - 12) / 6.0));
         fill = rcbuf_step(&e->vbv, fill, b, NULL);
     }
@@ -1908,12 +1909,12 @@ double rcp_vbv_vfill(const yah264_encoder_t *e, int drop_tail)
     return vbv_vfill(e, drop_tail, 0, VBV_RHI, 0.0);
 }
 
-/* the occupancy the measured-size bound reads: a pass 2 charges frames
- * already coded at their real size, since B frames wait for the next anchor
- * to pop and at their predictions a B the buffer couldn't hold got past */
+/* the occupancy the measured-size bound reads: frames already coded count at
+ * their real size. B frames wait for the next anchor to pop, and at the
+ * predictions a B the buffer couldn't hold got past */
 double rcp_vbv_vfill_bound(const yah264_encoder_t *e, int drop_tail)
 {
-    return vbv_vfill(e, drop_tail, e->tp_pass >= 2, VBV_RHI, 0.0);
+    return vbv_vfill(e, drop_tail, 1, VBV_RHI, 0.0);
 }
 
 /* Capped VBR: plan the whole burst at the anchor (Y264_VBV_PLAN, default on).

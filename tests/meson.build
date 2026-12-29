@@ -128,6 +128,9 @@ if rc_python.found()
   test('abr_lag', rc_python,
     args : [files('abr_lag_check.py'), yah264_cli_exe],
     timeout : 120)
+  test('black_open', rc_python,
+    args : [files('black_open_check.py'), yah264_cli_exe],
+    timeout : 120)
 endif
 
 # narrow and short pictures (one or two macroblocks wide, one row tall): the
