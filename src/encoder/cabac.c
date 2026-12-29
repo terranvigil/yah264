@@ -613,6 +613,7 @@ void y264_cabac_encode_terminate(y264_cabac_t *c, int bin)
             qq += (8 - pend_);           /* -> 0 */
             E_PUTBYTE();
         }
+        if (p + oby > cend_) { c->overflow = 1; oby = 0; }
         while (oby) { *p++ = 0xff; oby--; }
         rng = 2;
     } else {

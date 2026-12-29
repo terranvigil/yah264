@@ -333,5 +333,38 @@ int main(void) {
         }
         printf("cabac mb_qp_delta round-trip: %d deltas OK\n", NQ);
     }
+    /* a slice that starts at the buffer's end writes nothing past it */
+    for (int n = 0; n < 4000; n++) {
+        uint8_t b[128] = { 0 };
+        y264_cabac_t o;
+        y264_cabac_init_engine(&o, b + 64);
+        y264_cabac_set_end(&o, b + 1);
+        for (int i = 0; i < 40 + n % 8; i++) y264_cabac_encode_bypass(&o, nextr() & 1);
+        y264_cabac_encode_terminate(&o, 1);
+        int past = 0;
+        for (int i = 64; i < 128; i++) past += b[i] != 0;
+        if (past || !o.overflow) {
+            printf("FAIL cabac end: %d bytes past it, overflow %d\n", past, o.overflow);
+            return 1;
+        }
+    }
+    /* a slice that ends exactly at the end is kept, one byte less is not */
+    for (int n = 0; n < 4000; n++) {
+        uint8_t b[128], bin[80];
+        size_t len = 0;
+        for (int i = 0; i < 80; i++) bin[i] = nextr() & 1;
+        for (int k = 0; k < 3; k++) {
+            y264_cabac_t o;
+            y264_cabac_init_engine(&o, b);
+            if (k) y264_cabac_set_end(&o, b + len - (k - 1));
+            for (int i = 0; i < 40 + n % 40; i++) y264_cabac_encode_bypass(&o, bin[i]);
+            y264_cabac_encode_terminate(&o, 1);
+            if (!k) len = (size_t)(o.p - b);
+            if (o.overflow != (k == 2)) {
+                printf("FAIL cabac exact end: %zu bytes, %d short, overflow %d\n", len, k - 1, o.overflow);
+                return 1;
+            }
+        }
+    }
     return 0;
 }
