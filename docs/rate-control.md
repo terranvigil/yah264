@@ -279,6 +279,18 @@ below `--bitrate`. On top of the ABR decide:
   quarter full and half full. Without the plan a cheap opening banks a surplus.
   The hard section then drains the buffer inside a second. From there the
   encode runs pinned near empty with a +-4 QP sawtooth.
+- **The spend rule** (CBR only): a frame with room left in the buffer goes under
+  its plan to fill it, but its base QP goes no more than 6 under its type's
+  measured average. An I frame is coded a few QP finer than its base.
+  A type with no measurement yet keeps its plan. A still frame has almost no
+  lowres cost, so its predicted size alone would let it empty the buffer.
+- **A jump in complexity**: a still frame's noise costs many bits for almost no
+  lowres cost, so its overshoot says nothing about the cut behind it. A frame
+  more than four times as complex as its type's average is priced without the
+  recent overshoot, and its own isn't held against the frames after it. In the
+  burst plan a P frame like that must leave half of what the buffer holds, or
+  half the target level if that's less. A cut coded as a P has no B frames whose
+  arrival would pay for it.
 - **Serial re-coding** for bursts the model can't price (see
   [under frame threading](#rate-control-under-frame-threading)).
 

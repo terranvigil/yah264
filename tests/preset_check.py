@@ -23,8 +23,9 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - at --threads 1 every run writes the same file, with --gop-threads too;
 - one-pass ABR on an expensive noise opening before cheap content comes off
   the opening QP during the noise, and spends its rate after it;
-- one-pass ABR codes the cut behind a still, faintly noisy opening no finer than it
-  opened;
+- one-pass CBR gives a still, faintly noisy opening no large share of its
+  buffer, capped VBR codes the cut behind it at a sane QP, also with the buffer
+  low, ABR no finer than it opened, and the P after the cut isn't starved;
 - ABR on 8 threads doesn't starve the picture after a black stretch;
 - ultrafast runs the per-frame ABR model, the one --abr-model reaches, and
   superfast the rate-factor ledger;
@@ -596,10 +597,26 @@ def main():
         rng = random.Random(1)
         noise = [bytes(84 + rng.randrange(7) for _ in range(W * H)) for _ in range(9)]
         for n in 2, 3:
+            write(src, noise[:n] + page)
+            encode(enc, src, "--bitrate", "400", "--vbv-maxrate", "400", "--vbv-bufsize", "400", "--frame-stats", stats)
+            most = max(r["bytes"] for r in map(json.loads, open(stats))) * 8 / 400e3
+            check(most < 0.4, f"{n} noisy frames before a cut, CBR: the largest frame takes {most:.0%} of the buffer")
+            encode(enc, src, "--bitrate", "100", "--vbv-maxrate", "100", "--vbv-bufsize", "100", "--frame-stats", stats)
+            q = next(r["qp"] for r in map(json.loads, open(stats)) if r["frame"] > n and r["type"] == "P")
+            check(q < 50, f"{n} noisy frames before a cut, CBR: the P after the cut is coded at QP {q}")
+            write(src, page[:1] * 30 + noise[:n] + page)
+            encode(enc, src, "--bitrate", "200", "--vbv-maxrate", "200", "--vbv-bufsize", "200", "--frame-stats", stats)
+            q = max(r["qp"] for r in map(json.loads, open(stats)) if 0 <= r["frame"] - 30 - n < 4)
+            check(q < 45, f"30 still and {n} noisy frames before a cut, CBR: the 4 frames from the cut are coded at up to QP {q}")
             write(src, noise[:1] * n + page)
             encode(enc, src, "--bitrate", "400", "--frame-stats", stats)
             q = {r["frame"]: r["qp"] for r in map(json.loads, open(stats))}
             check(q[n] > q[0], f"a noisy frame {n} times before a cut, ABR: the cut is coded at QP {q[n]}, the opening at {q[0]}")
+        for still, n, rate in (0, 2, 1600), (0, 3, 1600), (30, 9, 800):
+            write(src, page[:1] * still + noise[:n] + page)
+            encode(enc, src, "--bitrate", str(rate), "--vbv-maxrate", str(rate * 3 // 2), "--vbv-bufsize", str(rate * 3 // 2), "--frame-stats", stats)
+            q = next(r["qp"] for r in map(json.loads, open(stats)) if r["frame"] >= still + n and r["type"] != "B")
+            check(q < 39, f"{still} still and {n} noisy frames before a cut, capped VBR: the first P after the cut is coded at QP {q}")
 
         write(src, page[:20] + [bytes([16]) * (W * H)] * 20 + page[20:36])
         encode(enc, src, "--preset", "veryfast", "--bitrate", "200", "--threads", "8", "--frame-stats", stats)
