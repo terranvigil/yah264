@@ -396,9 +396,10 @@ static int test_lead(void)
     };
     int fail = 0;
     for (size_t i = 0; i < sizeof k / sizeof k[0] && !fail; i++) {
-        ntp_pool_t *p = ntp_pool_create(k[i].threads);
-        ntp_pool_side_lead(p, k[i].side);
         for (int rep = 0; rep < 5 && !fail; rep++) {
+            /* a new pool each time: the sleeps read as shared CPUs, which pairs a hinted job's rows */
+            ntp_pool_t *p = ntp_pool_create(k[i].threads);
+            ntp_pool_side_lead(p, k[i].side);
             struct lead w = { .want = k[i].want };
             if (k[i].hint) ntp_park_hint();
             ntp_wavefront(p, 3, k[i].ncols, NULL, lead_cell, &w);
@@ -407,8 +408,8 @@ static int test_lead(void)
                         k[i].ncols, atomic_load(&w.early) ? "before" : "not at", k[i].want);
                 fail = 1;
             }
+            ntp_pool_destroy(p);
         }
-        ntp_pool_destroy(p);
     }
     return fail;
 }
