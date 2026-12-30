@@ -298,8 +298,8 @@ The buffer is charged each picture's slice payload plus its NAL framing. The
 payload alone undercounts by about 60 bits a picture. Over a few hundred CBR
 pictures that drifted to 30 kbit of phantom occupancy. Capped CRF also charges
 the emulation-prevention bytes, so the occupancy it exports is exactly what the
-stream leaves (`tests/test_api.c`). They count after the frame is coded. The
-measured-size check doesn't see them.
+stream leaves (`tests/test_api.c`). The measured-size check counts them for the
+frames before the one it checks, not for that frame itself.
 
 `--nal-hrd vbr|cbr` writes the buffer model into the stream: `hrd_parameters`
 in the SPS, a `buffering_period` SEI at every IDR, `pic_timing` on every
@@ -568,7 +568,10 @@ never timing.
   at least `Y264_MT_POOL_MIN` threads.
 - **Warm-up.** The first 12 decides of each encoder run serial-tight so the
   models calibrate before any lag. P/B scales are seeded in the lowres-cost
-  domain.
+  domain. With a buffer, a one-pass encode warms up again after a frame more
+  than 4x as complex as its type's average. The 12 decides start over each time a
+  frame is 25% more complex than the one that last started them, because a film
+  fading in from black keeps outgrowing sizes learned one burst ago.
 
 The table prices lag 1 against lag 0 under one-pass ABR at three threads. Each
 clip ran four rates over 120 frames. Negative favors the lag.
@@ -600,9 +603,12 @@ never sees that overshoot because the re-encode re-prices those frames. A burst
 sent serial only by the second walk raises in half steps. These bursts also go
 serial:
 
-- IDR bursts and the warm phase, always.
+- IDR bursts and the warm phase, always. That includes the warm-up after a
+  complexity jump.
 - A content jump past 4x of the calibrated regime, in either
   direction (a missed cut, or a collapse like samsung's 12k-vs-1.5M anchor).
+- In a one-pass encode, a burst whose anchor is 25% more complex than the frame
+  that last started a warm-up.
 - Under capped VBR, the anchor after an intra frame or after one the buffer
   raised 3+ QP (`Y264_VBV_POSTI`), and any burst starting under a quarter full
   (`Y264_VBV_LOW`).
@@ -632,11 +638,11 @@ highest:
   its prediction.
 
 Otherwise the encoder waits for the burst in flight, and the gate above decides
-on actual sizes. It also waits for an anchor planned 2 or more QP finer than the
-last one, because that anchor has to be measured. The prices above are read at
-the QP the anchor is planned at. An encoder that hands its buffer to another one
-(`yah264_encoder_vbv_handoff`) always waits, and so does the anchor a live rate
-or CRF change lands on.
+on actual sizes. It also waits through a warm-up, and for an anchor planned 2 or
+more QP finer than the last one, because that anchor has to be measured. The
+prices above are read at the QP the anchor is planned at. An encoder that hands
+its buffer to another one (`yah264_encoder_vbv_handoff`) always waits, and so
+does the anchor a live rate or CRF change lands on.
 
 Within a pipelined burst, a B may not decide more than 6 QP below the QP regime
 its model was calibrated at. The VBV model runs on

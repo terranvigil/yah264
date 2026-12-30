@@ -12848,11 +12848,7 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
  * fixes it. */
     int plan_key = type == 0 && vbv_seg_on(e);
     if (vbv_bounded_now(e)) {
-        /* The occupancy this frame is removed FROM. It is the instance's first
- * frame, so under the pipelined path the ledger holds only this frame's
- * own entry and the virtual fill equals the committed one -- the walk is
- * here so the two paths read the same quantity by construction rather
- * than by coincidence. */
+        /* the occupancy this frame is removed FROM */
         double fill = e->rcp_on ? rcp_vbv_vfill_bound(e, 1) : e->vbv.fill;
         double limit = vbv_bound_limit(e, fill);
         if (vbv_seg_on(e) && e->rcp_on) {
