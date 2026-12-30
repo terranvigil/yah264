@@ -12786,6 +12786,15 @@ static double bound_over(yah264_encoder_t *e, const struct slice_map *sm, int ty
     return over;
 }
 
+/* the last build coded a macroblock under this QP */
+static int coded_under(yah264_encoder_t *e, int qp)
+{
+    int n = e->width_in_mbs * (e->fld_pic ? e->fld_hmb : e->height_in_mbs), i = 0;
+    while (e->mbqp && i < n && (int8_t)e->mbqp[i] >= qp)
+        i++;
+    return (int)RCR_VAL(e->rcr, RCR_FINE, (double)(e->mbqp && i < n));
+}
+
 static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
                       int is_ref, pixel *const src[3])
 {
@@ -12954,10 +12963,12 @@ static int emit_frame(yah264_encoder_t *e, size_t *off, int type, int is_idr,
                 e->qp = was;
             }
             if (nq == e->qp) {
-                /* at the ceiling the per-macroblock offsets still code some
-                 * blocks under 51: under a declared buffer or a two-pass
-                 * pass 2, drop them once */
-                if (!e->hrd_on && e->tp_pass < 2)
+                /* at the ceiling the offsets still code some blocks under 51:
+                 * under a declared buffer, a two-pass pass 2 or a capped CRF
+                 * that can't afford them, drop them once */
+                if (!e->hrd_on && e->tp_pass < 2
+                    && (!vbv_seg_on(e) || frame_qp(e, type, is_ref) < 51 || !coded_under(e, 51)
+                        || vbv_seg_holds(e, fill - sm_wire_bits(&sm))))
                     break;
                 if (!e->hrd_flat && (e->aq_off || e->mbtree_on))
                     e->hrd_flat = 1;

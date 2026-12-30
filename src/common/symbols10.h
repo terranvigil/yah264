@@ -106,6 +106,7 @@
 #define vbv_bound_limit                 vbv_bound_limit_10
 #define vbv_bounded_now                 vbv_bounded_now_10
 #define vbv_key_share                   vbv_key_share_10
+#define vbv_seg_holds                   vbv_seg_holds_10
 #define vbv_seg_last                    vbv_seg_last_10
 #define vbv_seg_on                      vbv_seg_on_10
 #define vbv_serial_now                  vbv_serial_now_10

@@ -8,7 +8,7 @@
 Writes a synthetic QCIF clip (a moving textured pattern with a cut halfway,
 so the VBV and the bits models see a regime change) and runs
 scripts/rc_replay.py's self-test matrix on it: every rate-control mode
-(CQP, CRF, ABR, capped ABR, CBR, CRF+VBV, VBR with HRD, 2-pass, the step
+(CQP, CRF, ABR, capped ABR, CBR, CRF+VBV loose and starved, VBR with HRD, 2-pass, the step
 and QP bounds, no B frames, no pyramid, no lookahead, short keyint, slices,
 PAFF, CAVLC, a faster preset) is encoded once while recording its rate-
 control inputs, then replayed with the pixel work off. Every replay must

@@ -547,6 +547,8 @@ static double abr_scale_for(yah264_encoder_t *e, int type)
 #define VBV_QPD   6
 #define VBV_CJUMP 4.0
 #define VBV_CLIMB 1.25
+/* capped CRF: a new picture, by its lowres inter cost over its intra cost */
+#define VBV_NEW   0.95
 /* capped CRF: an anchor planned this many QP under the last is measured. a
  * settled plan moves less than that */
 #define VBV_SEG_DROP 2.0
@@ -2049,17 +2051,26 @@ static double vbv_burst_plan_qp(const yah264_encoder_t *e, double C, int type, i
 /* the most an anchor may take: it leaves a reserve for the pictures after it, at
  * most half of what the buffer holds */
 #define KEY_RESERVE_BUF 0.125   /* of the buffer */
-#define KEY_RESERVE_PICS 4.0    /* pictures of arrival, for a short buffer */
+#define KEY_RESERVE_PICS 4.0    /* pictures (fields if interlaced) of arrival, for a short buffer */
 #define SEG_BLIND_P 0.05        /* of what the segment may still spend */
 double vbv_anchor_limit(const yah264_encoder_t *e, double fill, int type)
 {
     const struct vbv_seg *g = &e->vseg;
-    double reserve = fmax(KEY_RESERVE_BUF * e->vbv.size, KEY_RESERVE_PICS * e->vbv.rate);
+    double pics = KEY_RESERVE_PICS * (e->fields && !e->fld_second ? 2 : 1);     /* the other field may cost as much */
+    double reserve = fmax(KEY_RESERVE_BUF * e->vbv.size, pics * e->vbv.rate);
     double room = fmax(fill - reserve, 0.5 * fill);
     /* the first P frame of a segment handed on, with nothing to price it by */
     if (type == 1 && g->ratio < 0.0 && g->to_end && g->den <= 1.0)
         room = fmin(room, SEG_BLIND_P * (fill + g->to_end * e->vbv.rate - e->vbv_seg_h));
     return fmin(vbv_fit_limit(e, fill), fmax(room, 0.01 * e->vbv.rate));
+}
+
+/* capped CRF: `left` in the buffer takes the next picture, and half of what
+ * arrives before a handoff can bring it back */
+int vbv_seg_holds(const yah264_encoder_t *e, double left)
+{
+    double back = e->vseg.to_end ? e->vbv_seg_h - 0.5 * (double)e->vseg.to_end * e->vbv.rate : 0.0;
+    return left >= fmax(back, e->vbv.rate);
 }
 
 /* The base QPs capped CRF's buffer asks of the next n pictures, whose cost is c
@@ -2487,7 +2498,12 @@ void rcp_vbv_gate(yah264_encoder_t *e, int is_idr)
          * that could miss it */
         double need = vbv_seg_on(e) && e->vbv_exit_n > 0
                     ? vbv_exit_need(e, (1 + e->nbuf) * (e->fields ? 2 : 1)) : 0.0;
-        tight = vbv_regime_jump(e) || vbv_seg_last(e) || rcp_vbv_walk(e, rhi, 0.0, need, plan);
+        /* content harder than the scale was measured on, or that the last
+         * pictures don't predict, may code at any price */
+        double cx = e->rcp_arr_cvi;
+        int fresh = cx > VBV_CLIMB * e->bm_rvbv.cplx[1] || cx > VBV_NEW * e->vseg.icost;
+        double kmin = vbv_seg_on(e) && e->pool && fresh ? VBV_LAG_KMAX : 0.0;
+        tight = vbv_regime_jump(e) || vbv_seg_last(e) || rcp_vbv_walk(e, rhi, kmin, need, plan);
     }
     /* Y264_VBV_POSTI (default 1; 0 = the output before 2026-10-12): under
  * capped VBR the anchor that follows an intra frame takes the serial
