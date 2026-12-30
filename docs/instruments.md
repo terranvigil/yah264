@@ -206,14 +206,14 @@ Each must pass its own byte-identity check.
   and RBSP size. PLAY reruns with lookahead, mb-tree, analysis, entropy coding
   and reference planes off.
   - **The recording binary must replay every slice QP EXACT.**
-    `rc_replay.py` checks 18 configurations.
+    `rc_replay.py` checks 22 configurations.
   - `PLAY_BIN`/`PLAY_ENV` replay another controller. Moved slices are scaled
     by the 1/qscale law (`Y264_RC_PLAY_K` scales the exponent), and a
     leaky-bucket VBV estimate prints for both sides. The Annex C
     gate stays `hrd_check.py`.
   - A new pixel-derived input must go through `RCR_VAL`, or the replay reads
     `order differs`.
-- `tests/rc_selftest.py` (meson test `rc_replay`): runs the 18-mode self-test
+- `tests/rc_selftest.py` (meson test `rc_replay`): runs the 22-mode self-test
   on a 48-frame synthetic QCIF clip with a cut, inside `make test`. Every mode
   must replay EXACT. About 3 s.
 - `Y264_VBV_ROWBRAKE_TRACE=1`: one `RBT` line per picture with pass 1's CABAC

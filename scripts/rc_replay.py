@@ -55,6 +55,7 @@ CONFIGS = [
     ("abr_vbv",    "--bitrate 500 --vbv-maxrate 750 --vbv-bufsize 750"),
     ("cbr",        "--bitrate 500 --vbv-maxrate 500 --vbv-bufsize 500 --nal-hrd cbr"),
     ("crf_vbv",    "--crf 21 --vbv-maxrate 600 --vbv-bufsize 600"),
+    ("crf_starve", "--crf 21 --vbv-maxrate 30 --vbv-bufsize 30 --tff"),
     ("vbr_hrd",    "--bitrate 500 --vbv-maxrate 750 --vbv-bufsize 1500 --nal-hrd vbr --vbv-init 0.5"),
     ("twopass",    "--bitrate 500 PASS2"),
     ("abr_qpstep", "--bitrate 500 --qpstep 2 --qpmin 18 --qpmax 42"),

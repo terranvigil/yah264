@@ -2062,6 +2062,14 @@ double vbv_anchor_limit(const yah264_encoder_t *e, double fill, int type)
     return fmin(vbv_fit_limit(e, fill), fmax(room, 0.01 * e->vbv.rate));
 }
 
+/* capped CRF: `left` in the buffer takes the next picture, and half of what
+ * arrives before a handoff can bring it back */
+int vbv_seg_holds(const yah264_encoder_t *e, double left)
+{
+    double back = e->vseg.to_end ? e->vbv_seg_h - 0.5 * (double)e->vseg.to_end * e->vbv.rate : 0.0;
+    return left >= fmax(back, e->vbv.rate);
+}
+
 /* The base QPs capped CRF's buffer asks of the next n pictures, whose cost is c
  * bits at qscale 1. Content that recovers by itself keeps its CRF QP:
  *   near  the pictures just ahead leave the buffer a reserve (P frames; a key

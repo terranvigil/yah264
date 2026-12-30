@@ -67,6 +67,7 @@ int frame_casc(const yah264_encoder_t *e, int type, int is_ref);
 int vbv_seg_on(const yah264_encoder_t *e);
 int vbv_seg_last(const yah264_encoder_t *e);
 double vbv_anchor_limit(const yah264_encoder_t *e, double fill, int type);
+int vbv_seg_holds(const yah264_encoder_t *e, double left);
 /* a key this far over its share of the segment is coded again: a QP step and a
  * half, so a near miss doesn't cost a build */
 #define VBV_KEY_SLACK 1.19

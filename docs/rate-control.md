@@ -148,6 +148,14 @@ to the exit corridor. A key is always measured, and is also coded again if it
 runs over its share by more than a QP step and a half. If that raise overshoots,
 so that both the share and the limit would allow twice the bits, it steps back.
 
+A measured frame still over its limit at QP 51 may be coded once more without its
+per-macroblock offsets. Those hold flat blocks under 51: a 320x192 page of text
+costs 33 kbit at QP 51 with them and 12 without. Dropping them can cost the page
+2 dB, so a frame keeps them if it leaves the buffer a frame of arrival and, in a
+GOP that hands its buffer on, if half of what arrives before the end can still
+bring it back. A frame also keeps them when none of its blocks coded under 51, or
+when `--crf-max` or `--qpmax` holds it there.
+
 The anchor after a key the buffer raised codes no finer than that key, and the
 limit then drops by one QP a frame. A frame much finer than the picture it
 predicts from codes that picture again.
