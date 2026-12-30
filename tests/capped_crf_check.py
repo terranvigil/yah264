@@ -333,7 +333,8 @@ def main():
         for name, period, opts, kbps, kbit in (
                 ("page keys", 23, ["--threads", "4"], 80, 40),
                 ("page keys in fields", 21, ["--threads", "1", "--tff"], 65, 32),
-                ("a cut on a pool", 19, ["--threads", "8"], 60, 60)):
+                ("a cut on a pool", 19, ["--threads", "8"], 60, 60),
+                ("second fields", 17, ["--threads", "1", "--tff"], 65, 32)):
             turns(turn30, 120, period)
             _, _, held, buf = encode(cli, turn30, out, ["--keyint", "24", "--preset", "veryfast", *opts], kbps, kbit)
             want(held, f"turned, {name}: {buf}")

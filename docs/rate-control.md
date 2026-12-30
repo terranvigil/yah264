@@ -94,10 +94,11 @@ At each I or P frame, the decide asks for the lowest QP the buffer allows
 (`vbv_seg_decide`), and the B frames follow it. Three limits can raise it:
 
 - **Near.** The frame, its B frames and the 14 frames after them must leave a
-  tenth of the buffer, or four frames of arrival if that's more. With
-  `--intra-refresh` it's a fifth, because a scene cut can't become a key there.
-  Until a stretch gets that close to empty, it spends the buffer freely. This one
-  raises only P frames. A key is measured, and answers to its own reserve below.
+  tenth of the buffer, or four frames of arrival if that's more. In interlaced
+  coding both counts are fields. With `--intra-refresh` it's a fifth, because a
+  scene cut can't become a key there. Until a stretch gets that close to empty, it
+  spends the buffer freely. This one raises only P frames. A key is measured, and
+  answers to its own reserve below.
 - **Run.** Everything up to a key a buffer length or more away, keys included,
   must fit what arrives, and up to 6% of the arrival goes to bring the buffer
   back to half full. All frames are priced alike, so a key gets its share by
@@ -142,11 +143,13 @@ buffer on.
 
 An I or P frame that is measured leaves a reserve for the frames after it: an
 eighth of the buffer, or four frames of arrival if that's more, and never more
-than half of what the buffer holds. Over that, it's coded again. A B frame only
-has to fit. In a [parallel GOP](#what-vbv-actually-guarantees) both also answer
-to the exit corridor. A key is always measured, and is also coded again if it
-runs over its share by more than a QP step and a half. If that raise overshoots,
-so that both the share and the limit would allow twice the bits, it steps back.
+than half of what the buffer holds. In interlaced coding it's four fields, and
+eight after the first field of a frame, since the second can cost as much. Over
+that, it's coded again. A B frame only has to fit. In a
+[parallel GOP](#what-vbv-actually-guarantees) both also answer to the exit
+corridor. A key is always measured, and is also coded again if it runs over its
+share by more than a QP step and a half. If that raise overshoots, so that both
+the share and the limit would allow twice the bits, it steps back.
 
 A measured frame still over its limit at QP 51 may be coded once more without its
 per-macroblock offsets. Those hold flat blocks under 51: a 320x192 page of text

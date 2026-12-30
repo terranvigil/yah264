@@ -2051,12 +2051,13 @@ static double vbv_burst_plan_qp(const yah264_encoder_t *e, double C, int type, i
 /* the most an anchor may take: it leaves a reserve for the pictures after it, at
  * most half of what the buffer holds */
 #define KEY_RESERVE_BUF 0.125   /* of the buffer */
-#define KEY_RESERVE_PICS 4.0    /* pictures of arrival, for a short buffer */
+#define KEY_RESERVE_PICS 4.0    /* pictures (fields if interlaced) of arrival, for a short buffer */
 #define SEG_BLIND_P 0.05        /* of what the segment may still spend */
 double vbv_anchor_limit(const yah264_encoder_t *e, double fill, int type)
 {
     const struct vbv_seg *g = &e->vseg;
-    double reserve = fmax(KEY_RESERVE_BUF * e->vbv.size, KEY_RESERVE_PICS * e->vbv.rate);
+    double pics = KEY_RESERVE_PICS * (e->fields && !e->fld_second ? 2 : 1);     /* the other field may cost as much */
+    double reserve = fmax(KEY_RESERVE_BUF * e->vbv.size, pics * e->vbv.rate);
     double room = fmax(fill - reserve, 0.5 * fill);
     /* the first P frame of a segment handed on, with nothing to price it by */
     if (type == 1 && g->ratio < 0.0 && g->to_end && g->den <= 1.0)
