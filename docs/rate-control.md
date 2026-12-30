@@ -629,6 +629,11 @@ serial:
   last one. In a GOP that hands its buffer to one coded in parallel, also the
   bursts that start in its last 8 frames, and any that could leave less than
   the handoff needs.
+- Under capped CRF, a burst with a picture 25% more complex than the recent
+  anchors, or with a new one that the lookahead prices at over 95% of the
+  anchor's intra cost, unless the buffer holds it at the highest price we've measured
+  (`VBV_LAG_KMAX`, below). Noise after a page of text costs over ten times as
+  much per unit of complexity, and can even read as simpler than the page.
 - Under CBR and under `--nal-hrd` (pass 1 of a two-pass aside), every burst
   coded on a frame pool.
 - Every frame of a two-pass pass 2, which still decides as one thread does.

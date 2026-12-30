@@ -33,6 +33,7 @@ spent   short parallel GOPs that open on a cheap stretch: the last frames before
         the join can't make up for a burst.
 turned  the page and the noise by turns, at caps near what QP 51 codes to.
         A key of the page that its buffer can pay for keeps its fine blocks.
+        And soft noise the lookahead finds simpler than the page before it.
 drained bursts out of black in long parallel GOPs, at a cap near what QP 51 codes
         to. Each must still hand its buffer on.
 eased   heavy noise, then a still texture. The P frames must come back to a fine
@@ -331,7 +332,8 @@ def main():
 
         for name, period, opts, kbps, kbit in (
                 ("page keys", 23, ["--threads", "4"], 80, 40),
-                ("page keys in fields", 21, ["--threads", "1", "--tff"], 65, 32)):
+                ("page keys in fields", 21, ["--threads", "1", "--tff"], 65, 32),
+                ("a cut on a pool", 19, ["--threads", "8"], 60, 60)):
             turns(turn30, 120, period)
             _, _, held, buf = encode(cli, turn30, out, ["--keyint", "24", "--preset", "veryfast", *opts], kbps, kbit)
             want(held, f"turned, {name}: {buf}")
@@ -339,7 +341,12 @@ def main():
         _, aus, held, buf = encode(cli, turn30, out, ["--threads", "1", "--keyint", "30", "--preset", "veryfast"], 120, 45)
         keys = [a[0] * 8 // 1000 for a in aus if a[1] == 5]
         want(min(keys) >= 28 and held, f"turned, still page: keys of {keys} kbit, {buf}")
+        comes_back(turn30, 120, 18)
+        _, _, held, buf = encode(cli, turn30, out, ["--threads", "4", "--keyint", "250", "--preset", "superfast"], 140, 70)
+        want(held, f"turned, noise again: {buf}")
         specks(turn30, 120, 40)
+        _, _, held, buf = encode(cli, turn30, out, ["--threads", "4", "--keyint", "250", "--preset", "superfast"], 150, 150)
+        want(held, f"turned, soft noise: {buf}")
         _, _, held, buf = encode(cli, turn30, out, ["--threads", "12", "--keyint", "24", "--min-keyint", "24",
                                                     "--preset", "veryfast"], 65, 97)
         want(held, f"turned, handed on: {buf}")

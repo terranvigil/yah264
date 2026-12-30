@@ -547,6 +547,8 @@ static double abr_scale_for(yah264_encoder_t *e, int type)
 #define VBV_QPD   6
 #define VBV_CJUMP 4.0
 #define VBV_CLIMB 1.25
+/* capped CRF: a new picture, by its lowres inter cost over its intra cost */
+#define VBV_NEW   0.95
 /* capped CRF: an anchor planned this many QP under the last is measured. a
  * settled plan moves less than that */
 #define VBV_SEG_DROP 2.0
@@ -2495,7 +2497,12 @@ void rcp_vbv_gate(yah264_encoder_t *e, int is_idr)
          * that could miss it */
         double need = vbv_seg_on(e) && e->vbv_exit_n > 0
                     ? vbv_exit_need(e, (1 + e->nbuf) * (e->fields ? 2 : 1)) : 0.0;
-        tight = vbv_regime_jump(e) || vbv_seg_last(e) || rcp_vbv_walk(e, rhi, 0.0, need, plan);
+        /* content harder than the scale was measured on, or that the last
+         * pictures don't predict, may code at any price */
+        double cx = e->rcp_arr_cvi;
+        int fresh = cx > VBV_CLIMB * e->bm_rvbv.cplx[1] || cx > VBV_NEW * e->vseg.icost;
+        double kmin = vbv_seg_on(e) && e->pool && fresh ? VBV_LAG_KMAX : 0.0;
+        tight = vbv_regime_jump(e) || vbv_seg_last(e) || rcp_vbv_walk(e, rhi, kmin, need, plan);
     }
     /* Y264_VBV_POSTI (default 1; 0 = the output before 2026-10-12): under
  * capped VBR the anchor that follows an intra frame takes the serial
