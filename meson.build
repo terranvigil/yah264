@@ -57,6 +57,7 @@ lib_sources = [
   'src/common/nal.c',
   'src/common/cpu.c',
   'src/common/threadpool.c',
+  'src/common/hugemem.c',
   'src/dsp/metrics.c',
   'src/dsp/transform.c',
   'src/dsp/intrapred.c',
