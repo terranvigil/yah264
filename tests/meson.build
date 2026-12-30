@@ -124,7 +124,7 @@ if rc_python.found()
     timeout : 300)
   test('flash', rc_python,
     args : [files('flash_check.py'), yah264_cli_exe],
-    timeout : 120)
+    timeout : 300)
   test('abr_lag', rc_python,
     args : [files('abr_lag_check.py'), yah264_cli_exe],
     timeout : 120)

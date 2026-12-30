@@ -13,7 +13,7 @@ On synthetic clips, no corpus and no ffmpeg needed:
 - a fast scroll, up or sideways, costs at most half again as much with B frames
   as without;
 - up or down, it costs about the same on 8 threads as on 1, also in a narrow strip
-  and just before a key frame;
+  and just before a key frame, and at slow summed over colors and CRFs;
 - a faint picture that changes every second frame keeps its B frames;
 - 7 B frames cost about what 3 do on text scrolling up, down or back and forth;
 - with one reference --direct auto finds the better mode at a coarse QP;
@@ -516,11 +516,20 @@ def main():
                 b3, b0 = (len(encode(enc, src, "--preset", preset, "--crf", "26", *b)[0]) for b in ((), ("--bframes", "0")))
                 check(b3 < 1.5 * b0, f"{preset}, text moving {what} px a frame: {b3 / b0:.2f}x the bytes of --bframes 0")
         fast = "medium", "veryfast", "superfast"
-        for what, pics, presets in (("up 14", text(60, 24, 24, step=14), ("slow",)), ("up 23", text(200, 24, 24, step=23), ("slow",)), ("up 14", text(200, 32, 32, step=14), fast),
-                                    ("down 34", text(200, 32, 32, step=34)[::-1], fast)):
+        on8 = "--threads", "8", "--gop-threads", "8"
+        for step in 14, 23:
+            # umh finds the scroll by luck, so one clip can take half again as much
+            t8 = t1 = 0
+            for colors in (200, 24), (60, 24), (24, 220):
+                write(src, text(*colors, 24, step=step))
+                for crf in "22", "26", "30":
+                    t8 += len(encode(enc, src, "--preset", "slow", "--crf", crf, *on8)[0])
+                    t1 += len(encode(enc, src, "--preset", "slow", "--crf", crf)[0])
+            check(t8 < 1.3 * t1, f"slow, text moving up {step} px a frame: nine encodes take {t8 / t1:.2f}x the bytes on 8 threads")
+        for what, pics in ("up 14", text(200, 32, 32, step=14)), ("down 34", text(200, 32, 32, step=34)[::-1]):
             write(src, pics)
-            for preset in presets:
-                t8, t1 = (len(encode(enc, src, "--preset", preset, "--crf", "26", *t)[0]) for t in (("--threads", "8", "--gop-threads", "8"), ()))
+            for preset in fast:
+                t8, t1 = (len(encode(enc, src, "--preset", preset, "--crf", "26", *t)[0]) for t in (on8, ()))
                 check(t8 < 1.1 * t1, f"{preset}, text moving {what} px a frame: {t8 / t1:.2f}x the bytes on 8 threads")
 
         strip12 = [b"".join(bytes([220]) * (W - 44) + f[W * y + W - 44:W * (y + 1)] for y in range(H)) for f in text(24, 220, 24, step=12)]

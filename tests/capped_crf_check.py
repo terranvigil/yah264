@@ -288,7 +288,7 @@ def main():
         flick, single = os.path.join(d, "flick.y4m"), ["--dump-recon", os.devnull, "--threads"]
         bursts(flick, 150, lambda i: (i // 20) % 2)
         for name, src, opts, kbps, kbit, top, step in (
-                ("noise in GOPs", noisy, gops(24), 140, 140, 38, 9),
+                ("noise in GOPs", noisy, gops(24), 300, 300, 37, 9),
                 ("texture in GOPs", hard, gops(24), 1000, 1000, 43, 11),
                 ("long GOPs", hard, gops(45, "--preset", "veryfast"), 800, 800, 47, 16),
                 ("texture, long B runs", hard, gops(45, "--preset", "superfast", "--bframes", "6"), 1300, 1300, 36, 8),

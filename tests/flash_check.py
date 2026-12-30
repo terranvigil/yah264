@@ -15,11 +15,11 @@ Every other frame 2.5 times as bright is more than a weight can carry. It must n
 cost three times the steady pan, or four times with one reference, or 2.2 times while
 the picture fades in or on a smooth texture. A fade from black over a pan must not
 cost a tenth more with 5 references than with one, a slower one 22% more at
-the default 3, or one on a flat picture 40% more with 5. One frame in three dimmed to
+the default 3 over 18 textures, or one on a flat picture 40% more with 5. One frame in three dimmed to
 0.4 must cost a tenth less than none, and to 0.47 no more. Three frames in six twice
-as bright must not cost 2.2 times none. Light that falls and rises again over four
-or five frames must not cost 30% or 25% more, or 4.5 times over five on a smooth
-texture.
+as bright must not cost 2.2 times none. Light that falls and rises again over five
+frames must not cost 25% more, or 4.5 times on a smooth texture, or over four at
+slow a tenth more over six textures.
 On scrolling text under flashes, 3 B frames may cost 5% more than none interlaced
 at 14 px a frame, and must take a quarter less at 6 px. Progressive, with two frames
 in four half as bright again until they clip, they must take 40% less.
@@ -31,8 +31,8 @@ WRAP = shlex.split(os.environ.get("YAH264_WRAP", ""))
 W, H, N = 640, 368, 48
 
 
-def clip(path, top=56, sy=12, sx=4, light=lambda n, v: v + 25 * (n % 8 == 4), cell=8):
-    rng = random.Random(3)
+def clip(path, top=56, sy=12, sx=4, light=lambda n, v: v + 25 * (n % 8 == 4), cell=8, seed=3):
+    rng = random.Random(seed)
     w, h = W + N * sx, H + N * sy
     grid = [[rng.randrange(18, top) for _ in range(w // cell + 2)] for _ in range(h // cell + 2)]
     mix = lambda a, b, k: (a * (cell - k) + b * k) // cell
@@ -52,14 +52,15 @@ def gain(k):
 
 ONE, STROBE = gain(lambda n: 1), gain(lambda n: 1 + 1.5 * (n % 2))
 RISE, SLOW = gain(lambda n: min(1, n / 24)), gain(lambda n: min(1, n / 40))
-PAIRS = [   # clip, its light and options, the light and options to compare with, most bytes against that
+PAIRS = [   # clip, its light and options, the light and options to compare with, most bytes against that,
+            # textures to sum where one decides by luck
     ((110, 6, 24), STROBE, [], ONE, [], 3),
     ((110, 6, 24), STROBE, ["--ref", "1"], ONE, ["--ref", "1"], 4),
     ((220, 0, 5), gain(lambda n: (.4 + .6 * min(1, n / 40)) * (1 if n % 2 else .4)), [],
      gain(lambda n: .4 + .6 * min(1, n / 40)), [], 2.2),
     ((110, 0, 9, 32), STROBE, [], ONE, [], 2.2),
     ((220, 0, 24), RISE, ["--ref", "5", "--bframes", "0"], RISE, ["--ref", "1", "--bframes", "0"], 1.1),
-    ((220, 0, 3), SLOW, [], SLOW, ["--ref", "1"], 1.22),
+    ((220, 0, 3), SLOW, [], SLOW, ["--ref", "1"], 1.22, 18),
     ((20, 0, 0), lambda n, v: max(0, v - 18 + n), ["--ref", "5", "--bframes", "0"],
      lambda n, v: max(0, v - 18 + n), ["--ref", "1", "--bframes", "0"], 1.4),
     ((220, 0, 5), gain(lambda n: .4 if n % 3 == 2 else 1), [], ONE, [], .9),
@@ -67,7 +68,7 @@ PAIRS = [   # clip, its light and options, the light and options to compare with
     ((110, 6, 24), gain(lambda n: 1 + (n % 6 > 2)), [], ONE, [], 2.2),
     ((110, 6, 24), gain(lambda n: (1, .72, .28, .28, .72)[n % 5]), ["--ref", "5", "--bframes", "0"],
      ONE, ["--ref", "5", "--bframes", "0"], 1.25),
-    ((110, 6, 24), gain(lambda n: (1, .6, .2, .6)[n % 4]), ["--preset", "slow"], ONE, ["--preset", "slow"], 1.3),
+    ((110, 6, 24), gain(lambda n: (1, .6, .2, .6)[n % 4]), ["--preset", "slow"], ONE, ["--preset", "slow"], 1.1, 6),
     ((110, 0, 9, 32), gain(lambda n: (1, .65, .4, .25, .5)[n % 5]), ["--ref", "5", "--bframes", "0"],
      ONE, ["--ref", "5", "--bframes", "0"], 4.5)]
 
@@ -98,11 +99,13 @@ def main():
                 [*pan[t], "--threads", "1"] if t in pan else [src, "--threads", t]
             size[t, b] = encode(out, *clip_args, "--bframes", b)
         ratio = []
-        for shape, light, opts, ref_light, ref_opts, most in PAIRS:
+        for shape, light, opts, ref_light, ref_opts, most, *count in PAIRS:
             f, n = os.path.join(d, "pair"), []
             for k, o in (light, opts), (ref_light, ref_opts):
-                clip(f, *shape[:3], k, *shape[3:])
-                n.append(encode(out, f, "--threads", "1", *o))
+                n.append(0)
+                for seed in range(3, 3 + sum(count or [1])):
+                    clip(f, *shape[:3], k, *shape[3:], seed=seed)
+                    n[-1] += encode(out, f, "--threads", "1", *o)
             ratio.append((round(n[0] / n[1], 2), most))
     bad = size["8", "7"] > 1.2 * size["1", "7"] or size["1", "3"] > 0.8 * size["1", "0"]
     bad |= size["pan", "3"] > .6 * size["pan0", "3"]
