@@ -301,20 +301,21 @@ static int mbt_bref_probe(void)
     return v;
 }
 
-/* mb-tree AC gain (1.0 = the unscaled field). At 1.0
- * the boost term's per-MB spread is narrow (sd 1.15), so the allocation points
- * the right way and is simply too flat. Raising `strength` was already refuted on 10 of 12 clips,
- * for this reason: strength scales the term's MEAN too, and the mean is the
- * anchor-versus-B split (B frames carry no mb-tree offsets at all). This
- * scales only the deviation from the frame mean, so it is a pure
- * redistribution -- 1.7 widens the sd to 1.926 with the mean held to two
- * decimals.
- *
- * Default 1.7: CRF band median -0.70% BD-NEG, 10 of 12 clips better, worst bus
- * +1.10. The sweep optimum sits at 1.7. The ABR band's two objections are
- * inside those clips' own perturbation floors while its one trustworthy row is
- * samsung -2.10%. */
-#define MBT_AC_GAIN 1.7
+/* mb-tree AC gain: scales a block's distance from the frame's mean boost.
+ * Raising the strength instead also moves the mean, which is the split between
+ * the anchor and its B frames. */
+#define MBT_AC_GAIN 1.5
+
+/* The gain takes bits from every block below the mean. Where the block is
+ * smooth and cheap to intra-code that shows as banding, so it is left out.
+ * The lowres intra cost is on the 8-bit scale at every depth and includes a
+ * penalty that rises with CRF: fewer blocks pass, and none from about 45. */
+#define MBT_FLAT_INTRA 330
+static double mbt_spread(double boost, double mean, float aq, double intra)
+{
+    if (aq < 0 && boost < mean && intra < MBT_FLAT_INTRA) return boost;
+    return mean + (boost - mean) * MBT_AC_GAIN;
+}
 
 /* The absolute AQ anchor in yah264's metric (log2 of the luma AC energy, minus
  * 8), plus 2 per extra bit of depth. It is fitted, not derived: a
@@ -9877,8 +9878,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
  * a pass before the offsets can be written, so that pass caches the ratios
  * rather than paying nmb log2 twice -- mb-tree sits on the serial floor and
  * this runs per anchor. */
-    const double ac_gain = MBT_AC_GAIN;
-    double term_mean = 0;
+    double term_mean = 0, held = 0;
     double *ratio_c = malloc((size_t)nmb * sizeof(double));
     if (ratio_c) {
         for (int i = 0; i < nmb; i++) {
@@ -9889,6 +9889,10 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
             term_mean += ratio_c[i];
         }
         term_mean = term_mean * strength / nmb;
+        /* what the blocks left out of the gain add to the frame mean */
+        for (int i = 0; i < nmb; i++)
+            held += mbt_spread(strength * ratio_c[i], term_mean, aq_fold[i], rq->anchor_intra[i]);
+        held = held / nmb - term_mean;
     }
     int omin = 100, omax = -100;
     long osum = 0;                                    /* for the mean mb-tree offset */
@@ -9899,7 +9903,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
         double ratio = ratio_c ? ratio_c[i]
                                : log2((ic + prop[i]) / ic);   /* prop[0..nmb] = F's accumulator */
         double term = strength * ratio;
-        if (ratio_c) term = term_mean + (term - term_mean) * ac_gain;
+        if (ratio_c) term = mbt_spread(term, term_mean, aq_fold[i], rq->anchor_intra[i]) - held;
         double offd = (double)aq_fold[i] - term;
         int off = (int)lround(offd);
         if (off < -51) off = -51; else if (off > 51) off = 51;
@@ -9952,8 +9956,9 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
  * the same per-MB ratio, and blk8_intra_dispatch over every block is
  * the whole added cost of this feature. */
             double *bratio = malloc((size_t)nmb * sizeof(double));
-            if (bratio) {
-                double bmean = 0.0;
+            double *bintra = malloc((size_t)nmb * sizeof(double));
+            if (bratio && bintra) {
+                double bmean = 0.0, bheld = 0.0;
                 for (int my = 0; my < hmb; my++)
                     for (int mx = 0; mx < wmb; mx++) {
                         int i = my * wmb + mx;
@@ -9963,9 +9968,13 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
                         double intra = li < 1 ? 1.0 : (double)li;
                         double ic = intra * pow(2.0, -(double)b_aq[i] / 6.0);
                         bratio[i] = log2((ic + rp[i]) / ic);
+                        bintra[i] = intra;
                         bmean += strength * bratio[i];
                     }
                 bmean /= nmb;
+                for (int i = 0; i < nmb; i++)
+                    bheld += mbt_spread(strength * bratio[i], bmean, b_aq[i], bintra[i]);
+                bheld = bheld / nmb - bmean;
                 /* THE REFERENCE B IS CENTRED AND ITS ANCHOR IS NOT. F's finish
  * above runs uncentred (since the akiyo result), so the `+ bmean` here does not give
  * the B "the same mean-centring F gets" -- it gives it a
@@ -9981,8 +9990,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
                 for (int i = 0; i < nmb; i++) {
                     /* The path pivots on its own mean (the +bmean is a
  * centring), so the gain scales what is left after it. */
-                    double bterm = strength * bratio[i];
-                    bterm = bmean + (bterm - bmean) * ac_gain;
+                    double bterm = mbt_spread(strength * bratio[i], bmean, b_aq[i], bintra[i]) - bheld;
                     double offd = (double)b_aq[i] - bterm + bcen;
                     int off = (int)lround(offd);
                     if (off < -lim) off = -lim;
@@ -9990,8 +9998,8 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
                     rq->out_boff[i] = (int8_t)off;
                 }
                 *rq->out_bvalid = 1;
-                free(bratio);
             }
+            free(bratio); free(bintra);
         }
         free(b_invq); free(b_aq);
     }

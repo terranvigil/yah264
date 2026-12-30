@@ -57,13 +57,23 @@ thread, the next anchor's walk runs
 A block's offset is `-strength * log2(1 + propagated / (intra * AQ weight))`.
 With that offset, a block that much of the future depends on codes at a lower
 QP. The strength is `5 * (1 - qcomp) * 0.7`, which is 1.4 at `--qcomp 0.6`. An
-AC gain of 1.7 then widens the boost around its frame mean. That spreads the
-allocation without moving the anchor-versus-B balance. The AQ offset is folded
-into the same per-macroblock value. Under CRF and ABR the boost isn't centered
-on zero. mb-tree runs whenever `--bframes` is above 0, or at `--bframes 0` when
-the lookahead window is on. Superfast and ultrafast turn it off. Because
-constant QP turns it off along with AQ, `--qp N` means one QP for every
-macroblock.
+AC gain of 1.5 then widens the boost around its frame mean. That spreads the
+allocation without moving the anchor-versus-B balance. The gain takes bits from
+every block below the mean, and on a smooth wall that shows as banding. So a
+block below the mean is left out of the gain when it's smooth (a negative AQ
+offset) and cheap to intra-code in the lowres. Every block then shifts by the
+same amount to hold the frame mean. A noisy sky costs too much to pass, and it
+gains nothing from extra bits. The cost rises with CRF, so fewer blocks qualify
+at coarse settings and none from about CRF 45. ABR and two-pass price it at one
+fixed setting, so the rule stays on there at any QP. With AQ off only dark
+blocks can. Under CBR and two-pass, smooth means smoother than the frame's
+average.
+
+The AQ offset is folded into the same per-macroblock value. Under CRF and ABR
+the boost isn't centered on zero. mb-tree runs whenever `--bframes` is above 0,
+or at `--bframes 0` when the lookahead window is on. Superfast and ultrafast
+turn it off. Because constant QP turns it off along with AQ, `--qp N` means one
+QP for every macroblock.
 
 **Variance AQ.** Each macroblock's energy is `l = log2(variance + floor)` on
 luma. The variance is on the 8-bit scale at every depth. The offset is
@@ -235,7 +245,7 @@ before later default changes.
 | DC rate weighting 0.25 | It loses to no weighting on all three multi-shot sequences: +0.9%, +2.0% and +1.9%. It's kept pending a v1 re-tune. On the earlier metric it won on all three. Against 0.5 it's mixed. |
 | B center pull 1.3, level 6.0 | A pull of 0 costs mobile 1.4% and sintel 0.6%, and gains stefan 0.4%. 1.6 costs akiyo 1.2% under ABR. |
 | mb-tree strength 1.4 | Restoring the full 2.0 closes the bitrate gap at equal CRF but costs 12 of 13 clips, median +4.0%. fourpeople reads +14%. |
-| mb-tree AC gain 1.7 | It was the sweep optimum on the earlier metric and is kept pending a v1 re-tune. On v1 it isn't the optimum: 1.0 reads a CRF band median of -0.08% against it, 7 of 13 better, and fourpeople -9.1%. |
+| mb-tree AC gain 1.5, with smooth blocks below the mean left out | Against 1.7 on every block it reads a mean of -2.1% at v1 90 to 95 on 52 clips at `medium`, worst clip +0.8%. 1.5 on every block reads -1.0%, worst +2.9%. Without the limit on intra cost, a clip with a noisy sky needs 2.9% more, against 0.3% with it. Talking heads in front of a plain wall gain most. At v1 84 to 90 the mean is -1.1%, and two of those heads lose 3% and 5%. |
 | reference-B mb-tree field | It loses on v1 and is kept pending a v1 re-tune. With the field off the CRF band reads a median -0.52%, 8 of 13 better. Under ABR it's flat (median -0.09%). It costs about 3% of wall. On the earlier metric it read -2.09% on the CRF band. |
 | motion-rate lambda 8 in propagation | Without it a well-tracked block passes nearly all its cost on, and importance piles up along long chains until the offsets saturate. |
 | corrected lowres costs (source half-pel phases, subpel start, the six directional modes where needed) | Older build, against the uncorrected costs: t1 CRF band median -0.34% at equal CRF, multi-shot -1.7%, -3.8% and -0.7%. +0.7% instructions at 1080p. |

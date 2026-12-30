@@ -357,8 +357,8 @@ default.
   cheapest disproof of an ABR refusal**. A real effect keeps its sign. One arm
   read +0.96%, +0.25% and -5.75% across three ladders.
   - The ABR per-clip noise floor runs 0.2 to 11 points. Measure it before any
-    ABR refusal by nudging the current default (AC gain 1.734 or 1.785 against
-    1.7), not by an arbitrary 1.02.
+    ABR refusal by nudging the current default (AC gain 1.53 or 1.575 against
+    1.5), not by an arbitrary 1.02.
   - Corroborate with the **CRF low band**, points 32-41, which has no
     rate-controller feedback.
 
