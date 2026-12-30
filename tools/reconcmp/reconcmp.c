@@ -105,22 +105,23 @@ int main(int argc,char**argv)
             for(int k=0;k<hc;k++) fwrite(hn[k].payload,1,hn[k].size,of);
     }
     sample_t *buf=malloc(fsz());
-    char fr[64]; int n=0;
+    char fr[64]; int n=0, rc=0;
     while(n<frames && fgets(fr,sizeof fr,f) && fread(buf,1,fsz(),f)==(size_t)fsz()){
         yah264_picture_t pic; memset(&pic,0,sizeof pic);
         pic.csp=YAH264_CSP_I420; pic.width=W; pic.height=H; pic.pts=n;
         pic.plane[0]=buf; pic.plane[1]=buf+(size_t)W*H; pic.plane[2]=buf+(size_t)W*H*5/4;   /* pixel units */
         pic.stride[0]=W; pic.stride[1]=W/2; pic.stride[2]=W/2;
         yah264_nal_t *nal=NULL; int cnt=0;
-        if(yah264_encoder_encode(e,&nal,&cnt,&pic)<0){fprintf(stderr,"encode fail @%d\n",n);break;}
+        if(yah264_encoder_encode(e,&nal,&cnt,&pic)<0){fprintf(stderr,"encode fail @%d\n",n);rc=1;break;}
         for(int k=0;k<cnt;k++) fwrite(nal[k].payload,1,nal[k].size,of);
         n++;
     }
     for(;;){ yah264_nal_t *nal=NULL; int cnt=0;
         int r=yah264_encoder_encode(e,&nal,&cnt,NULL);
+        if(r<0){fprintf(stderr,"flush fail\n");rc=1;}
         if(r<0||(r==0&&cnt==0)) break;
         for(int k=0;k<cnt;k++) fwrite(nal[k].payload,1,nal[k].size,of); }
     fprintf(stderr,"  fed %d frames, recon frames written %d, %dx%d\n",n,wrote,W,H);
     yah264_encoder_close(e); fclose(of); fclose(rf); free(buf); fclose(f);
-    return 0;
+    return rc;
 }
