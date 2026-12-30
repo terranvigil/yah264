@@ -7104,11 +7104,14 @@ static long eval_inter_part(y264_frame_t *f, int mbx, int mby, int part,
                 /* Lowres (lookahead) MV of this MB vs ref0 -- the current-frame
  * motion the lookahead already measured. On accelerating pans the
  * collocated (previous-frame) seed is stale; this tracks the pan.
- * ref0 + 16x16 only (it chains into the sub-part searches). */
-                if (part == 0 && r == 0 && f->lr_seed_mvx && lr_seed_on(f)) {
+ * 16x16 only (it chains into the sub-part searches); in a strobe the older
+ * refs take it too, scaled by distance. */
+                int t0 = f->poc - f->refs_poc[0], tr = f->poc - f->refs_poc[r];
+                if (part == 0 && (r == 0 || (f->wp_strobe && t0 > 0 && tr > 0)) &&
+                    f->lr_seed_mvx && lr_seed_on(f)) {
                     int li = mby * f->wmb + mbx;
-                    seeds[2 * nseeds] = f->lr_seed_mvx[li];
-                    seeds[2 * nseeds + 1] = f->lr_seed_mvy[li];
+                    seeds[2 * nseeds] = r ? f->lr_seed_mvx[li] * tr / t0 : f->lr_seed_mvx[li];
+                    seeds[2 * nseeds + 1] = r ? f->lr_seed_mvy[li] * tr / t0 : f->lr_seed_mvy[li];
                     nseeds++;
                 }
                 if (stair_l0_clamp(f, r))
