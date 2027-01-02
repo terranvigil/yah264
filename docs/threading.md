@@ -529,6 +529,7 @@ bound yet).
 | the lookahead counts each frame's flat blocks, and the launching thread skips copies and sums it doesn't need | Every slice read the whole source frame for the count, with the pool idle. | Capped veryfast: 2% to 3% less wall with 8 and 16 threads, 1% to 2% less CPU |
 | the lookahead ring's small planes and costs in one block, each quarter-pel plane set from the shared pool in another | At 4K and 8 bits a half-size plane is just under 2 MB, so none of them could use a 2 MB page alone. | At medium from 720p to 4K, 2% less wall on the EPYC with 8 and 16 threads, and 1% less on Graviton4 |
 | one cache line per row counter, read again only when the last value isn't enough, and the lookahead's half-size planes handed on instead of copied | Each macroblock's store took the line from the workers on the rows around it. An earlier test of 128-byte counters alone changed nothing. | Both together, three 4K clips at medium with 16 threads on the EPYC, the Xeon and Graviton4: up to 2% less wall, and 0.2% to 1.6% less CPU |
+| on Linux, while a picture above 1080p is coded, arrays from 32 KB to 2 MB on shared 2 MB pages, and a freed one kept for the next request of its size | The open 4K encoders hold about 1 GB of them. A 4 KB page that is read before it is written costs an interrupt to every CPU the process runs on. | Three 4K clips at medium with 16 threads on the EPYC, the Xeon and Graviton4: 0.3% to 2.7% less wall and 0.8% to 3.2% less CPU, with peak memory within 4%. At 720p and 480p the memory cost would be 9% to 25% |
 
 ## What didn't work
 

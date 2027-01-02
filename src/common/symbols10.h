@@ -280,6 +280,9 @@
 #define y264_hpel_outrow_avx2           y264_hpel_outrow_avx2_10
 #define y264_hpel_outrow_neon           y264_hpel_outrow_neon_10
 #define y264_hpel_outrow_sse4           y264_hpel_outrow_sse4_10
+#define y264_huge_keep                  y264_huge_keep_10
+#define y264_huge_pool_get              y264_huge_pool_get_10
+#define y264_huge_pool_put              y264_huge_pool_put_10
 #define y264_hw_close                   y264_hw_close_10
 #define y264_hw_encode                  y264_hw_encode_10
 #define y264_hw_headers                 y264_hw_headers_10

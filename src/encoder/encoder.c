@@ -1105,7 +1105,7 @@ static void dpbp_bag_free(yah264_encoder_t *e, struct dpb_bag *g,
         plane_free(g->plane[c], pw[c], pb[c], e->pvmul);
         plane_free(g->hpel[c], e->padded_w, Y264_LUMA_BORDER, e->pvmul);
     }
-    free(g->mvx); free(g->mvy); free(g->refidx); free(g->colpoc);
+    y264_huge_free(g->mvx); y264_huge_free(g->mvy); y264_huge_free(g->refidx); y264_huge_free(g->colpoc);
 }
 
 
@@ -4915,6 +4915,12 @@ static int tp_parse_record(const char *ln, int *type, double *cplx, double *bits
     return n;
 }
 
+/* above 1080p */
+static int huge_pictures(const yah264_encoder_t *e)
+{
+    return (long)e->width * e->height > 1920L * 1088;
+}
+
 static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
 {
     warm_lr_statics();          /* resolve env-gated lowres statics on this thread
@@ -5177,6 +5183,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         e->param.lag_threads = Y264_AUTO_LAG_REF;
     e->width = param->width;
     e->height = param->height;
+    if (huge_pictures(e)) y264_huge_keep(+1);
     e->prev_anchor_poc2 = -1;   /* calloc's 0 is a real POC; "none" is -1 */
     refb_hist_set(e, 0);        /* same reason, for the v6 reference-B history */
     /* SubWidthC/SubHeightC per chroma format (H.264 Table 6-1). */
@@ -6340,24 +6347,24 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     }
     e->lr_w = e->padded_w / 2;
     e->lr_h = e->padded_h / 2;
-    e->lowres_cur = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
-    e->lowres_prev = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
+    e->lowres_cur = y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
+    e->lowres_prev = y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
     e->lr_buf0 = e->lowres_cur;
     {
         size_t lrsz_h = (size_t)e->lr_w * e->lr_h;
         for (int k = 0; k < 3; k++) {
-            e->lr_bufhp[0][k] = malloc(lrsz_h * sizeof(pixel));
-            e->lr_bufhp[1][k] = malloc(lrsz_h * sizeof(pixel));
+            e->lr_bufhp[0][k] = y264_huge_malloc(lrsz_h * sizeof(pixel));
+            e->lr_bufhp[1][k] = y264_huge_malloc(lrsz_h * sizeof(pixel));
         }
         lr_hpreg_set(e, e->lowres_cur, e->lr_bufhp[0]);
         lr_hpreg_set(e, e->lowres_prev, e->lr_bufhp[1]);
     }
     {
         size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
-        e->lr_intra = malloc(nmb * sizeof(int));
-        e->lr_inter = malloc(nmb * sizeof(int));
-        e->lr_mvx = malloc(nmb * sizeof(int16_t));
-        e->lr_mvy = malloc(nmb * sizeof(int16_t));
+        e->lr_intra = y264_huge_malloc(nmb * sizeof(int));
+        e->lr_inter = y264_huge_malloc(nmb * sizeof(int));
+        e->lr_mvx = y264_huge_malloc(nmb * sizeof(int16_t));
+        e->lr_mvy = y264_huge_malloc(nmb * sizeof(int16_t));
         /* Lookahead window for mb-tree chain propagation, IPPP (bframes 0)
          * included. IPPP needs the lambda*MV-rate propfrac damper and the
          * widened offset bound to converge on the long P chain: without them
@@ -6411,7 +6418,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
          * whatever mb-tree does (see build_lr_subpel). */
         if (e->param.rc.method == YAH264_RC_CQP) e->mbtree_skip = 1;
         if (e->mbtree_on) {
-            e->mbtree_off = malloc(nmb);
+            e->mbtree_off = y264_huge_malloc(nmb);
             for (int k = 0; k < 64; k++) {
                 e->invq_cache[k].key = 0;
                 e->invq_cache[k].invq = NULL; e->invq_cache[k].aqoff = NULL;
@@ -6419,11 +6426,11 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
                 pthread_mutex_init(&e->invq_cache[k].mx, NULL);
             }
             e->invq_cache_init = 1;
-            e->lowres_tmp = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
+            e->lowres_tmp = y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
             if (e->la_depth == 0) {
-                e->code_panchor_lr = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
+                e->code_panchor_lr = y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
                 for (int k = 0; k < 3; k++)
-                    e->panchor_hp[k] = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
+                    e->panchor_hp[k] = y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
                 lr_hpreg_set(e, e->code_panchor_lr, e->panchor_hp);
             }
             e->code_panchor_have = 0;
@@ -6436,14 +6443,14 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
                 for (int p = 1; p < 16; p++)
                     e->lr_subpel[g][p] = o >= 0 ? e->lrset[o].pl[p]
                         : lr_plane_built(e, p)
-                        ? malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel)) : NULL;
+                        ? y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel)) : NULL;
             }
         }
         if (e->la_depth > 0) {
-            e->la_var = malloc(nmb * 2 * sizeof *e->la_var);
-            e->lr_seed_mvx = malloc(nmb * sizeof(int16_t));
-            e->lr_seed_mvy = malloc(nmb * sizeof(int16_t));
-            e->lr_seed_cost = malloc(nmb * sizeof(int32_t));
+            e->la_var = y264_huge_malloc(nmb * 2 * sizeof *e->la_var);
+            e->lr_seed_mvx = y264_huge_malloc(nmb * sizeof(int16_t));
+            e->lr_seed_mvy = y264_huge_malloc(nmb * sizeof(int16_t));
+            e->lr_seed_cost = y264_huge_malloc(nmb * sizeof(int32_t));
             size_t lrsz = (size_t)e->lr_w * e->lr_h;
             /* one block for the ring's analysis arrays, so they share 2 MB pages; the
              * half-pel planes go last, since the fastest presets never touch them */
@@ -6471,44 +6478,44 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
                 e->panchor_hp[k] = y264_huge_carve(&hp, lrb);
             lr_hpreg_set(e, e->code_panchor_lr, e->panchor_hp);
             if (la_ring_short(e)) {
-                e->la_prev_buf = malloc(lrsz * sizeof(pixel));
-                e->la_anchor_buf = malloc(lrsz * sizeof(pixel));
+                e->la_prev_buf = y264_huge_malloc(lrsz * sizeof(pixel));
+                e->la_anchor_buf = y264_huge_malloc(lrsz * sizeof(pixel));
                 for (int k = 0; k < 3; k++)
-                    e->la_anchor_hp[k] = malloc(lrsz * sizeof(pixel));
+                    e->la_anchor_hp[k] = y264_huge_malloc(lrsz * sizeof(pixel));
                 lr_hpreg_set(e, e->la_anchor_buf, e->la_anchor_hp);
             }
             e->la_votes = calloc(LR_PAN_VOTES, sizeof *e->la_votes);
-            e->la_anchor_mvx = malloc(nmb * sizeof(int16_t));
-            e->la_anchor_mvy = malloc(nmb * sizeof(int16_t));
+            e->la_anchor_mvx = y264_huge_malloc(nmb * sizeof(int16_t));
+            e->la_anchor_mvy = y264_huge_malloc(nmb * sizeof(int16_t));
             e->la_anchor_mv_have = 0;
             e->la_anchor_poc = 0;
             e->cur_bseed = -1;
             e->bseed_pend_valid = 0;
             if (e->param.bframes > 0) {     /* B lowres pair-seed pipeline */
                 for (int k = 0; k < 4; k++) {
-                    e->bseed_pend[k] = malloc(nmb * sizeof(int16_t));
-                    e->bseed_cur[k] = malloc(nmb * sizeof(int16_t));
+                    e->bseed_pend[k] = y264_huge_malloc(nmb * sizeof(int16_t));
+                    e->bseed_cur[k] = y264_huge_malloc(nmb * sizeof(int16_t));
                     for (int b = 0; b < 8; b++)
-                        e->bseed[b][k] = malloc(nmb * sizeof(int16_t));
+                        e->bseed[b][k] = y264_huge_malloc(nmb * sizeof(int16_t));
                 }
                 for (int b = 0; b < 8; b++) e->bseed_valid[b] = 0;
                 if (y264_env("Y264_BLATE_STAT"))  /* measurement-only cost bank */
                     for (int k = 0; k < 3; k++) {
-                        e->bseedc_pend[k] = malloc(nmb * sizeof(int32_t));
+                        e->bseedc_pend[k] = y264_huge_malloc(nmb * sizeof(int32_t));
                         for (int b = 0; b < 8; b++)
-                            e->bseedc[b][k] = malloc(nmb * sizeof(int32_t));
+                            e->bseedc[b][k] = y264_huge_malloc(nmb * sizeof(int32_t));
                     }
                 /* Band aggregates of the same legs, three int32 per row band.
  * Unlike the per-macroblock cost bank above these ship, so they are
  * allocated always and carried on the async path too. */
                 e->bseedb_bytes = 3 * e->height_in_mbs * (int)sizeof(int32_t);
-                e->bseedb_pend = malloc((size_t)e->bseedb_bytes);
+                e->bseedb_pend = y264_huge_malloc((size_t)e->bseedb_bytes);
                 for (int b = 0; b < 8; b++)
-                    e->bseedb[b] = malloc((size_t)e->bseedb_bytes);
+                    e->bseedb[b] = y264_huge_malloc((size_t)e->bseedb_bytes);
             }
             e->badapt_on = param->badapt && e->param.bframes > 0 && e->la_depth >= 2;
-            e->la_prop_a = malloc(nmb * sizeof(double));
-            e->la_prop_b = malloc(nmb * sizeof(double));
+            e->la_prop_a = y264_huge_malloc(nmb * sizeof(double));
+            e->la_prop_b = y264_huge_malloc(nmb * sizeof(double));
         }
     }
 
@@ -6518,15 +6525,15 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     e->ref1[1] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);                    /* reorder logic uses it even */
     e->ref1[2] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);                    /* with 0 B frames */
     for (int i = 0; i < e->bframes && i < 8; i++) {
-        e->blowres[i] = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
-        e->bdintra[i] = malloc((size_t)e->width_in_mbs * e->height_in_mbs * sizeof(int32_t));
+        e->blowres[i] = y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
+        e->bdintra[i] = y264_huge_malloc((size_t)e->width_in_mbs * e->height_in_mbs * sizeof(int32_t));
         e->bdintra_valid[i] = 0;
         {
             for (int k = 0; k < 3; k++)
-                e->blowres_hp[i][k] = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
+                e->blowres_hp[i][k] = y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
             lr_hpreg_set(e, e->blowres[i], e->blowres_hp[i]);
         }
-        e->bmbtree_off[i] = malloc((size_t)e->width_in_mbs * e->height_in_mbs);
+        e->bmbtree_off[i] = y264_huge_malloc((size_t)e->width_in_mbs * e->height_in_mbs);
         e->bmbtree_valid[i] = 0;
     }
     for (int i = 0; i < e->bframes; i++) {
@@ -6555,20 +6562,20 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
 
     e->mv_stride = e->width_in_mbs * 4;
     size_t mvcount = (size_t)e->mv_stride * e->height_in_mbs * 4;
-    e->mvx = malloc(mvcount * sizeof(int16_t));
-    e->mvy = malloc(mvcount * sizeof(int16_t));
-    e->refidx = malloc(mvcount);
-    e->mvx1 = malloc(mvcount * sizeof(int16_t));
-    e->mvy1 = malloc(mvcount * sizeof(int16_t));
-    e->refidx1 = malloc(mvcount);
-    e->mvdx = malloc(mvcount * sizeof(int16_t));
-    e->mvdy = malloc(mvcount * sizeof(int16_t));
-    e->mvdx1 = malloc(mvcount * sizeof(int16_t));
-    e->mvdy1 = malloc(mvcount * sizeof(int16_t));
-    e->colmvx = malloc(mvcount * sizeof(int16_t));
-    e->colmvy = malloc(mvcount * sizeof(int16_t));
-    e->colref = malloc(mvcount);
-    e->colpoc = malloc(mvcount * sizeof(int16_t));
+    e->mvx = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->mvy = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->refidx = y264_huge_malloc(mvcount);
+    e->mvx1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->mvy1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->refidx1 = y264_huge_malloc(mvcount);
+    e->mvdx = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->mvdy = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->mvdx1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->mvdy1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->colmvx = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->colmvy = y264_huge_malloc(mvcount * sizeof(int16_t));
+    e->colref = y264_huge_malloc(mvcount);
+    e->colpoc = y264_huge_malloc(mvcount * sizeof(int16_t));
 
     /* DPB slots for b-pyramid: recon planes + list-0 motion per reference. */
     if (e->b_pyramid) {
@@ -6578,10 +6585,10 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             e->dpb[i].plane[0] = plane_alloc(e->padded_w, e->padded_h, Y264_LUMA_BORDER, e->pvmul);
             e->dpb[i].plane[1] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);
             e->dpb[i].plane[2] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);
-            e->dpb[i].mvx = malloc(mvcount * sizeof(int16_t));
-            e->dpb[i].mvy = malloc(mvcount * sizeof(int16_t));
-            e->dpb[i].refidx = malloc(mvcount);
-            e->dpb[i].colpoc = malloc(mvcount * sizeof(int16_t));
+            e->dpb[i].mvx = y264_huge_malloc(mvcount * sizeof(int16_t));
+            e->dpb[i].mvy = y264_huge_malloc(mvcount * sizeof(int16_t));
+            e->dpb[i].refidx = y264_huge_malloc(mvcount);
+            e->dpb[i].colpoc = y264_huge_malloc(mvcount * sizeof(int16_t));
             e->dpb[i].used = 0;
             e->dpb[i].hpel_valid = 0;
             if (e->hpel_on)
@@ -6599,12 +6606,12 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     int cbw = 4 / e->sub_w, cbh = 4 / e->sub_h;
     e->nnz_stride[0] = e->width_in_mbs * 4;
     e->nnz_stride[1] = e->nnz_stride[2] = e->width_in_mbs * cbw;
-    e->nnz[0] = malloc((size_t)e->nnz_stride[0] * e->height_in_mbs * 4);
-    e->nnz[1] = malloc((size_t)e->nnz_stride[1] * e->height_in_mbs * cbh);
-    e->nnz[2] = malloc((size_t)e->nnz_stride[2] * e->height_in_mbs * cbh);
+    e->nnz[0] = y264_huge_malloc((size_t)e->nnz_stride[0] * e->height_in_mbs * 4);
+    e->nnz[1] = y264_huge_malloc((size_t)e->nnz_stride[1] * e->height_in_mbs * cbh);
+    e->nnz[2] = y264_huge_malloc((size_t)e->nnz_stride[2] * e->height_in_mbs * cbh);
     e->i4mode_stride = e->width_in_mbs * 4;
-    e->i4mode = malloc((size_t)e->i4mode_stride * e->height_in_mbs * 4);
-    e->mbcbp = malloc((size_t)e->width_in_mbs * e->height_in_mbs * sizeof(int));
+    e->i4mode = y264_huge_malloc((size_t)e->i4mode_stride * e->height_in_mbs * 4);
+    e->mbcbp = y264_huge_malloc((size_t)e->width_in_mbs * e->height_in_mbs * sizeof(int));
 
     e->aq_strength = param->aq_strength;
     if (param->rc.method == YAH264_RC_CQP) e->aq_strength = 0.f;   /* constant QP means no AQ */
@@ -6656,19 +6663,19 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
     e->crf_dc = 0.0;
     size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
     if (e->aq_strength > 0.f) {
-        e->aq_off = malloc(nmb);
-        e->mbvar = malloc(nmb * 2 * sizeof(uint32_t));
+        e->aq_off = y264_huge_malloc(nmb);
+        e->mbvar = y264_huge_malloc(nmb * 2 * sizeof(uint32_t));
     }
     if (e->fields) {                     /* the per-field halves (encoder.h) */
-        e->fld_aq = malloc(nmb);
-        e->fld_mbt = malloc(nmb);
+        e->fld_aq = y264_huge_malloc(nmb);
+        e->fld_mbt = y264_huge_malloc(nmb);
     }
     /* Per-MB coded QP for the deblock: needed whenever the QP varies per MB,
  * i.e. AQ or mb-tree. */
     if (e->aq_strength > 0.f || e->mbtree_on)
-        e->mbqp = malloc(nmb);
+        e->mbqp = y264_huge_malloc(nmb);
     if (e->param.transform8x8)
-        e->mb_tr8 = malloc(nmb);
+        e->mb_tr8 = y264_huge_malloc(nmb);
 
     size_t frame_bytes = luma + 2 * chroma;
     /* Worst-case CAVLC expansion happens at QP 0 on incompressible content: a
@@ -6795,22 +6802,22 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             int ok = 1;
             for (int g = 0; g < 2; g++) {
                 struct w2_gen *G = &e->gen[g];
-                G->nnz[0] = malloc(nnz0); G->nnz[1] = malloc(nnzc); G->nnz[2] = malloc(nnzc);
-                G->i4mode = malloc(i4sz);
-                G->mbcbp = malloc(nmb * sizeof(int));
-                G->mvx = malloc(mvcount * sizeof(int16_t));
-                G->mvy = malloc(mvcount * sizeof(int16_t));
-                G->mvx1 = malloc(mvcount * sizeof(int16_t));
-                G->mvy1 = malloc(mvcount * sizeof(int16_t));
-                G->refidx = malloc(mvcount);
-                G->refidx1 = malloc(mvcount);
-                G->mvdx = malloc(mvcount * sizeof(int16_t));
-                G->mvdy = malloc(mvcount * sizeof(int16_t));
-                G->mvdx1 = malloc(mvcount * sizeof(int16_t));
-                G->mvdy1 = malloc(mvcount * sizeof(int16_t));
-                G->mb_tr8 = e->mb_tr8 ? malloc(nmb) : NULL;
-                G->aq_off = e->aq_off ? malloc(nmb) : NULL;
-                G->mbtree_off = e->mbtree_off ? malloc(nmb) : NULL;
+                G->nnz[0] = y264_huge_malloc(nnz0); G->nnz[1] = y264_huge_malloc(nnzc); G->nnz[2] = y264_huge_malloc(nnzc);
+                G->i4mode = y264_huge_malloc(i4sz);
+                G->mbcbp = y264_huge_malloc(nmb * sizeof(int));
+                G->mvx = y264_huge_malloc(mvcount * sizeof(int16_t));
+                G->mvy = y264_huge_malloc(mvcount * sizeof(int16_t));
+                G->mvx1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+                G->mvy1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+                G->refidx = y264_huge_malloc(mvcount);
+                G->refidx1 = y264_huge_malloc(mvcount);
+                G->mvdx = y264_huge_malloc(mvcount * sizeof(int16_t));
+                G->mvdy = y264_huge_malloc(mvcount * sizeof(int16_t));
+                G->mvdx1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+                G->mvdy1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+                G->mb_tr8 = e->mb_tr8 ? y264_huge_malloc(nmb) : NULL;
+                G->aq_off = e->aq_off ? y264_huge_malloc(nmb) : NULL;
+                G->mbtree_off = e->mbtree_off ? y264_huge_malloc(nmb) : NULL;
                 G->rbsp = malloc(e->rbsp_cap);
                 if (!G->nnz[0] || !G->nnz[1] || !G->nnz[2] || !G->i4mode || !G->mbcbp ||
                     !G->mvx || !G->mvy || !G->mvx1 || !G->mvy1 || !G->refidx || !G->refidx1 ||
@@ -6889,12 +6896,12 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
         struct mbt_ahead *ma = calloc(1, sizeof *ma);
         size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
         if (ma) {
-            ma->off = malloc(nmb); ma->boff = malloc(nmb);
+            ma->off = y264_huge_malloc(nmb); ma->boff = y264_huge_malloc(nmb);
             ma->bg = ma->off && ma->boff ? ntp_bg_create_named("y264-mbtree") : NULL;
             if (ma->bg)
                 e->mbta = ma;
             else {
-                free(ma->off); free(ma->boff); free(ma);
+                y264_huge_free(ma->off); y264_huge_free(ma->boff); free(ma);
             }
         }
     }
@@ -7654,7 +7661,7 @@ static void mbtree_invqscale(yah264_encoder_t *e, long key, pixel *const *pl,
     double sum = 0, sum2 = 0;
     /* the dark-block cuts and the luma mean and variance the gate reads; NULL
      * when the term is off */
-    float *dk = y264_aq_dark(0.0, 0.0) < 0.0 ? malloc((size_t)n * 3 * sizeof(float)) : NULL;
+    float *dk = y264_aq_dark(0.0, 0.0) < 0.0 ? y264_huge_malloc((size_t)n * 3 * sizeof(float)) : NULL;
     float *means = dk ? dk + n : NULL, *vars = dk ? dk + 2 * n : NULL;
     int nbright = 0;
     y264_mbsums_t *ms = mbsums_at(e, key);
@@ -7706,7 +7713,7 @@ static void mbtree_invqscale(yah264_encoder_t *e, long key, pixel *const *pl,
         invq[i] = pow(2.0, -off / 6.0);
         wsum += invq[i];
     }
-    free(dk);
+    y264_huge_free(dk);
     double norm = n / wsum;
     for (int i = 0; i < n; i++) invq[i] *= norm;
 }
@@ -7735,8 +7742,8 @@ static void mbtree_invqscale_k(yah264_encoder_t *e, long key, pixel *const *pl,
     struct invq_slot *sl = &e->invq_cache[key % 64];
     pthread_mutex_lock(&sl->mx);
     if (sl->key != key) {
-        if (!sl->invq) sl->invq = malloc(n * sizeof(double));
-        if (!sl->aqoff) sl->aqoff = malloc(n * sizeof(float));
+        if (!sl->invq) sl->invq = y264_huge_malloc(n * sizeof(double));
+        if (!sl->aqoff) sl->aqoff = y264_huge_malloc(n * sizeof(float));
         if (!sl->invq || !sl->aqoff) {
             pthread_mutex_unlock(&sl->mx);
             mbtree_invqscale(e, key, pl, stride, wmb, hmb, fade, vfade, gbars, strength, invq, aq_off);
@@ -7774,7 +7781,7 @@ static void mbtree_psw_k(yah264_encoder_t *e, long key, pixel *const *pl,
     if (sl) {
         pthread_mutex_lock(&sl->mx);
         if (sl->key == key && !sl->psw_ok) {
-            if (!sl->psw) sl->psw = malloc(n * sizeof(double));
+            if (!sl->psw) sl->psw = y264_huge_malloc(n * sizeof(double));
             if (sl->psw) { memcpy(sl->psw, psw, n * sizeof(double)); sl->psw_ok = 1; }
         }
         pthread_mutex_unlock(&sl->mx);
@@ -7816,7 +7823,7 @@ static void la_chain_prop(yah264_encoder_t *e, double *prop)
     if (na == 0)
         return;
     double *in = e->la_prop_a, *out = e->la_prop_b;
-    double *invq = malloc(nmb * sizeof(double));
+    double *invq = y264_huge_malloc(nmb * sizeof(double));
     for (int i = 0; i < nmb; i++) in[i] = 0;
     for (int k = na - 1; k >= 0; k--) {
         struct la_entry *en = &e->la[idx[k]];
@@ -7842,7 +7849,7 @@ static void la_chain_prop(yah264_encoder_t *e, double *prop)
             }
         if (k != 0) { double *t = in; in = out; out = t; }
     }
-    free(invq);
+    y264_huge_free(invq);
 }
 
 /* Quarter-pel splat (8-lowres-px MB cell = 32 quarter-units,
@@ -8342,7 +8349,7 @@ static pixel *const *mbt_ws_sub(yah264_encoder_t *e, int tid, int h)
     if (!sp[2] && lr_plane_built(e, 2)) {
         size_t lrsz = (size_t)e->lr_w * e->lr_h;
         for (int p = 1; p < 16; p++)
-            sp[p] = lr_plane_built(e, p) ? malloc(lrsz * sizeof(pixel)) : NULL;
+            sp[p] = lr_plane_built(e, p) ? y264_huge_malloc(lrsz * sizeof(pixel)) : NULL;
     }
     return sp;
 }
@@ -8362,9 +8369,9 @@ static int mbt_ensure_ws(yah264_encoder_t *e, int nws)
  * every worker up front (two 1080p sets are 15.7 MB a worker). */
         for (int p = 0; p < 16; p++)
             e->mbt_subpel[w][0][p] = e->mbt_subpel[w][1][p] = NULL;
-        e->mbt_lrtmp[w] = malloc(lrsz * sizeof(pixel));
-        e->mbt_invq[w]  = malloc((size_t)nmb * sizeof(double));
-        e->mbt_aqoff[w] = malloc((size_t)nmb * sizeof(float));
+        e->mbt_lrtmp[w] = y264_huge_malloc(lrsz * sizeof(pixel));
+        e->mbt_invq[w]  = y264_huge_malloc((size_t)nmb * sizeof(double));
+        e->mbt_aqoff[w] = y264_huge_malloc((size_t)nmb * sizeof(float));
         if (!e->mbt_lrtmp[w] || !e->mbt_invq[w] || !e->mbt_aqoff[w]) return 0;
         e->mbt_nws = w + 1;
     }
@@ -8720,14 +8727,14 @@ static int mbt_pa_setup(struct mbt_pa_ctx *c, int tid, int s, struct mbt_pa_st *
     const pixel *flr;
     double pa_ta = pa_t0 ? tprof_ms() : 0.0;
     if (!c->src[s].lr) {
-        pixel *lr = own ? malloc((size_t)lw * lh * sizeof(pixel)) : NULL;
+        pixel *lr = own ? y264_huge_malloc((size_t)lw * lh * sizeof(pixel)) : NULL;
         st->flr_own = lr;
         if (!lr) lr = e->mbt_lrtmp[tid];
         downscale(lr, lw, lh, c->src[s].full[0], e->pstride[0]);
         flr = lr;
     } else flr = c->src[s].lr;
     double pa_tb = pa_t0 ? tprof_ms() : 0.0;
-    double *pswf = own ? malloc((size_t)nmb * sizeof(double)) : NULL;
+    double *pswf = own ? y264_huge_malloc((size_t)nmb * sizeof(double)) : NULL;
     st->pswf_own = pswf;
     if (!pswf) pswf = invq_s;       /* this worker's scratch now holds 2^(-aq_off/6) */
     mbtree_psw_k(e, c->src[s].push, c->src[s].full, e->pstride[0], wmb, hmb, pswf, aqoff_s);
@@ -8783,13 +8790,13 @@ static int mbt_pa_setup(struct mbt_pa_ctx *c, int tid, int s, struct mbt_pa_st *
     int16_t *pseed = NULL;
     const int16_t *sd0x = NULL, *sd0y = NULL, *sd1x = NULL, *sd1y = NULL;
     if (pair_scale_on() && !bleg0 && !c->src[s].is_anchor) {
-        pseed = malloc((size_t)nmb * 4 * sizeof *pseed);
+        pseed = y264_huge_malloc((size_t)nmb * 4 * sizeof *pseed);
         int h0 = 0, h1 = 0;
         if (pseed && mbt_pair_seed(e, c, s, nmb, pseed, &h0, &h1)) {
             if (h0) { sd0x = pseed; sd0y = pseed + nmb; }
             if (h1) { sd1x = pseed + 2 * nmb; sd1y = pseed + 3 * nmb; }
         }
-        if (!sd0x && !sd1x) { free(pseed); pseed = NULL; }
+        if (!sd0x && !sd1x) { y264_huge_free(pseed); pseed = NULL; }
     }
     if (mbt_split_env()) {          /* coverage, not timing: why did this source
  * search instead of reusing? */
@@ -8978,7 +8985,7 @@ static int mbt_pa_rows(const struct mbt_pa_ctx *c, int s, const struct mbt_pa_st
 /* free the setup's buffers and mark the owner's memo valid */
 static void mbt_pa_finish(const struct mbt_pa_ctx *c, int s, struct mbt_pa_st *st, int ok)
 {
-    free(st->pseed); free(st->pswf_own); free(st->flr_own);
+    y264_huge_free(st->pseed); y264_huge_free(st->pswf_own); y264_huge_free(st->flr_own);
     double pa_t0 = st->pa_t0, pa_t1 = st->pa_t1; int pa_g = st->pa_g;
     if (!ok) return;
     if (mbt_split_env()) { double te = tprof_ms(); g_mbt_split.pa_setup_ms += pa_t1 - pa_t0; g_mbt_split.pa_ms[pa_g] += te - pa_t1; g_mbt_split.pa_n[pa_g]++; }
@@ -9268,7 +9275,7 @@ static int mbt_misswhy_env(void)
 
 static void mbt_memo_free(struct mbt_memo *m)
 {
-    free(m->pi); free(m->pin); free(m->plu); free(m->pmv); free(m->psw);
+    y264_huge_free(m->pi); y264_huge_free(m->pin); y264_huge_free(m->plu); y264_huge_free(m->pmv); y264_huge_free(m->psw);
     memset(m, 0, sizeof *m);
 }
 
@@ -9276,11 +9283,11 @@ static void mbt_memo_free(struct mbt_memo *m)
 static int mbt_memo_alloc(struct mbt_memo *m, int nmb)
 {
     if (m->pi) return 1;
-    m->pi  = malloc((size_t)nmb * sizeof(long));
-    m->pin = malloc((size_t)nmb * sizeof(long));
-    m->plu = malloc((size_t)nmb);
-    m->pmv = malloc((size_t)nmb * 4 * sizeof(int));
-    m->psw = malloc((size_t)nmb * sizeof(double));
+    m->pi  = y264_huge_malloc((size_t)nmb * sizeof(long));
+    m->pin = y264_huge_malloc((size_t)nmb * sizeof(long));
+    m->plu = y264_huge_malloc((size_t)nmb);
+    m->pmv = y264_huge_malloc((size_t)nmb * 4 * sizeof(int));
+    m->psw = y264_huge_malloc((size_t)nmb * sizeof(double));
     if (m->pi && m->pin && m->plu && m->pmv && m->psw) return 1;
     mbt_memo_free(m);
     return 0;
@@ -9362,9 +9369,10 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
             anc[na].push = b->push; na++;
         } else refb_buf = -1;
     }
-    double *prop = calloc((size_t)na * nmb, sizeof(double));  /* per-anchor accumulators */
-    double *Fw   = malloc(nmb * sizeof(double));              /* F's weight 2^(-aqoff/6) */
-    if (!prop || !Fw) { free(prop); free(Fw); return 0; }
+    double *prop = y264_huge_malloc((size_t)na * nmb * sizeof(double));  /* per-anchor accumulators */
+    double *Fw   = y264_huge_malloc(nmb * sizeof(double));              /* F's weight 2^(-aqoff/6) */
+    if (!prop || !Fw) { y264_huge_free(prop); y264_huge_free(Fw); return 0; }
+    memset(prop, 0, (size_t)na * nmb * sizeof(double));
     for (int i = 0; i < nmb; i++) Fw[i] = pow(2.0, -(double)aq_fold[i] / 6.0);
 
     double mvlambda = MBTREE_MVLAMBDA;
@@ -9464,7 +9472,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
         || !s_pastpush || !s_futpush) {
         free(s_past); free(s_fut); free(s_self); free(s_pastpoc); free(s_futpoc);
         free(s_pastlr); free(s_futlr); free(s_pastpush); free(s_futpush);
-        free(prop); free(Fw); return 0;
+        y264_huge_free(prop); y264_huge_free(Fw); return 0;
     }
     for (int s = 0; s < ns; s++) {
         int past = -1, fut = -1, self = -1, bp = -(1 << 30), bf = (1 << 30);
@@ -9506,7 +9514,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     if (!alloc_ok) {                    /* OOM: legacy fallback (as the slab OOM did) */
         free(s_past); free(s_fut); free(s_self); free(s_pastpoc); free(s_futpoc);
         free(s_pastlr); free(s_futlr); free(s_pastpush); free(s_futpush);
-        free(prop); free(Fw); return 0;
+        y264_huge_free(prop); y264_huge_free(Fw); return 0;
     }
 
     /* the caller waited for the step that finalizes every anchor inside the
@@ -9556,7 +9564,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
     if (!use_pool && !mbt_ensure_ws(e, 1)) {                  /* need slot 0 for serial */
         free(s_past); free(s_fut); free(s_self); free(s_pastpoc); free(s_futpoc);
         free(s_pastlr); free(s_futlr); free(s_pastpush); free(s_futpush);
-        free(prop); free(Fw); return 0;
+        y264_huge_free(prop); y264_huge_free(Fw); return 0;
     }
     int sub0[MAXS], sub1[MAXS];
     {
@@ -9784,7 +9792,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
             if (satdmode) {
                 if (!plr || !flr2) continue;
                 if (!srclr) {                   /* buffered B: no lowres kept */
-                    if (!lrtmp) lrtmp = malloc((size_t)lw * lh * sizeof(pixel));
+                    if (!lrtmp) lrtmp = y264_huge_malloc((size_t)lw * lh * sizeof(pixel));
                     if (!lrtmp) continue;
                     downscale(lrtmp, lw, lh, src[s].full[0], e->pstride[0]);
                     srclr = lrtmp;
@@ -9869,7 +9877,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
             fprintf(stderr, "lrvote poc=%d col=%d past=%d T=%ld S=%ld n=%ld\n",
                     src[s].poc, src[sf].poc, s_pastpoc[s], vt, vs, vn);
         }
-        free(lrtmp);
+        y264_huge_free(lrtmp);
     }
     free(s_past); free(s_fut); free(s_self); free(s_pastpoc); free(s_futpoc);
     free(s_pastlr); free(s_futlr); free(s_pastpush); free(s_futpush);
@@ -9883,7 +9891,7 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
  * rather than paying nmb log2 twice -- mb-tree sits on the serial floor and
  * this runs per anchor. */
     double term_mean = 0, held = 0;
-    double *ratio_c = malloc((size_t)nmb * sizeof(double));
+    double *ratio_c = y264_huge_malloc((size_t)nmb * sizeof(double));
     if (ratio_c) {
         for (int i = 0; i < nmb; i++) {
             long li = (long)rq->anchor_intra[i];
@@ -9945,8 +9953,8 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
  * - its intra costs, which weight the propagate ratio;
  * - the same mean-centring F gets, or the B takes a systematic shift. */
         const double *rp = prop + (size_t)refb_anc * nmb;
-        double *b_invq = malloc((size_t)nmb * sizeof(double));
-        float  *b_aq   = malloc((size_t)nmb * sizeof(float));
+        double *b_invq = y264_huge_malloc((size_t)nmb * sizeof(double));
+        float  *b_aq   = y264_huge_malloc((size_t)nmb * sizeof(float));
         if (b_invq && b_aq) {
             /* Costs ~1.2pp of wall on CIF. Reusing the source-side aqoff the
  * walk already computes atwould recover that, but a
@@ -9959,8 +9967,8 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
             /* One intra pass, cached: the centring mean and the field both need
  * the same per-MB ratio, and blk8_intra_dispatch over every block is
  * the whole added cost of this feature. */
-            double *bratio = malloc((size_t)nmb * sizeof(double));
-            double *bintra = malloc((size_t)nmb * sizeof(double));
+            double *bratio = y264_huge_malloc((size_t)nmb * sizeof(double));
+            double *bintra = y264_huge_malloc((size_t)nmb * sizeof(double));
             if (bratio && bintra) {
                 double bmean = 0.0, bheld = 0.0;
                 for (int my = 0; my < hmb; my++)
@@ -10003,11 +10011,11 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
                 }
                 *rq->out_bvalid = 1;
             }
-            free(bratio); free(bintra);
+            y264_huge_free(bratio); y264_huge_free(bintra);
         }
-        free(b_invq); free(b_aq);
+        y264_huge_free(b_invq); y264_huge_free(b_aq);
     }
-    free(prop); free(Fw); free(ratio_c);
+    y264_huge_free(prop); y264_huge_free(Fw); y264_huge_free(ratio_c);
     if (split_on) g_mbt_split.fin += tprof_ms() - t_s;
     return 1;
 }
@@ -10044,15 +10052,16 @@ static int compute_mbtree(yah264_encoder_t *e, const struct mbt_req *rq)
     int lw = e->lr_w, lh = e->lr_h;
     const pixel *anchor_lr = rq->anchor_lr;       /* anchor's lowres (post-swap) */
     *rq->out_mean = 0.0;                          /* derived path sets the real value */
-    double *prop = calloc(nmb, sizeof(double));
-    double *anchor_invq = malloc(nmb * sizeof(double));
-    double *bq = malloc(nmb * sizeof(double));
-    float  *aq_fold = malloc(nmb * sizeof(float));
+    double *prop = y264_huge_malloc(nmb * sizeof(double));
+    double *anchor_invq = y264_huge_malloc(nmb * sizeof(double));
+    double *bq = y264_huge_malloc(nmb * sizeof(double));
+    float  *aq_fold = y264_huge_malloc(nmb * sizeof(float));
     if (!prop || !anchor_invq || !bq || !aq_fold) {
-        free(prop); free(anchor_invq); free(bq); free(aq_fold);
+        y264_huge_free(prop); y264_huge_free(anchor_invq); y264_huge_free(bq); y264_huge_free(aq_fold);
         for (int i = 0; i < nmb; i++) rq->out_off[i] = 0;
         return 1;
     }
+    memset(prop, 0, nmb * sizeof(double));
     /* Anchor's own AQ offset (to fold in) and inv_qscale (to weight its
  * self-importance in the finish ratio), from the SAME full-res 16x16
  * variance aq_analyze uses at encode time. */
@@ -10066,7 +10075,7 @@ static int compute_mbtree(yah264_encoder_t *e, const struct mbt_req *rq)
  * accepted akiyo regression). */
     if (compute_mbtree_wholebuf(e, rq, aq_fold)) {
         mbt_note_coded(e, rq);
-        free(prop); free(anchor_invq); free(bq); free(aq_fold);
+        y264_huge_free(prop); y264_huge_free(anchor_invq); y264_huge_free(bq); y264_huge_free(aq_fold);
         return 1;
     }
 
@@ -10209,7 +10218,7 @@ static int compute_mbtree(yah264_encoder_t *e, const struct mbt_req *rq)
         if (off < -lim) off = -lim; else if (off > lim) off = lim;
         rq->out_off[i] = (int8_t)off;
     }
-    free(prop); free(anchor_invq); free(bq); free(aq_fold);
+    y264_huge_free(prop); y264_huge_free(anchor_invq); y264_huge_free(bq); y264_huge_free(aq_fold);
     return 1;
 }
 
@@ -10431,14 +10440,14 @@ static void mbt_ahead_main(void *arg)
     size_t nmb = (size_t)e->width_in_mbs * e->height_in_mbs;
     ntp_pool_home_bind(e->pool);
     la_th_wait_step(e, ma->need);
-    double *invq = malloc(nmb * sizeof *invq);
-    float *aq = malloc(nmb * sizeof *aq);
+    double *invq = y264_huge_malloc(nmb * sizeof *invq);
+    float *aq = y264_huge_malloc(nmb * sizeof *aq);
     if (invq && aq) {
         mbtree_invqscale_k(e, ma->rq.anchor_push, ma->rq.anchor_planes, e->pstride[0],
                            e->width_in_mbs, e->height_in_mbs, e->aq_strength, invq, aq);
         ma->ok = compute_mbtree_wholebuf(e, &ma->rq, aq);
     }
-    free(invq); free(aq);
+    y264_huge_free(invq); y264_huge_free(aq);
 }
 
 static void mbt_ahead_join(yah264_encoder_t *e)
@@ -11573,7 +11582,7 @@ static void lr_sub_fresh(yah264_encoder_t *e, int g)
     e->lr_sub_obj[g] = o;
     for (int p = 1; p < 16; p++)                /* o < 0: OOM, a private set */
         e->lr_subpel[g][p] = o >= 0 ? e->lrset[o].pl[p]
-            : lr_plane_built(e, p) ? malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel)) : NULL;
+            : lr_plane_built(e, p) ? y264_huge_malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel)) : NULL;
 }
 /* After the lookahead built set g from the ring lowres `key` of push `push`. */
 static void lr_sub_publish(yah264_encoder_t *e, int g, long push, const pixel *key)
@@ -12220,7 +12229,7 @@ static void la_matte_note(yah264_encoder_t *e, const struct la_entry *en)
     m->key = -1;
     if (y264_aq_dark(0.0, 0.0) >= 0.0 || e->aq_strength <= 0.f || !e->la_var) return;
     int wmb = e->width_in_mbs, hmb = e->height_in_mbs, n = wmb * hmb;
-    float *means = malloc(2 * (size_t)n * sizeof *means);
+    float *means = y264_huge_malloc(2 * (size_t)n * sizeof *means);
     if (!means) return;
     float *vars = means + n;
     const pixel *src = en->plane[0];
@@ -12234,7 +12243,7 @@ static void la_matte_note(yah264_encoder_t *e, const struct la_entry *en)
     y264_aq_floor_lift(src, stride, wmb, hmb, vars);
     double black = e->sps.vs_full_range ? 0.0 : 16.0 * (1 << (Y264_BIT_DEPTH - 8));
     m->noisy = y264_aq_matte_cand(means, vars, wmb, hmb, black, m->cand, m->lvl);
-    free(means);
+    y264_huge_free(means);
     m->key = p;
     /* this push, as the last of a stream would see it; then the one before,
      * now that its successor is here. A one-frame window may code a push
@@ -12326,7 +12335,7 @@ static void la_chain_step(yah264_encoder_t *e, struct la_entry *en)
     if (ms) {
         size_t sz = (size_t)wmb * hmb * 2 * sizeof *ms->v;
         pthread_mutex_lock(&ms->mx);
-        if (!ms->v) ms->v = malloc(sz);
+        if (!ms->v) ms->v = y264_huge_malloc(sz);
         if (ms->v) memcpy(ms->v, e->la_var, sz);
         ms->key = en->push_idx;
         pthread_mutex_unlock(&ms->mx);
@@ -13604,16 +13613,16 @@ static void fleaf_free(yah264_encoder_t *e, struct fpipe_leaf *L)
     if (!L)
         return;
     struct w2_gen *G = &L->g;
-    free(G->nnz[0]); free(G->nnz[1]); free(G->nnz[2]);
-    free(G->i4mode); free(G->mbcbp);
-    free(G->mvx); free(G->mvy); free(G->mvx1); free(G->mvy1);
-    free(G->refidx); free(G->refidx1);
-    free(G->mvdx); free(G->mvdy); free(G->mvdx1); free(G->mvdy1);
-    free(G->mb_tr8); free(G->aq_off); free(G->rbsp);
-    free(L->mbqp);
+    y264_huge_free(G->nnz[0]); y264_huge_free(G->nnz[1]); y264_huge_free(G->nnz[2]);
+    y264_huge_free(G->i4mode); y264_huge_free(G->mbcbp);
+    y264_huge_free(G->mvx); y264_huge_free(G->mvy); y264_huge_free(G->mvx1); y264_huge_free(G->mvy1);
+    y264_huge_free(G->refidx); y264_huge_free(G->refidx1);
+    y264_huge_free(G->mvdx); y264_huge_free(G->mvdy); y264_huge_free(G->mvdx1); y264_huge_free(G->mvdy1);
+    y264_huge_free(G->mb_tr8); y264_huge_free(G->aq_off); free(G->rbsp);
+    y264_huge_free(L->mbqp);
     for (int c = 0; c < 3; c++) plane_free(L->rec[c], pw[c], pb[c], e->pvmul);
-    free(L->colmvx); free(L->colmvy); free(L->colref); free(L->colpoc);
-    for (int i = 0; i < 4; i++) free(L->bseed_cur[i]);
+    y264_huge_free(L->colmvx); y264_huge_free(L->colmvy); y264_huge_free(L->colref); y264_huge_free(L->colpoc);
+    for (int i = 0; i < 4; i++) y264_huge_free(L->bseed_cur[i]);
     free(L);
 }
 
@@ -13629,34 +13638,34 @@ static struct fpipe_leaf *fleaf_new(yah264_encoder_t *e)
     if (!L)
         return NULL;
     struct w2_gen *G = &L->g;
-    G->nnz[0] = malloc(nnz0); G->nnz[1] = malloc(nnzc); G->nnz[2] = malloc(nnzc);
-    G->i4mode = malloc(i4sz);
-    G->mbcbp = malloc(nmb * sizeof(int));
-    G->mvx = malloc(mvcount * sizeof(int16_t));
-    G->mvy = malloc(mvcount * sizeof(int16_t));
-    G->mvx1 = malloc(mvcount * sizeof(int16_t));
-    G->mvy1 = malloc(mvcount * sizeof(int16_t));
-    G->refidx = malloc(mvcount);
-    G->refidx1 = malloc(mvcount);
-    G->mvdx = malloc(mvcount * sizeof(int16_t));
-    G->mvdy = malloc(mvcount * sizeof(int16_t));
-    G->mvdx1 = malloc(mvcount * sizeof(int16_t));
-    G->mvdy1 = malloc(mvcount * sizeof(int16_t));
-    G->mb_tr8 = e->mb_tr8 ? malloc(nmb) : NULL;
-    G->aq_off = e->aq_off ? malloc(nmb) : NULL;
+    G->nnz[0] = y264_huge_malloc(nnz0); G->nnz[1] = y264_huge_malloc(nnzc); G->nnz[2] = y264_huge_malloc(nnzc);
+    G->i4mode = y264_huge_malloc(i4sz);
+    G->mbcbp = y264_huge_malloc(nmb * sizeof(int));
+    G->mvx = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvy = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvx1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvy1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->refidx = y264_huge_malloc(mvcount);
+    G->refidx1 = y264_huge_malloc(mvcount);
+    G->mvdx = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvdy = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvdx1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvdy1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mb_tr8 = e->mb_tr8 ? y264_huge_malloc(nmb) : NULL;
+    G->aq_off = e->aq_off ? y264_huge_malloc(nmb) : NULL;
     G->mbtree_off = NULL;           /* leaves never carry mb-tree offsets */
     G->rbsp = malloc(e->rbsp_cap);
-    L->mbqp = e->mbqp ? malloc(nmb) : NULL;
+    L->mbqp = e->mbqp ? y264_huge_malloc(nmb) : NULL;
     L->rec[0] = plane_alloc(e->padded_w, e->padded_h, Y264_LUMA_BORDER, e->pvmul);
     L->rec[1] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);
     L->rec[2] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h, Y264_CHROMA_BORDER, e->pvmul);
-    L->colmvx = malloc(mvcount * sizeof(int16_t));
-    L->colmvy = malloc(mvcount * sizeof(int16_t));
-    L->colref = malloc(mvcount);
-    L->colpoc = malloc(mvcount * sizeof(int16_t));
+    L->colmvx = y264_huge_malloc(mvcount * sizeof(int16_t));
+    L->colmvy = y264_huge_malloc(mvcount * sizeof(int16_t));
+    L->colref = y264_huge_malloc(mvcount);
+    L->colpoc = y264_huge_malloc(mvcount * sizeof(int16_t));
     if (e->bseed_cur[0])
         for (int i = 0; i < 4; i++)
-            L->bseed_cur[i] = malloc(nmb * sizeof(int16_t));
+            L->bseed_cur[i] = y264_huge_malloc(nmb * sizeof(int16_t));
     int ok = G->nnz[0] && G->nnz[1] && G->nnz[2] && G->i4mode && G->mbcbp &&
              G->mvx && G->mvy && G->mvx1 && G->mvy1 && G->refidx && G->refidx1 &&
              G->mvdx && G->mvdy && G->mvdx1 && G->mvdy1 && G->rbsp &&
@@ -14345,14 +14354,14 @@ static int stair_prog_init(struct stair_prog *P, yah264_encoder_t *e)
  * plane, 2*LB+16 rows. Sized for that (found by ASan on 16x16 and 33x17
  * inputs, 2026-09-04); +5 for the 6-tap's source rows. */
     size_t rows = (size_t)2 * Y264_LUMA_BORDER + 16 + 5;
-    P->hp_scratch = malloc(rows * (size_t)e->pstride[0] * sizeof(int32_t));
+    P->hp_scratch = y264_huge_malloc(rows * (size_t)e->pstride[0] * sizeof(int32_t));
     return P->hp_scratch != NULL;
 }
 
 static void stair_prog_free(struct stair_prog *P)
 {
     if (!P->enc) return;
-    free(P->hp_scratch);
+    y264_huge_free(P->hp_scratch);
     P->hp_scratch = NULL;
     pthread_mutex_destroy(&P->amx); pthread_cond_destroy(&P->acv);
     pthread_mutex_destroy(&P->pmx); pthread_cond_destroy(&P->pcv);
@@ -14382,17 +14391,17 @@ static void stair_burst_free(yah264_encoder_t *e, struct stair_burst *B)
     int pb[3] = { Y264_LUMA_BORDER, Y264_CHROMA_BORDER, Y264_CHROMA_BORDER };
     if (B->runner)  ntp_bg_destroy(B->runner);      /* bursts always join first */
     struct w2_gen *G = &B->g;
-    free(G->nnz[0]); free(G->nnz[1]); free(G->nnz[2]);
-    free(G->i4mode); free(G->mbcbp);
-    free(G->mvx); free(G->mvy); free(G->mvx1); free(G->mvy1);
-    free(G->refidx); free(G->refidx1);
-    free(G->mvdx); free(G->mvdy); free(G->mvdx1); free(G->mvdy1);
-    free(G->mb_tr8); free(G->aq_off); free(G->mbtree_off); free(G->rbsp);
-    free(B->mbqp);
+    y264_huge_free(G->nnz[0]); y264_huge_free(G->nnz[1]); y264_huge_free(G->nnz[2]);
+    y264_huge_free(G->i4mode); y264_huge_free(G->mbcbp);
+    y264_huge_free(G->mvx); y264_huge_free(G->mvy); y264_huge_free(G->mvx1); y264_huge_free(G->mvy1);
+    y264_huge_free(G->refidx); y264_huge_free(G->refidx1);
+    y264_huge_free(G->mvdx); y264_huge_free(G->mvdy); y264_huge_free(G->mvdx1); y264_huge_free(G->mvdy1);
+    y264_huge_free(G->mb_tr8); y264_huge_free(G->aq_off); y264_huge_free(G->mbtree_off); free(G->rbsp);
+    y264_huge_free(B->mbqp);
     free(B->stash);
     for (int c = 0; c < 3; c++) plane_free(B->asrc[c], pw[c], pb[c], e->pvmul);
-    free(B->lrs_mvx); free(B->lrs_mvy); free(B->lrs_cost);
-    for (int i = 0; i < 8; i++) { free(B->bmbtoff[i]); free(B->bseedb[i]); }
+    y264_huge_free(B->lrs_mvx); y264_huge_free(B->lrs_mvy); y264_huge_free(B->lrs_cost);
+    for (int i = 0; i < 8; i++) { y264_huge_free(B->bmbtoff[i]); y264_huge_free(B->bseedb[i]); }
     stair_prog_free(&B->P);
 }
 
@@ -14432,7 +14441,7 @@ static void stair_free(yah264_encoder_t *e)
         for (int i = 0; i < 8; i++) {
             struct stair_chain *C = &st->chain[b];
             for (int c = 0; c < 3; c++) plane_free(C->bspare[i][c], pw[c], pb[c], e->pvmul);
-            for (int k = 0; k < 4; k++) free(C->sspare[i][k]);
+            for (int k = 0; k < 4; k++) y264_huge_free(C->sspare[i][k]);
         }
     for (int k = 0; k < st->depth; k++) {
         pthread_mutex_destroy(&st->chain[k].smx);
@@ -14468,24 +14477,24 @@ static int stair_burst_alloc(yah264_encoder_t *e, struct stair_burst *B)
     size_t nnzc = (size_t)e->nnz_stride[1] * e->height_in_mbs * cbh;
     size_t i4sz = (size_t)e->i4mode_stride * e->height_in_mbs * 4;
     struct w2_gen *G = &B->g;
-    G->nnz[0] = malloc(nnz0); G->nnz[1] = malloc(nnzc); G->nnz[2] = malloc(nnzc);
-    G->i4mode = malloc(i4sz);
-    G->mbcbp = malloc(nmb * sizeof(int));
-    G->mvx = malloc(mvcount * sizeof(int16_t));
-    G->mvy = malloc(mvcount * sizeof(int16_t));
-    G->mvx1 = malloc(mvcount * sizeof(int16_t));
-    G->mvy1 = malloc(mvcount * sizeof(int16_t));
-    G->refidx = malloc(mvcount);
-    G->refidx1 = malloc(mvcount);
-    G->mvdx = malloc(mvcount * sizeof(int16_t));
-    G->mvdy = malloc(mvcount * sizeof(int16_t));
-    G->mvdx1 = malloc(mvcount * sizeof(int16_t));
-    G->mvdy1 = malloc(mvcount * sizeof(int16_t));
-    G->mb_tr8 = e->mb_tr8 ? malloc(nmb) : NULL;
-    G->aq_off = e->aq_off ? malloc(nmb) : NULL;
-    G->mbtree_off = e->mbtree_off ? malloc(nmb) : NULL;
+    G->nnz[0] = y264_huge_malloc(nnz0); G->nnz[1] = y264_huge_malloc(nnzc); G->nnz[2] = y264_huge_malloc(nnzc);
+    G->i4mode = y264_huge_malloc(i4sz);
+    G->mbcbp = y264_huge_malloc(nmb * sizeof(int));
+    G->mvx = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvy = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvx1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvy1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->refidx = y264_huge_malloc(mvcount);
+    G->refidx1 = y264_huge_malloc(mvcount);
+    G->mvdx = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvdy = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvdx1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mvdy1 = y264_huge_malloc(mvcount * sizeof(int16_t));
+    G->mb_tr8 = e->mb_tr8 ? y264_huge_malloc(nmb) : NULL;
+    G->aq_off = e->aq_off ? y264_huge_malloc(nmb) : NULL;
+    G->mbtree_off = e->mbtree_off ? y264_huge_malloc(nmb) : NULL;
     G->rbsp = malloc(e->rbsp_cap);
-    B->mbqp = e->mbqp ? malloc(nmb) : NULL;
+    B->mbqp = e->mbqp ? y264_huge_malloc(nmb) : NULL;
     return B->runner && pok &&
            G->nnz[0] && G->nnz[1] && G->nnz[2] && G->i4mode && G->mbcbp &&
            G->mvx && G->mvy && G->mvx1 && G->mvy1 && G->refidx && G->refidx1 &&
@@ -16048,10 +16057,10 @@ static void dpbp_open(yah264_encoder_t *e, size_t mvcount)
                                   Y264_CHROMA_BORDER, e->pvmul);
         g->plane[2] = plane_alloc(e->padded_w / e->sub_w, e->padded_h / e->sub_h,
                                   Y264_CHROMA_BORDER, e->pvmul);
-        g->mvx = malloc(mvcount * sizeof(int16_t));
-        g->mvy = malloc(mvcount * sizeof(int16_t));
-        g->refidx = malloc(mvcount);
-        g->colpoc = malloc(mvcount * sizeof(int16_t));
+        g->mvx = y264_huge_malloc(mvcount * sizeof(int16_t));
+        g->mvy = y264_huge_malloc(mvcount * sizeof(int16_t));
+        g->refidx = y264_huge_malloc(mvcount);
+        g->colpoc = y264_huge_malloc(mvcount * sizeof(int16_t));
         int ok = g->plane[0] && g->plane[1] && g->plane[2] &&
                  g->mvx && g->mvy && g->refidx && g->colpoc;
         for (int c = 0; c < 3; c++)
@@ -16338,7 +16347,7 @@ static int stair_async_ready(yah264_encoder_t *e)
                 ok = C->bspare[i][0] && C->bspare[i][1] && C->bspare[i][2];
                 if (ok && e->bseed[i][0])
                     for (int k = 0; k < 4 && ok; k++) {
-                        C->sspare[i][k] = malloc(nmb * sizeof(int16_t));
+                        C->sspare[i][k] = y264_huge_malloc(nmb * sizeof(int16_t));
                         ok = C->sspare[i][k] != NULL;
                     }
             }
@@ -16352,16 +16361,16 @@ static int stair_async_ready(yah264_encoder_t *e)
                                      Y264_CHROMA_BORDER, e->pvmul);
             ok = B->asrc[0] && B->asrc[1] && B->asrc[2];
             if (ok && e->lr_seed_mvx) {
-                B->lrs_mvx = malloc(nmb * sizeof(int16_t));
-                B->lrs_mvy = malloc(nmb * sizeof(int16_t));
-                B->lrs_cost = malloc(nmb * sizeof(int32_t));
+                B->lrs_mvx = y264_huge_malloc(nmb * sizeof(int16_t));
+                B->lrs_mvy = y264_huge_malloc(nmb * sizeof(int16_t));
+                B->lrs_cost = y264_huge_malloc(nmb * sizeof(int32_t));
                 ok = B->lrs_mvx && B->lrs_mvy && B->lrs_cost;
             }
             for (int i = 0; ok && i < 8; i++) {
-                B->bmbtoff[i] = malloc(nmb);      /* burst-owned ref-B field */
+                B->bmbtoff[i] = y264_huge_malloc(nmb);      /* burst-owned ref-B field */
                 ok = B->bmbtoff[i] != NULL;
                 if (ok && e->bseedb_bytes) {
-                    B->bseedb[i] = malloc((size_t)e->bseedb_bytes);
+                    B->bseedb[i] = y264_huge_malloc((size_t)e->bseedb_bytes);
                     ok = B->bseedb[i] != NULL;
                 }
             }
@@ -18127,6 +18136,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
         e->rc_shared = NULL;
     }
     y264_recs_cache_ref(-1);
+    if (huge_pictures(e)) y264_huge_keep(-1);
     y264_me_stats_dump();           /* prints only when Y264_ME_ETSTAT is set */
     if (wp_stat_on())
         fprintf(stderr, "weightp-stat: %d P slices, %d carried a weight, "
@@ -18137,7 +18147,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
     if (e->mbta) {                  /* before the lookahead thread and the pool: it uses both */
         mbt_ahead_join(e);
         ntp_bg_destroy(e->mbta->bg);
-        free(e->mbta->off); free(e->mbta->boff);
+        y264_huge_free(e->mbta->off); y264_huge_free(e->mbta->boff);
         free(e->mbta);
         e->mbta = NULL;
     }
@@ -18217,12 +18227,12 @@ void yah264_encoder_close(yah264_encoder_t *e)
     stair_free(e);                   /* stair bursts always join before returning */
     for (int g = 0; g < 2; g++) {
         struct w2_gen *G = &e->gen[g];
-        free(G->nnz[0]); free(G->nnz[1]); free(G->nnz[2]);
-        free(G->i4mode); free(G->mbcbp);
-        free(G->mvx); free(G->mvy); free(G->mvx1); free(G->mvy1);
-        free(G->refidx); free(G->refidx1);
-        free(G->mvdx); free(G->mvdy); free(G->mvdx1); free(G->mvdy1);
-        free(G->mb_tr8); free(G->aq_off); free(G->mbtree_off); free(G->rbsp);
+        y264_huge_free(G->nnz[0]); y264_huge_free(G->nnz[1]); y264_huge_free(G->nnz[2]);
+        y264_huge_free(G->i4mode); y264_huge_free(G->mbcbp);
+        y264_huge_free(G->mvx); y264_huge_free(G->mvy); y264_huge_free(G->mvx1); y264_huge_free(G->mvy1);
+        y264_huge_free(G->refidx); y264_huge_free(G->refidx1);
+        y264_huge_free(G->mvdx); y264_huge_free(G->mvdy); y264_huge_free(G->mvdx1); y264_huge_free(G->mvdy1);
+        y264_huge_free(G->mb_tr8); y264_huge_free(G->aq_off); y264_huge_free(G->mbtree_off); free(G->rbsp);
     }
     y264_gpq_close(e->gpq);
     e->gpq = NULL;
@@ -18253,7 +18263,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
     for (int c = 0; c < 3; c++) {
         plane_free(e->plane[c], pw[c], pb[c], e->pvmul);
         plane_free(e->rec[c], pw[c], pb[c], e->pvmul);
-        free(e->nnz[c]);
+        y264_huge_free(e->nnz[c]);
     }
     /* e->ref aliases a refring slot (the buffers rotate), so free the ring.
  * rec/ring/ref1 labels are a permutation of the same allocations after the
@@ -18269,7 +18279,7 @@ void yah264_encoder_close(yah264_encoder_t *e)
         for (int c = 0; c < 3; c++)
             plane_free(e->bplane[i][c], pw[c], pb[c], e->pvmul);
     for (int i = 0; i < e->bframes && i < 8; i++) {
-        free(e->blowres[i]); free(e->bmbtree_off[i]); free(e->bdintra[i]);
+        y264_huge_free(e->blowres[i]); y264_huge_free(e->bmbtree_off[i]); y264_huge_free(e->bdintra[i]);
     }
     for (int i = 0; i < 17; i++)
         for (int c = 0; c < 3; c++)
@@ -18299,79 +18309,79 @@ void yah264_encoder_close(yah264_encoder_t *e)
     for (int i = 0; i < 8; i++) {
         mbt_memo_free(&e->bmbt[i]);
     }
-    free(e->la_prev_buf); free(e->la_anchor_buf); free(e->la_var); free(e->la_votes);
-    free(e->la_anchor_mvx); free(e->la_anchor_mvy);
+    y264_huge_free(e->la_prev_buf); y264_huge_free(e->la_anchor_buf); y264_huge_free(e->la_var); free(e->la_votes);
+    y264_huge_free(e->la_anchor_mvx); y264_huge_free(e->la_anchor_mvy);
     for (int k = 0; k < 4; k++) {
-        free(e->bseed_pend[k]); free(e->bseed_cur[k]);
-        for (int b = 0; b < 8; b++) free(e->bseed[b][k]);
+        y264_huge_free(e->bseed_pend[k]); y264_huge_free(e->bseed_cur[k]);
+        for (int b = 0; b < 8; b++) y264_huge_free(e->bseed[b][k]);
     }
-    free(e->bseedb_pend);
-    for (int b = 0; b < 8; b++) free(e->bseedb[b]);
-    free(e->la_prop_a); free(e->la_prop_b);
-    free(e->lr_seed_mvx); free(e->lr_seed_mvy); free(e->lr_seed_cost);
+    y264_huge_free(e->bseedb_pend);
+    for (int b = 0; b < 8; b++) y264_huge_free(e->bseedb[b]);
+    y264_huge_free(e->la_prop_a); y264_huge_free(e->la_prop_b);
+    y264_huge_free(e->lr_seed_mvx); y264_huge_free(e->lr_seed_mvy); y264_huge_free(e->lr_seed_cost);
     free(e->nal);
     free(e->slice_row0);
     free(e->slice_y0);
-    free(e->i4mode);
-    free(e->mbcbp);
-    free(e->mvx);
-    free(e->mvy);
-    free(e->refidx);
-    free(e->mvx1);
-    free(e->mvy1);
-    free(e->refidx1);
-    free(e->mvdx);
-    free(e->mvdy);
-    free(e->mvdx1);
-    free(e->mvdy1);
-    free(e->colmvx);
-    free(e->colmvy);
-    free(e->colref);
-    free(e->colpoc);
-    free(e->aq_off);
-    free(e->mbvar);
-    free(e->fld_aq);
-    free(e->fld_mbt);
+    y264_huge_free(e->i4mode);
+    y264_huge_free(e->mbcbp);
+    y264_huge_free(e->mvx);
+    y264_huge_free(e->mvy);
+    y264_huge_free(e->refidx);
+    y264_huge_free(e->mvx1);
+    y264_huge_free(e->mvy1);
+    y264_huge_free(e->refidx1);
+    y264_huge_free(e->mvdx);
+    y264_huge_free(e->mvdy);
+    y264_huge_free(e->mvdx1);
+    y264_huge_free(e->mvdy1);
+    y264_huge_free(e->colmvx);
+    y264_huge_free(e->colmvy);
+    y264_huge_free(e->colref);
+    y264_huge_free(e->colpoc);
+    y264_huge_free(e->aq_off);
+    y264_huge_free(e->mbvar);
+    y264_huge_free(e->fld_aq);
+    y264_huge_free(e->fld_mbt);
     free(e->zones);
     free(e->forces);
     ctl_free(e->ctl);
-    free(e->mbqp);
-    free(e->mb_tr8);
+    y264_huge_free(e->mbqp);
+    y264_huge_free(e->mb_tr8);
     for (int k = 0; k < 3; k++) {
-        free(e->lr_bufhp[0][k]); free(e->lr_bufhp[1][k]); free(e->panchor_hp[k]);
-        for (int i = 0; i < 8; i++) free(e->blowres_hp[i][k]);
+        y264_huge_free(e->lr_bufhp[0][k]); y264_huge_free(e->lr_bufhp[1][k]); y264_huge_free(e->panchor_hp[k]);
+        for (int i = 0; i < 8; i++) y264_huge_free(e->blowres_hp[i][k]);
     }
-    free(e->lowres_cur);
-    free(e->lowres_prev);
-    free(e->lr_intra); free(e->lr_inter); free(e->lr_mvx); free(e->lr_mvy);
-    free(e->mbtree_off); free(e->lowres_tmp); free(e->code_panchor_lr);
+    y264_huge_free(e->lowres_cur);
+    y264_huge_free(e->lowres_prev);
+    y264_huge_free(e->lr_intra); y264_huge_free(e->lr_inter); y264_huge_free(e->lr_mvx); y264_huge_free(e->lr_mvy);
+    y264_huge_free(e->mbtree_off); y264_huge_free(e->lowres_tmp); y264_huge_free(e->code_panchor_lr);
     for (int g = 0; g < 2; g++)
         if (!e->lrset_init || e->lr_sub_obj[g] < 0)      /* a privately owned set */
-            for (int p = 1; p < 16; p++) free(e->lr_subpel[g][p]);
-    for (int k = 0; k < 3; k++) free(e->la_anchor_hp[k]);
+            for (int p = 1; p < 16; p++) y264_huge_free(e->lr_subpel[g][p]);
+    for (int k = 0; k < 3; k++) y264_huge_free(e->la_anchor_hp[k]);
     for (int i = 0; i < e->lrset_n; i++)                 /* the slots point into these */
         y264_huge_free(e->lrset[i].pl[1]);
     if (e->lrset_init) pthread_mutex_destroy(&e->lrset_mx);
     for (int w = 0; w < e->mbt_nws; w++) {
-        for (int p = 1; p < 16; p++) { free(e->mbt_subpel[w][0][p]); free(e->mbt_subpel[w][1][p]); }
-        free(e->mbt_lrtmp[w]); free(e->mbt_invq[w]); free(e->mbt_aqoff[w]);
+        for (int p = 1; p < 16; p++) { y264_huge_free(e->mbt_subpel[w][0][p]); y264_huge_free(e->mbt_subpel[w][1][p]); }
+        y264_huge_free(e->mbt_lrtmp[w]); y264_huge_free(e->mbt_invq[w]); y264_huge_free(e->mbt_aqoff[w]);
     }
     if (e->invq_cache_init)
         for (int k = 0; k < 64; k++) {
-            free(e->invq_cache[k].invq); free(e->invq_cache[k].aqoff);
-            free(e->invq_cache[k].psw);
+            y264_huge_free(e->invq_cache[k].invq); y264_huge_free(e->invq_cache[k].aqoff);
+            y264_huge_free(e->invq_cache[k].psw);
             pthread_mutex_destroy(&e->invq_cache[k].mx);
         }
     for (int k = 0; k < e->mbsums_n; k++) {
-        free(e->mbsums[k].v);
+        y264_huge_free(e->mbsums[k].v);
         pthread_mutex_destroy(&e->mbsums[k].mx);
     }
     free(e->mbsums);
     for (int i = 0; i < e->dpb_size; i++) {
         for (int c = 0; c < 3; c++) plane_free(e->dpb[i].plane[c], pw[c], pb[c], e->pvmul);
         for (int c = 0; c < 3; c++) if (e->dpb[i].hpel[c]) plane_free(e->dpb[i].hpel[c], e->padded_w, Y264_LUMA_BORDER, e->pvmul);
-        free(e->dpb[i].mvx); free(e->dpb[i].mvy); free(e->dpb[i].refidx);
-        free(e->dpb[i].colpoc);
+        y264_huge_free(e->dpb[i].mvx); y264_huge_free(e->dpb[i].mvy); y264_huge_free(e->dpb[i].refidx);
+        y264_huge_free(e->dpb[i].colpoc);
     }
     /* Pool bags. Buffers circulate between the slots, e->rec, the leaf recons
  * and the pool, so which allocation a given label holds at close is a

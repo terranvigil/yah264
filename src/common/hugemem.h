@@ -32,6 +32,13 @@
 
 #define Y264_HUGE_HDR 64    /* before the buffer: the mapping's length, 0 for heap memory */
 
+/* Between keep(+1) and keep(-1), arrays from 32 KB to 2 MB share 2 MB pages, and
+ * a freed one waits for the next request of its size, with its old contents.
+ * Costs memory on small pictures. Linux only. */
+void  y264_huge_keep(int delta);
+void *y264_huge_pool_get(size_t bytes);     /* NULL when the pool doesn't take it */
+int   y264_huge_pool_put(void *buf);        /* 0 when it isn't the pool's */
+
 /* 64-byte aligned; release with y264_huge_free() */
 static inline void *y264_huge_malloc(size_t bytes)
 {
@@ -53,7 +60,8 @@ static inline void *y264_huge_malloc(size_t bytes)
         return buf;
     }
 #endif
-    void *p;
+    void *p = y264_huge_pool_get(bytes);
+    if (p) return p;
     if (posix_memalign(&p, 64, bytes + Y264_HUGE_HDR) != 0) return NULL;
     *(size_t *)p = 0;
     return (char *)p + Y264_HUGE_HDR;
@@ -61,7 +69,7 @@ static inline void *y264_huge_malloc(size_t bytes)
 
 static inline void y264_huge_free(void *buf)
 {
-    if (!buf) return;
+    if (!buf || y264_huge_pool_put(buf)) return;
     char *hdr = (char *)buf - Y264_HUGE_HDR;
 #ifdef Y264_HUGE_MMAP
     size_t len = *(size_t *)hdr;
