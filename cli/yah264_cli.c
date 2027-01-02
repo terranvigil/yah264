@@ -4188,6 +4188,8 @@ static int tp_split_pass2(const char *in_file, char **gop_stats, double *gop_tar
 /* The input store's ceiling under hungry GOP workers, as a share of
  * y264_usable_ram(), for frames above 1080p. */
 #define Y264_STORE_SHARE 0.125
+/* A larger store opens more GOPs on fewer threads each, and is slower. */
+#define Y264_STORE_MAX_MB 8192.0
 /* Frames at or below this many luma pixels (1920x1088) take no default
  * store ceiling. */
 #define Y264_STORE_MAXFREE_PIX (1920 * 1088)
@@ -5317,6 +5319,7 @@ static int encode_threaded(const yah264_param_t *param, FILE *in, FILE *out,
  * floor below. A small ceiling costs occupancy (workers wait for their
  * first frame), never progress. */
         double mb = (double)y264_usable_ram() * Y264_STORE_SHARE / 1048576.0;
+        if (mb > Y264_STORE_MAX_MB) mb = Y264_STORE_MAX_MB;
         /* The ceiling is for frames above 1080p only. At 1080p the store's
  * natural peak at --threads 0 is ~2000 frames (6 GiB, under the 8 GiB
  * ceiling of a 64 GiB box) and the whole encode stays near 17 GiB, so a
