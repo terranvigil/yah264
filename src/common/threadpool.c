@@ -284,6 +284,9 @@ static _Atomic long     st_bg_syncs;
  * pointers; the headroom costs nothing worth counting. */
 #define NTP_LANES 32
 
+/* one cache line per row: every cell stores its own, and the row below reads it */
+struct ntp_prog { _Atomic int n; char pad[60]; };
+
 struct ntp_job {
     int   used;                 /* slot holds a live (or awaiting-wait) job */
     _Atomic int done;           /* all rows complete; waiter may release.
@@ -324,7 +327,7 @@ struct ntp_job {
  * increasing order); a plain counter for
  * parallel-fors, advanced lock-free */
     pthread_cond_t done_cv;     /* the registering thread waits here */
-    _Atomic int *progress;      /* progress[r] = cells done in row r (kind 0) */
+    struct ntp_prog *progress;  /* progress[r].n = cells done in row r (kind 0) */
     _Atomic uint8_t *counted;   /* per-row completion mark (kind 0, marked by an
  * atomic exchange, under the pool mutex on the
  * locked path and lock-free on the row fast path)
@@ -627,7 +630,7 @@ static int job_next_ready(const struct ntp_pool *p, struct ntp_job *j)
         return 0;
     if (r == 0)
         return 1;
-    return atomic_load_explicit(&j->progress[r - 1], memory_order_acquire)
+    return atomic_load_explicit(&j->progress[r - 1].n, memory_order_acquire)
            >= j->start_need;
 }
 
@@ -649,7 +652,7 @@ static int idle_class(struct ntp_pool *p)
             if (j->row_ready && !j->row_ready(j->gate_ctx, r))
                 gate = 1;
             else if (r > 0 &&
-                     atomic_load_explicit(&j->progress[r - 1],
+                     atomic_load_explicit(&j->progress[r - 1].n,
                                           memory_order_acquire) < j->start_need)
                 ramp = 1;
         }
@@ -722,7 +725,7 @@ static struct ntp_row *pick_parked(struct ntp_pool *p, int dom)
         return NULL;
     for (int i = 0; i < 2 * p->nthreads; i++) {
         struct ntp_row *w = &p->row[i];
-        if (w->used != 2 || atomic_load_explicit(&w->j->progress[w->r - 1], memory_order_acquire) <
+        if (w->used != 2 || atomic_load_explicit(&w->j->progress[w->r - 1].n, memory_order_acquire) <
                             atomic_load_explicit(&w->j->pneed[w->r], memory_order_relaxed))
             continue;
         int d = dom < 0 || dom_ok(p, w->j, w->r, dom);
@@ -769,7 +772,7 @@ static inline void run_cell(struct ntp_pool *p, struct ntp_job *j, int idx, int 
 /* Row r has `done` cells now: store that and wake whoever it lets run. */
 static inline void row_publish(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int done)
 {
-    atomic_store_explicit(&j->progress[r], done, memory_order_release);
+    atomic_store_explicit(&j->progress[r].n, done, memory_order_release);
     /* Wake ONLY the row below, the single row that can be gated on this
  * progress -- and only pay the mutex when it is actually blocked (the
  * common case, once the wavefront is flowing, is a pure atomic store and
@@ -839,6 +842,7 @@ static int run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n,
     struct ntp_wprof *wp = p->prof ? &p->wprof[idx] : NULL;
     uint64_t t_row = wp ? prof_now() : 0, stall_ns = 0;
     int nstall = 0;             /* prof: stalls so far in this row */
+    int above = 0;              /* the last progress seen of the row above */
     for (int c = row ? row->c : 0; c < ncols; c++) {
         NTP_CHECK(p, j, seq0, "cell", idx, r, c);
         if (r > 0) {
@@ -847,7 +851,9 @@ static int run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n,
  * so the requirement is just "row r-1 fully done" (progress == ncols),
  * never the unreachable ncols+1. */
             int need = (c + 2 < ncols) ? c + 2 : ncols;
-            if (atomic_load_explicit(&j->progress[r - 1], memory_order_acquire) < need) {
+            if (above < need)
+                above = atomic_load_explicit(&j->progress[r - 1].n, memory_order_acquire);
+            if (above < need) {
                 int slot = NTP_CV_OF(ji, r);
                 uint64_t t_st = wp ? prof_now() : 0;
                 struct ntp_sitestat *ss = wp ? &wp->site[nstall ? NSS_MID
@@ -855,7 +861,7 @@ static int run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n,
                 nstall++;
                 if (ss)
                     ss->deficit[defbucket(need -
-                        atomic_load_explicit(&j->progress[r - 1],
+                        atomic_load_explicit(&j->progress[r - 1].n,
                                              memory_order_relaxed))]++;
                 /* never sleep while a row is parked: it may be above, with no worker left for it */
                 int leave = row && (atomic_load_explicit(&p->nwave, memory_order_relaxed) > 1 ||
@@ -863,10 +869,10 @@ static int run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n,
                 {                           /* poll the dependency before sleeping */
                     int _sat = 0;
                     NTP_SPIN_WAIT(leave ? NTP_PARK_SPIN_NS : NTP_SPIN_NS,
-                        atomic_load_explicit(&j->progress[r - 1],
+                        atomic_load_explicit(&j->progress[r - 1].n,
                                              memory_order_acquire) >= need);
                     if (!_sat && leave && !work_ready(p))
-                        NTP_SPIN_WAIT(NTP_SPIN_NS, atomic_load_explicit(&j->progress[r - 1],
+                        NTP_SPIN_WAIT(NTP_SPIN_NS, atomic_load_explicit(&j->progress[r - 1].n,
                                                                         memory_order_acquire) >= need);
                     if (_sat) {
                         if (wp) {
@@ -895,7 +901,7 @@ static int run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n,
                     return 0;
                 }
                 pthread_mutex_lock(&p->mtx);
-                if (atomic_load_explicit(&j->progress[r - 1],
+                if (atomic_load_explicit(&j->progress[r - 1].n,
                                          memory_order_acquire) >= need) {
                     pthread_mutex_unlock(&p->mtx);   /* raced: satisfied already */
                     if (wp) {
@@ -920,7 +926,7 @@ static int run_row(struct ntp_pool *p, struct ntp_job *j, int idx, int r, int n,
                 uint64_t t_sl = prof_now();
                 atomic_fetch_add_explicit(&p->wslot[slot], 1, memory_order_relaxed);
                 atomic_thread_fence(memory_order_seq_cst);
-                while (atomic_load_explicit(&j->progress[r - 1],
+                while (atomic_load_explicit(&j->progress[r - 1].n,
                                             memory_order_acquire) < need)
                     pthread_cond_wait(&p->prog_cv[slot], &p->mtx);
                 atomic_fetch_sub_explicit(&p->wslot[slot], 1, memory_order_relaxed);
@@ -955,7 +961,7 @@ satisfied:
         }
     }
     if (n == 2) {
-        atomic_store_explicit(&j->progress[r], ncols, memory_order_relaxed);
+        atomic_store_explicit(&j->progress[r].n, ncols, memory_order_relaxed);
         run_cell(p, j, idx, idx + p->nthreads, r + 1, ncols - 1);
         row_publish(p, j, idx, r + 1, ncols);
     }
@@ -1253,7 +1259,7 @@ static void *worker_main(void *arg)
             p->wprof[idx].claims++;
             if (j->kind == 0 && r > 0)   /* how much lead did we claim with? */
                 p->wprof[idx].lead[leadbucket(
-                    atomic_load_explicit(&j->progress[r - 1],
+                    atomic_load_explicit(&j->progress[r - 1].n,
                                          memory_order_relaxed))]++;
         }
         if (j->parks) {
@@ -1357,7 +1363,7 @@ claimed:
                 int r2 = atomic_load_explicit(&j->next_row, memory_order_relaxed);
                 if (r2 >= j->nrows) break;
                 if (j->row_ready && !j->row_ready(j->gate_ctx, r2)) break;
-                if (atomic_load_explicit(&j->progress[r2 - 1], memory_order_acquire) < j->start_need) break;
+                if (atomic_load_explicit(&j->progress[r2 - 1].n, memory_order_acquire) < j->start_need) break;
                 if (atomic_load_explicit(&p->l3_steer, memory_order_relaxed) &&
                     !dom_ok(p, j, r2, w.dom)) break;   /* the picker may find a nearer row */
                 int n2 = claim_span(j, r2);
@@ -1450,7 +1456,7 @@ claimed:
                 fprintf(stderr, "NTP DOUBLE COUNT: worker=%d job=%d seq=%u row=%d"
                         " (progress=%d/%d rows_done=%d/%d)" "\n",
                         idx, (int)(j - p->job), run_seq, r + k,
-                        (int)atomic_load_explicit(&j->progress[r + k],
+                        (int)atomic_load_explicit(&j->progress[r + k].n,
                                                   memory_order_relaxed),
                         j->ncols,
                         (int)atomic_load_explicit(&j->rows_done,
@@ -2001,7 +2007,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
     }
     if (kind == 0) {
         if (nrows > j->progress_cap) {
-            _Atomic int *np = realloc(j->progress, (size_t)nrows * sizeof *np);
+            struct ntp_prog *np = realloc(j->progress, (size_t)nrows * sizeof *np);
             _Atomic uint8_t *ct = realloc(j->counted, (size_t)nrows);
             _Atomic signed char *cd = realloc(j->cdom, (size_t)nrows);
             _Atomic int *pn = realloc(j->pneed, (size_t)nrows * sizeof *pn);
@@ -2017,7 +2023,7 @@ static struct ntp_job *job_register_ex(struct ntp_pool *p, int kind,
             j->progress_cap = nrows;
         }
         for (int r = 0; r < nrows; r++) {
-            atomic_store_explicit(&j->progress[r], 0, memory_order_relaxed);
+            atomic_store_explicit(&j->progress[r].n, 0, memory_order_relaxed);
             j->counted[r] = 0;
             j->cdom[r] = -1;
             atomic_store_explicit(&j->pneed[r], 0, memory_order_relaxed);

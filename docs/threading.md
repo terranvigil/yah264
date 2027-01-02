@@ -528,6 +528,7 @@ bound yet).
 | a thread that submits bands to the pool runs some of them | The workers come only when they finish a row. | At veryfast without a cap, up to 2% less wall with 16 threads. Under a cap, 1% more on the EPYC with 16 and no change elsewhere |
 | the lookahead counts each frame's flat blocks, and the launching thread skips copies and sums it doesn't need | Every slice read the whole source frame for the count, with the pool idle. | Capped veryfast: 2% to 3% less wall with 8 and 16 threads, 1% to 2% less CPU |
 | the lookahead ring's small planes and costs in one block, each quarter-pel plane set from the shared pool in another | At 4K and 8 bits a half-size plane is just under 2 MB, so none of them could use a 2 MB page alone. | At medium from 720p to 4K, 2% less wall on the EPYC with 8 and 16 threads, and 1% less on Graviton4 |
+| one cache line per row counter, read again only when the last value isn't enough, and the lookahead's half-size planes handed on instead of copied | Each macroblock's store took the line from the workers on the rows around it. An earlier test of 128-byte counters alone changed nothing. | Both together, three 4K clips at medium with 16 threads on the EPYC, the Xeon and Graviton4: up to 2% less wall, and 0.2% to 1.6% less CPU |
 
 ## What didn't work
 
@@ -542,7 +543,6 @@ bound yet).
 | frame-parallel model with in-flight RC | Rate control that plans against a peer's predicted size depends on thread count by construction. |
 | holding the whole input | 1.56 MB resident per frame of 720p clip. A two-hour 1080p title needed 501 GiB. The input memory limit is never raised. The input is chunked instead. |
 | waiting on a pipe for the GOP count | A serial read of the whole window before any GOP starts. Early dispatch is the default above one thread. One thread still waits. |
-| 128-byte progress counters | No change, which rules out false sharing on the row counters. |
 | malloc tunables against TLB shootdowns | Cut the shootdown interrupts by 66% to 78%. Wall time stayed flat. |
 | binding a narrow pool to its L3 domains for good | One encode alone gained 8% to 13% in most cases, but four encodes sharing an EPYC often picked the same domain and took about 40% longer. |
 | binding a pool wider than half its CPU mask | 24 threads on 32 vCPUs took 8% less wall on riverbed at medium, but 0.6% more at veryfast. |

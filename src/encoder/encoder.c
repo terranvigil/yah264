@@ -160,8 +160,8 @@ static _Thread_local int s_la_chain_tls;    /* set for the la thread only */
  * leg fields plus the chain-owned e->la_{lr_prev, have_prev, fin_prev_lr,
  * have_prev_fin, since_idr, poc, brun (the B-run length), anchor_lr/have/poc, anchor_mvx/mvy/
  * mv_have} and e->lr_subpel scratch, plus read-only config and warmed env
- * statics. Nothing in it reads encode-side state: code_panchor_lr (written
- * at mbtree time from the encode side) and the entries' mb-tree memos are
+ * statics. Nothing in it reads encode-side state: code_panchor_lr (set
+ * at mbtree time from the encode side, by trading buffers with the popped slot) and the entries' mb-tree memos are
  * read and written only by the walk, on the API thread or, for the next
  * anchor, on its own (mbt_ahead_launch), never both at once.
  *
@@ -6420,8 +6420,8 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             }
             e->invq_cache_init = 1;
             e->lowres_tmp = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
-            e->code_panchor_lr = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
-            {
+            if (e->la_depth == 0) {
+                e->code_panchor_lr = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
                 for (int k = 0; k < 3; k++)
                     e->panchor_hp[k] = malloc((size_t)e->lr_w * e->lr_h * sizeof(pixel));
                 lr_hpreg_set(e, e->code_panchor_lr, e->panchor_hp);
@@ -6450,7 +6450,7 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
             size_t lrb = lrsz * sizeof(pixel), dib = nmb * sizeof(int32_t), lgb = nmb * sizeof(y264_lr_blk);
             size_t hpb = 3 * y264_huge_part(lrb);
             size_t rest = y264_huge_part(lrb) + y264_huge_part(dib) + LR_NLEGS * y264_huge_part(lgb);
-            uint8_t *m = e->la_mem = y264_huge_malloc(e->la_cap * (rest + hpb));
+            uint8_t *m = e->la_mem = y264_huge_malloc(e->la_cap * (rest + hpb) + y264_huge_part(lrb) + hpb);
             if (!m) { open_oom_msg(); yah264_encoder_close(e); return NULL; }
             uint8_t *hp = m + e->la_cap * rest;
             for (int i = 0; i < e->la_cap; i++) {
@@ -6466,6 +6466,10 @@ static yah264_encoder_t *encoder_open_sw(const yah264_param_t *param)
                 for (int g = 0; g < LR_NLEGS; g++)
                     e->la[i].leg[g] = y264_huge_carve(&m, lgb);
             }
+            e->code_panchor_lr = y264_huge_carve(&hp, lrb);     /* mbt_note_coded trades them with a slot's */
+            for (int k = 0; k < 3; k++)
+                e->panchor_hp[k] = y264_huge_carve(&hp, lrb);
+            lr_hpreg_set(e, e->code_panchor_lr, e->panchor_hp);
             if (la_ring_short(e)) {
                 e->la_prev_buf = malloc(lrsz * sizeof(pixel));
                 e->la_anchor_buf = malloc(lrsz * sizeof(pixel));
@@ -7983,7 +7987,7 @@ static void lr_hpreg_set(yah264_encoder_t *e, const pixel *lr, pixel *const *hp)
         abort();
     }
     e->hpreg[e->hpreg_n].lr = lr;
-    e->hpreg[e->hpreg_n++].hp = hp;
+    memcpy(e->hpreg[e->hpreg_n++].hp, hp, sizeof e->hpreg[0].hp);
 }
 static pixel *const *lr_hpreg_get(const yah264_encoder_t *e, const pixel *lr)
 {
@@ -10011,8 +10015,14 @@ static int compute_mbtree_wholebuf(yah264_encoder_t *e, const struct mbt_req *rq
 /* Keep the coded anchor's lowres: the next B run's past reference. */
 static void mbt_note_coded(yah264_encoder_t *e, const struct mbt_req *rq)
 {
-    memcpy(e->code_panchor_lr, rq->anchor_lr, (size_t)e->lr_w * e->lr_h * sizeof(pixel));
-    lr_copy_hp(e, e->panchor_hp, rq->anchor_lr);
+    struct la_entry *en = e->cur_la_en;
+    if (en && en->lowres == rq->anchor_lr) {      /* the popped slot gets the last anchor's planes to fill */
+        pixel *t = en->lowres; en->lowres = e->code_panchor_lr; e->code_panchor_lr = t;
+        for (int k = 0; k < 3; k++) { t = en->lr_hp[k]; en->lr_hp[k] = e->panchor_hp[k]; e->panchor_hp[k] = t; }
+    } else {
+        memcpy(e->code_panchor_lr, rq->anchor_lr, (size_t)e->lr_w * e->lr_h * sizeof(pixel));
+        lr_copy_hp(e, e->panchor_hp, rq->anchor_lr);
+    }
     e->code_panchor_have = 1;
     e->code_panchor_poc = rq->anchor_poc;
     e->code_panchor_push = rq->anchor_push;
@@ -10224,8 +10234,8 @@ static int compute_mbtree(yah264_encoder_t *e, const struct mbt_req *rq)
  * - a replay MISS must take the untouched path: full la_th_wait_window,
  * then compute. Skipping the wait in play mode unconditionally lets a
  * miss walk possibly-untyped entries.
- * - a replay HIT must reproduce compute_mbtree's side effect: the
- * code_panchor_lr copy (+ have/poc), which later walks' buffered-B past
+ * - a replay HIT must reproduce compute_mbtree's side effect:
+ * code_panchor_lr (+ have/poc), which later walks' buffered-B past
  * leg reads. Offsets alone are not the whole contract. */
 /* The walk has TWO outputs under Y264_MBT_BREF: the anchor's field
  * and the reference B's (e->bmbtree_off[1], the only slot a walk fills). A
@@ -17482,8 +17492,10 @@ static int encode_frame_core(yah264_encoder_t *e, pixel *const src_planes[3],
     if (!RCR_PLAY(e)) TPROF(TP_LOWRES, {
         struct la_entry *lren = e->cur_la_en;
         if (lren && lren->d_intra && lren->leg[LR_LEG_PREV]) {
-            memcpy(e->lowres_cur, lren->lowres, (size_t)e->lr_w * e->lr_h * sizeof(pixel));
             int nmb_lr = e->width_in_mbs * e->height_in_mbs;
+            mbt_oracle_init(nmb_lr);
+            if (g_mbt_oracle.mode || psy_flat_log())    /* nothing else reads it after a lookahead */
+                memcpy(e->lowres_cur, lren->lowres, (size_t)e->lr_w * e->lr_h * sizeof(pixel));
             for (int i = 0; i < nmb_lr; i++) {
                 const y264_lr_blk *L = &lren->leg[LR_LEG_PREV][i];
                 e->lr_intra[i] = (int)lren->d_intra[i];
@@ -18281,6 +18293,8 @@ void yah264_encoder_close(yah264_encoder_t *e)
         free(e->la[i].hint_lr); free(e->la[i].hint_di);
         mbt_memo_free(&e->la[i].memo);
     }
+    if (e->la_mem)
+        e->code_panchor_lr = e->panchor_hp[0] = e->panchor_hp[1] = e->panchor_hp[2] = NULL;
     y264_huge_free(e->la_mem);
     for (int i = 0; i < 8; i++) {
         mbt_memo_free(&e->bmbt[i]);
