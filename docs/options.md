@@ -1439,7 +1439,8 @@ holding every frame back to the oldest GOP still coding. The window is
 `(--threads + 1) x --keyint` frames, narrowed to read-ahead once the workers
 start. Early dispatch hands GOPs out in display order as the reader reaches
 them, which keeps the ones in flight contiguous (558 frames on the same title at 16 threads).
-Above 1080p the store is capped at an eighth of physical RAM.
+Above 1080p the store is capped at an eighth of physical RAM or 8 GiB,
+whichever is lower, but never below two GOPs.
 
 The rest is the GOP workers. Each is a whole encoder with its own lookahead
 ring, reference and half-pel planes, mb-tree arrays and per-frame decision

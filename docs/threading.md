@@ -336,7 +336,7 @@ range outright, nothing needs reference counting.
 | input | how it's read | store size |
 |---|---|---|
 | file (seek reader) | takes the frame count from the file length because a Y4M frame is a fixed-size record. The GOP table is known before the first read. Every frame header is checked against the first and a mismatch fails loudly. Reads in display order until the schedule is published, then GOPs as workers get them. A GOP stays at most 16 frames ahead of its worker | about `(GOPs in flight + 1) x 16` frames at any length: 272 frames (0.6 GiB) for a ten-minute 1920x818 title at 16 threads |
-| pipe | display order; above one thread, early dispatch hands GOPs out as the reader reaches them | `(--threads + 1) x --keyint` frames, narrowed to read-ahead once workers start; above 1080p, at most an eighth of physical RAM |
+| pipe | display order; above one thread, early dispatch hands GOPs out as the reader reaches them | `(--threads + 1) x --keyint` frames, narrowed to read-ahead once workers start; above 1080p, at most an eighth of physical RAM or 8 GiB, whichever is lower, and never below two GOPs |
 
 A piped encode without `--frames`, or with a `--frames` above the input's
 length, doesn't know its GOP count, so its last GOPs keep the shared width.
