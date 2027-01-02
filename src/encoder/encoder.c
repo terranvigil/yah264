@@ -8507,16 +8507,17 @@ static int mbt_pair_seed(yah264_encoder_t *e, struct mbt_pa_ctx *c, int s,
             atomic_fetch_add_explicit(&g_mbt_split.pa_norange, 1, memory_order_relaxed);
         return 0;
     }
+    const int half = !lr_quick(&e->param);     /* rounds the seeds to half-pel */
     for (int i = 0; i < nmb; i++) {
         if (ok0) {
             int x = l0 ? l0[i].mvx : b0x[i] / 2, y = l0 ? l0[i].mvy : b0y[i] / 2;
-            out[i]       = (int16_t)mv_scale(x, num0, den0);
-            out[nmb + i] = (int16_t)mv_scale(y, num0, den0);
+            out[i]       = (int16_t)((mv_scale(x, num0, den0) + half) & ~half);
+            out[nmb + i] = (int16_t)((mv_scale(y, num0, den0) + half) & ~half);
         }
         if (ok1) {
             int x = l1 ? l1[i].mvx : b1x[i] / 2, y = l1 ? l1[i].mvy : b1y[i] / 2;
-            out[2 * nmb + i] = (int16_t)mv_scale(x, num1, den1);
-            out[3 * nmb + i] = (int16_t)mv_scale(y, num1, den1);
+            out[2 * nmb + i] = (int16_t)((mv_scale(x, num1, den1) + half) & ~half);
+            out[3 * nmb + i] = (int16_t)((mv_scale(y, num1, den1) + half) & ~half);
         }
     }
     *have0 = ok0; *have1 = ok1;
@@ -8596,7 +8597,7 @@ static inline __attribute__((always_inline))
 long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
                         pixel *const subpel[16], int lw, int lh, int bx, int by,
                         int predx, int predy, const int (*cand)[2], int ncand,
-                        int stage, int settle, int subgate, int psub,
+                        int stage, int settle, int subgate, int psub, int half,
                         int *outmvx, int *outmvy, long *outsatd);
 static int lr_me_stage(const yah264_encoder_t *e);
 /* The Phase A hexagon (changes bits): a Phase A leg with nothing to
@@ -8631,7 +8632,7 @@ static long mbt_pa_hex_leg(yah264_encoder_t *e, const pixel *sb, const pixel *re
     int mvx, mvy; long satd;
     lr_me_block(sb, lw, ref, lw, subpel, lw, lh, mx * 8, my * 8, pmvx, pmvy,
                 (const int (*)[2])cand, 2, lr_me_stage(e), e->lr_settle, e->lr_subgate,
-                1, &mvx, &mvy, &satd);
+                1, !lr_quick(&e->param), &mvx, &mvy, &satd);
     *outmvx = mvx; *outmvy = mvy;
     return satd + coh_rate(coh_tab(mvlambda), mvlambda,
                            lowres_mvbits((mvx - pmvx) >> 2) + lowres_mvbits((mvy - pmvy) >> 2));
@@ -10771,8 +10772,9 @@ static void copy_planes(const yah264_encoder_t *e, pixel *dst[3],
  * predictor is zero and whose zero-vector residual is near nothing stops
  * there. The rest take a candidate-seeded hexagon walk priced with a motion
  * rate term (lr_me_block), a one-pel square around its winner, and a half- then
- * quarter-pel diamond. Legs with an earlier field also get the colocated
- * vector from it as a candidate, which follows zoom growth from pair to pair.
+ * quarter-pel diamond (B pair fields: whole- or half-pel). Legs with an earlier
+ * field also get the colocated vector from it as a candidate, which follows
+ * zoom growth from pair to pair.
  *
  * Stages:
  * 0 = legacy from-zero diamond 1 = 0 + colocated temporal seed
@@ -11025,7 +11027,7 @@ static inline __attribute__((always_inline))
 long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
                         pixel *const subpel[16], int lw, int lh, int bx, int by,
                         int predx, int predy, const int (*cand)[2], int ncand,
-                        int stage, int settle, int subgate, int psub,
+                        int stage, int settle, int subgate, int psub, int half,
                         int *outmvx, int *outmvy, long *outsatd)
 {
     int xmin = -4 * bx, xmax = 4 * (lw - 8 - bx);
@@ -11231,11 +11233,11 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
         return best;
     }
     if (stage >= 3) {
-        /* Subpel: one 4-point diamond at half-pel, then one at quarter-pel.
+        /* Subpel: one 4-point diamond at half-pel, then, unless `half`, one at quarter-pel.
          * Swept on the HD band: half-pel alone was refused (shields +1.35%)
          * for -0.5% to -2.2% of instructions; a second quarter-pel step read
          * median +0.00% for +1.7% to +2.6% of instructions. */
-        for (int step = 2; step >= 1; step--) {
+        for (int step = 2; step >= 1 + half; step--) {
             int nx = cx, ny = cy; long ns = bsatd, nb = best;
             int dia[4][2] = { {step, 0}, {-step, 0}, {0, step}, {0, -step} };
             /* All four diamond points in bounds and on built planes: one
@@ -11290,6 +11292,7 @@ long lr_me_block(const pixel *sb, int ss, const pixel *ref, int rs,
  * vs the predictor and clamps to intra (propfrac semantics); otherwise it is
  * the pure best SATD. MVs stored in lowres qpel. */
 #define LR_STILL_SATD 64        /* an 8x8 this close needs no more search */
+#define LR_NEAR_SATD  512       /* and a B's at subme 5 and up */
 struct lr_fme_ctx {
     yah264_encoder_t *e;
     const pixel *cur;
@@ -11304,6 +11307,7 @@ struct lr_fme_ctx {
     int stage;
     int settle, subgate;        /* HD parity stage 3, candidates 1 and 2 */
     int psub;                   /* subpel predictor rival (lr_me_block) */
+    int half;                   /* a B pair field that stops at half-pel */
     int sparse;                 /* search every other block */
     const y264_lr_blk *prev[Y264_BRUN_MAX + 1]; /* frame-to-frame fields back to the anchor */
     int nprev;
@@ -11425,7 +11429,8 @@ static int lowres_field_me_prep(yah264_encoder_t *e, const struct la_entry *en, 
 {
     *fc = (struct lr_fme_ctx){ e, cur, d_intra, ref, subpel, colx, coly,
                                colsf256, colsub, mvlambda, price, leg,
-                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1, 0, { NULL }, 0,
+                               lr_me_stage(e), e->lr_settle, e->lr_subgate, 1,
+                               !price && !lr_quick(&e->param), 0, { NULL }, 0,
                                np < 0 ? -1 : 1 };
     fc->sparse = lr_sparse(e);
     fc->nprev = lr_prev_legs(e, en, abs(np), fc->prev);
@@ -11522,31 +11527,40 @@ static void lr_fme_block(struct lr_fme_ctx *fc, int mx, int my)
             }
             cand[nc][0] = 0; cand[nc][1] = 0; nc++;
             int mvx, mvy; long satd;
+            int sx = 0, sy = 0;             /* the summed frame-to-frame vectors */
+            for (int k = 0; k < fc->nprev; k++) {
+                sx += fc->prev[k][i].mvx;
+                sy += fc->prev[k][i].mvy;
+            }
+            /* whole pel to quarter pel, inside the plane */
+            sx = median3(4 * fc->psign * sx, -32 * mx, 4 * (lw - 8 - mx * 8));
+            sy = median3(4 * fc->psign * sy, -32 * my, 4 * (lh - 8 - my * 8));
+            if (fc->half && fc->nprev) {    /* near enough unsearched */
+                mvx = median3(predx, -32 * mx, 4 * (lw - 8 - mx * 8));
+                mvy = median3(predy, -32 * my, 4 * (lh - 8 - my * 8));
+                satd = blk8_satd_qp(sb, lw, ref, lw, subpel, mx * 8, my * 8, mvx, mvy);
+                if (sx != mvx || sy != mvy) {
+                    long s = blk8_satd_qp(sb, lw, ref, lw, subpel, mx * 8, my * 8, sx, sy);
+                    if (s + lowres_mvbits(sx - predx) + lowres_mvbits(sy - predy) < satd) {
+                        satd = s; mvx = sx; mvy = sy;
+                    }
+                }
+                if (satd < LR_NEAR_SATD) {
+                    leg[i] = (y264_lr_blk){ (int32_t)satd, 0, (int16_t)mvx, (int16_t)mvy };
+                    return;
+                }
+            }
             long tot = lr_me_block(sb, lw, ref, lw, subpel, lw, lh,
                                    mx * 8, my * 8, predx, predy,
                                    (const int (*)[2])cand, nc, stage,
-                                   fc->settle, fc->subgate, fc->psub,
+                                   fc->settle, fc->subgate, fc->psub, fc->half,
                                    &mvx, &mvy, &satd);
-            if (fc->nprev && satd >= LR_STILL_SATD) { /* try the summed frame-to-frame vectors */
-                int sx = 0, sy = 0;
-                for (int k = 0; k < fc->nprev; k++) {
-                    sx += fc->prev[k][i].mvx;
-                    sy += fc->prev[k][i].mvy;
-                }
-                sx *= 4 * fc->psign;                /* whole pel to quarter pel */
-                sy *= 4 * fc->psign;
-                int far = abs(sx - mvx) + abs(sy - mvy) > 4;
-                if (far) {
-                    sx = median3(sx, -32 * mx, 4 * (lw - 8 - mx * 8));
-                    sy = median3(sy, -32 * my, 4 * (lh - 8 - my * 8));
-                }
-                /* a small win is often a repeat of the texture */
-                if (far && abs(sx - mvx) + abs(sy - mvy) > 4 &&
-                    2 * (blk8_satd_qp(sb, lw, ref, lw, subpel, mx * 8, my * 8, sx, sy) +
-                         lowres_mvbits(sx - predx) + lowres_mvbits(sy - predy)) < tot)
-                    lr_me_block(sb, lw, ref, lw, subpel, lw, lh, mx * 8, my * 8, sx, sy, NULL, 0,
-                                stage, fc->settle, fc->subgate, fc->psub, &mvx, &mvy, &satd);
-            }
+            /* try the summed vectors: a small win is often a repeat of the texture */
+            if (fc->nprev && satd >= LR_STILL_SATD && abs(sx - mvx) + abs(sy - mvy) > 4 &&
+                2 * (blk8_satd_qp(sb, lw, ref, lw, subpel, mx * 8, my * 8, sx, sy) +
+                     lowres_mvbits(sx - predx) + lowres_mvbits(sy - predy)) < tot)
+                lr_me_block(sb, lw, ref, lw, subpel, lw, lh, mx * 8, my * 8, sx, sy, NULL, 0,
+                            stage, fc->settle, fc->subgate, fc->psub, fc->half, &mvx, &mvy, &satd);
             long c = satd;
             if (price) {
                 c += (long)lround(mvlambda * (lowres_mvbits((mvx - predx) >> 2) +
@@ -11660,9 +11674,9 @@ static int lr_wp_vote(const yah264_encoder_t *e, const struct la_entry *en, cons
             }
             int vx, vy; long satd_p, satd_w, di = en->d_intra[i];
             lr_me_block(sb, lw, ref, lw, (pixel *const *)e->lr_subpel[0], lw, lh, mx * 8, my * 8,
-                        bx, by, (const int (*)[2])cand, 3, stage, 0, subgate, 0, &vx, &vy, &satd_p);
+                        bx, by, (const int (*)[2])cand, 3, stage, 0, subgate, 0, 0, &vx, &vy, &satd_p);
             lr_me_block(ib, 8, ref, lw, (pixel *const *)e->lr_subpel[0], lw, lh, mx * 8, my * 8,
-                        bx, by, (const int (*)[2])cand, 3, stage, 0, subgate, 0, &vx, &vy, &satd_w);
+                        bx, by, (const int (*)[2])cand, 3, stage, 0, subgate, 0, 0, &vx, &vy, &satd_w);
             int phase = (vy & 3) << 2 | (vx & 3), px = mx * 8 + (vx >> 2), py = my * 8 + (vy >> 2);
             const pixel *pl = phase ? e->lr_subpel[0][phase] : ref;
             if (!pl) lr_qp_block8(ib, ref, lw, px, py, vx & 3, vy & 3);

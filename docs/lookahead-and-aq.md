@@ -32,9 +32,12 @@ by `bframes+1` frames, or by 1 at superfast and 2 at ultrafast. That's
 frame's flat macroblocks for psy-trellis, so the encode doesn't read the frame
 again for that.
 
-At `--subme 4` and below, a B frame's search against its two anchors is
-cheaper. It stops at whole-pel and takes its predictor unsearched where that
-leaves a SAD under 2 per lowres pixel.
+At `--subme 4` and below, a B frame's search against its two anchors is cheaper.
+It stops at whole-pel and takes its predictor unsearched where that leaves a SAD
+under 2 per lowres pixel. At 5 and above, with the hexagon search, it stops at
+half-pel and takes its predictor, or the sum of the frame-to-frame vectors,
+unsearched where the residual is already small. mb-tree's own searches stop at
+half-pel there too.
 
 At `--subme 1` without mb-tree no macroblock's QP depends on the fields. All of
 them stop at whole-pel, so no half-pel planes are built, and every other block
