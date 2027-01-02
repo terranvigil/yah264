@@ -134,6 +134,9 @@ if rc_python.found()
   test('wall', rc_python,
     args : [files('wall_check.py'), yah264_cli_exe],
     timeout : 120)
+  test('chroma_skip', rc_python,
+    args : [files('chroma_skip_check.py'), yah264_cli_exe],
+    timeout : 120)
 endif
 
 # narrow and short pictures (one or two macroblocks wide, one row tall): the

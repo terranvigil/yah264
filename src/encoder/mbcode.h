@@ -324,6 +324,7 @@ typedef struct {
  * deblock) uses the un-offset cur_qp / cur_chroma_qp. */
     int cur_qp_scaled;
     int cur_chroma_qp_scaled;
+    int chroma_w;               /* chroma's weight in RD distortion, Q8 */
     int8_t *aq_off;             /* per-MB luma QP offset from AQ (NULL = none) */
     int force_skip;             /* --nal-hrd: QP 51 didn't fit, so skip every macroblock that can */
     /* per-MB luma {sum, sum of squares} taken at prep by the psy gate's

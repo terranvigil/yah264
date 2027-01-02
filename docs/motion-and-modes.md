@@ -163,6 +163,17 @@ intra, the intra block size, B_8x8, and the 16x16 encoded as insurance in step
 Medium picks the transform size up front from SA8D against SATD. `--subme 9`
 and up encode both and let RD pick.
 
+### Chroma weight in mode decision
+
+Modes are compared on one lambda, the luma one. Above QP 29, H.264 quantizes
+chroma finer than luma, so at that lambda chroma error is priced too low: color
+that moves over matching luma is skipped and stays behind for a frame. Chroma
+error is therefore multiplied by the ratio of the mode lambdas at the luma and
+chroma QPs, 1.25x at QP 32 up to 5x at QP 44. Past that the weight falls back to
+1 at QP 51, because there it would raise the lowest bitrate the encoder can
+reach. `--chroma-qp-offset` doesn't change the weight. It covers every mode in P
+and B pictures, intra included. I pictures don't use it.
+
 ### RDOQ and trellis placement
 
 With the default `--trellis 1`, medium's RD trials use the plain deadzone.
