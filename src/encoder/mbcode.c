@@ -1127,6 +1127,7 @@ static inline void wpp_seed_check(const y264_frame_t *f, int r, const uint8_t *s
 }
 
 static int mb_cur_qp(const y264_frame_t *f, int mbx, int mby);
+static int lambda_mode(int qp);
 static void mb_qp_pre(y264_frame_t *f, int mbx, int mby)
 {
     /* Publish the slice bound every neighbour test below reads, and, at the
@@ -1143,6 +1144,11 @@ static void mb_qp_pre(y264_frame_t *f, int mbx, int mby)
     f->nr_cur = f->nr_rows ? f->nr_rows + mby : NULL;
     int q = mb_cur_qp(f, mbx, mby);
     f->cur_qp = q;
+    /* chroma is quantized finer than luma above QP 29, so its error counts for more; the weight
+     * fades out toward QP 51, where it would raise the lowest bitrate in reach */
+    int qc = y264_chroma_qp(q, 0);
+    if (qc < 2 * q - 51) qc = 2 * q - 51;
+    f->chroma_w = q < 30 ? 256 : 256 * lambda_mode(q) / lambda_mode(qc);
     f->cur_chroma_qp = y264_chroma_qp(q, f->chroma_qp_off);
     f->cur_qp_scaled = q + Y264_QP_BD_OFFSET;
     f->cur_chroma_qp_scaled = f->cur_chroma_qp + Y264_QP_BD_OFFSET;
@@ -2400,23 +2406,15 @@ static void qp_load(y264_frame_t *f, const struct qp_chain *s)
     f->prev_qp = s->prev_qp; f->last_qp_delta = s->last_qp_delta; f->qpd_coded = s->qpd_coded;
 }
 
-/* RD distortion of a reconstructed macroblock vs the source (luma + chroma).
- * psy_chroma_x256 scales the CHROMA share (frozen at 256 = x1.0). The psy energy term inflates only the luma half of
- * the metric, which silently deflates chroma's relative weight in every RD
- * verdict; a chroma lambda offset under psy is one way to compensate -- this
- * is our form of the same rebalance, applied to the distortion side. */
-static int psy_chroma_x256(void)
-{
-    return 256;
-}
-/* `pl`, when non-NULL, gets each plane's raw SSD (before the chroma scale). */
-static int ssd_mb_pl_k(y264_frame_t *f, int mbx, int mby, long pl[3], long luma_known)
+/* RD distortion of a reconstructed macroblock vs the source (luma + weighted chroma).
+ * `pl`, when non-NULL, gets each plane's raw SSD. */
+static long ssd_mb_pl_k(y264_frame_t *f, int mbx, int mby, long pl[3], long luma_known)
 {
     const pixel *ys = f->src[0] + (mby*16)*f->src_stride[0] + mbx*16;
     const pixel *yr = f->rec[0] + (mby*16)*f->rec_stride[0] + mbx*16;
-    int d;
+    long d;
     if (luma_known >= 0)
-        d = (int)luma_known;
+        d = luma_known;
     else
         d = ssd_block(ys, f->src_stride[0], yr, f->rec_stride[0], 16, 16);
     if (pl) pl[0] = d;
@@ -2430,11 +2428,11 @@ static int ssd_mb_pl_k(y264_frame_t *f, int mbx, int mby, long pl[3], long luma_
         if (pl) pl[c] = e;
         cd += e;
     }
-    d += (int)((cd * psy_chroma_x256()) >> 8);
+    d += (cd * f->chroma_w) >> 8;
     }
     return d;
 }
-static int ssd_mb_pl(y264_frame_t *f, int mbx, int mby, long pl[3])
+static long ssd_mb_pl(y264_frame_t *f, int mbx, int mby, long pl[3])
 {
     return ssd_mb_pl_k(f, mbx, mby, pl, -1);
 }
@@ -2507,7 +2505,7 @@ static void ssdsum4x4_8(const pixel *a, int as, const pixel *b, int bs, uint32_t
     ssdsum4x4_c(a, as, b, bs, 2, 2, e, sum);
 }
 /* The same value ssd_mb_pl returns, with the statistics filled in. */
-static int ssd_mb_stats(y264_frame_t *f, int mbx, int mby, struct skip_stats *st)
+static long ssd_mb_stats(y264_frame_t *f, int mbx, int mby, struct skip_stats *st)
 {
     const pixel *ys = f->src[0] + (mby*16)*f->src_stride[0] + mbx*16;
     const pixel *yr = f->rec[0] + (mby*16)*f->rec_stride[0] + mbx*16;
@@ -2529,7 +2527,7 @@ static int ssd_mb_stats(y264_frame_t *f, int mbx, int mby, struct skip_stats *st
     if (!neon && !x86) ssdsum4x4_c(ys, f->src_stride[0], yr, f->rec_stride[0], 4, 4, st->e4, st->s4);
     uint32_t t = 0;
     for (int k = 0; k < 16; k++) t += st->e4[k];
-    int d = (int)t;
+    long d = t;
     st->pl[0] = d;
     int cw = 16 / f->sub_w, ch = 16 / f->sub_h;
     long cd = 0;
@@ -2562,7 +2560,7 @@ static int ssd_mb_stats(y264_frame_t *f, int mbx, int mby, struct skip_stats *st
         st->pl[c] = e;
         cd += e;
     }
-    d += (int)((cd * psy_chroma_x256()) >> 8);
+    d += (cd * f->chroma_w) >> 8;
     return d;
 }
 
